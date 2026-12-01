@@ -53,8 +53,9 @@ UNIT_COL = "unit_id"
 STATUS_COL = "machine_status"
 
 # A component with data in fewer than this share of the units (a whole percent, so the threshold is
-# exact integer arithmetic) is not shown as a column of its own but inside the collapsed group.
-GROUP_COVERAGE_PCT = 20
+# exact integer arithmetic) is not shown as a column of its own but inside the collapsed group. The only
+# place the value lives: the caption, the PDF and the split all read it from here.
+GROUP_COVERAGE_PCT = 40
 GROUP_CAPTION_ID = "fleet-group-caption"   # the toggle's accessible description
 
 # Higher = worse. A cell with no sample has no rank and always sorts last.
@@ -87,15 +88,17 @@ def order_components_by_coverage(pivot: pd.DataFrame, columns: Iterable[str]) ->
     return sorted(columns, key=lambda c: (-int(coverage[c]), str(c).casefold(), str(c)))
 
 
-def group_threshold(units: int, pct: int = GROUP_COVERAGE_PCT) -> int:
+def group_threshold(units: int, pct: Optional[int] = None) -> int:
     """Fewest units a component needs data in to keep a column of its own: `ceil(pct % of units)`.
 
     Integer arithmetic on purpose: `ceil(0.20 * 35)` is 8 in floating point (7.000000000000001), the
-    right answer is 7."""
+    right answer is 7 (and the same trap exists for other percentages). `pct` defaults to
+    `GROUP_COVERAGE_PCT`, read at call time."""
+    pct = GROUP_COVERAGE_PCT if pct is None else pct
     return -(-int(units) * int(pct) // 100)
 
 
-def split_group(pivot: pd.DataFrame, ordered: Iterable[str], pct: int = GROUP_COVERAGE_PCT) -> tuple:
+def split_group(pivot: pd.DataFrame, ordered: Iterable[str], pct: Optional[int] = None) -> tuple:
     """`(individual columns, grouped columns)`: `ordered` (already by coverage) split at the threshold.
 
     A component is grouped when fewer than `group_threshold(len(pivot))` of the units have data for it.

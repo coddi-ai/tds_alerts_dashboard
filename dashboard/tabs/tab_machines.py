@@ -99,7 +99,25 @@ def create_machines_tab() -> dbc.Container:
                 dbc.Row([
                     dbc.Col([
                         html.H5(t("tab_machines.estado_por_componente_y_maquina"), className="fw-bold d-inline mb-0"),
-                        html.Span(id='table-filter-badge', className="ms-2")
+                        html.Span(id='table-filter-badge', className="ms-2"),
+                        # PDF of what the table shows (fleet_summary_pdf_callbacks): enabled only while the
+                        # table has at least one machine.
+                        html.Div([
+                            dbc.Button(
+                                [html.I(className="fas fa-file-pdf me-2", **{"aria-hidden": "true"}),
+                                 t("tab_machines.descargar_resumen_pdf")],
+                                id='fleet-pdf-button', color="primary", outline=True, size="sm", disabled=True,
+                                n_clicks=0,
+                            ),
+                            html.Span(
+                                [html.Span(className="spinner-border spinner-border-sm me-2", **{"aria-hidden": "true"}),
+                                 t("tab_machines.generando_resumen_pdf")],
+                                id='fleet-pdf-loading', role="status", className="small text-muted",
+                                style={'display': 'none'}
+                            ),
+                        ], className="d-flex align-items-center gap-3 mt-2"),
+                        html.Div(id='fleet-pdf-feedback', className="mt-2"),
+                        dcc.Download(id='fleet-pdf-download'),
                     ], md=5),
                     dbc.Col([
                         html.Label(t("tab_machines.componentes"), htmlFor='fleet-component-columns-selector',

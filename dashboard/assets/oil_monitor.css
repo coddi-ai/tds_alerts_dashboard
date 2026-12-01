@@ -400,6 +400,38 @@
 
 .oil-footnote { margin-top: 12px; font-size: 12px; color: var(--oil-muted); }
 
+/* ---- Días | Horas toggle ("Medir en") and what Horas adds ------------------------------------ */
+/* A segmented control of two real buttons; the pressed one is solid (not only a color: it is also
+   `aria-pressed`). No left border anywhere (the guard test forbids that accent): the first button
+   carries the divider on its right. */
+.oil-mode-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 16px; }
+.oil-mode__label { font-size: 13px; font-weight: 700; color: var(--oil-ink); }
+.oil-mode { display: inline-flex; border: 1px solid var(--oil-line); border-radius: 8px; overflow: hidden; background: #fff; }
+.oil-mode__btn {
+    min-width: 76px;
+    padding: 6px 16px;
+    border: 0;
+    background: #fff;
+    color: var(--oil-ink);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.oil-mode__btn:first-child { border-right: 1px solid var(--oil-line); }
+.oil-mode__btn:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--oil-soft); }
+.oil-mode__btn[aria-pressed="true"] { background: var(--oil-ink); color: #fff; }
+.oil-mode__btn:focus-visible { outline: 2px solid var(--oil-focus); outline-offset: -3px; }
+.oil-mode__btn:disabled, .oil-mode__btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.oil-mode-bar .oil-caption { margin: 0; }
+.oil-mode-bar .kpi-chip { margin: 0; }
+
+/* The second line of a cell ("31 d" under the hours, "N h operadas" under the latest sample). */
+.oil-subline { margin-top: 2px; font-size: 12px; color: var(--oil-muted); }
+
+/* A notice under the freshness line (stale hours data). Amber text on white, 7.1:1. */
+.oil-notice { margin: 4px 0 0; font-size: 13px; font-weight: 600; }
+.oil-notice--warning { color: #92400e; }
+
 /* ---- Filters / AI actions ---------------------------------------------------------------------- */
 .oil-filter-label { display: block; margin-bottom: 4px; font-size: 13px; font-weight: 700; }
 .oil-actions .form-check { margin-bottom: 8px; }

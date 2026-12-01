@@ -52,7 +52,8 @@ def next_view(view: Optional[dict], trigger: dict, *, total_rows: int, first_dir
               page_size: int = PAGE_SIZE) -> dict:
     """The view after one interaction.
 
-    `trigger` is one of: `{"kind": "data", "rev": ...}` (new rows: back to page 1, same sort),
+    `trigger` is one of: `{"kind": "data", "rev": ...}` (new rows: back to page 1, same sort; with `"keep": True`
+    the data only changed how it is measured, so the page stays - clamped to the rows that are there),
     `{"kind": "sort", "col": ...}` (a header: first click uses the column's natural direction - `first_dirs[col]`,
     else `first_dirs["*"]`, else ascending - and the next ones flip it; back to page 1), `{"kind": "page", "dir": "prev" | "next"}`
     and `{"kind": "group", "columns": [...]}` (open / close the group of those columns: the page and the sort stay, except
@@ -61,7 +62,10 @@ def next_view(view: Optional[dict], trigger: dict, *, total_rows: int, first_dir
     view = dict(view or initial_view())
     kind = trigger.get("kind")
     if kind == "data":
-        view.update(page=0, rev=trigger.get("rev"))
+        if trigger.get("keep"):
+            view.update(page=clamp_page(int(view.get("page") or 0), total_rows, page_size), rev=trigger.get("rev"))
+        else:
+            view.update(page=0, rev=trigger.get("rev"))
     elif kind == "sort":
         column = trigger["col"]
         current = view.get("sort") or {}
@@ -176,7 +180,8 @@ def register_view_controller(app, table: str, first_dirs: Dict[str, str],
         if trigger_id is None:
             raise PreventUpdate
         if trigger_id == f"{table}-data":
-            return next_view(view, {"kind": "data", "rev": (data or {}).get("rev")},
+            return next_view(view, {"kind": "data", "rev": (data or {}).get("rev"),
+                                    "keep": bool((data or {}).get("keep_view"))},
                              total_rows=rows_of(data), first_dirs=first_dirs)
         # A header, pager or group button. Re-rendered buttons arrive with a zero click count: not a click.
         if not ctx.triggered or not ctx.triggered[0].get("value"):

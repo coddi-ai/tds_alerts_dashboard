@@ -169,7 +169,8 @@ def fleet(monkeypatch):
 
 def test_matrix_columns_follow_coverage_and_machine_status_comes_with_each_row(fleet):
     data = fleet.build_fleet_matrix_data("cda", None, "camion", None, None, today="2026-11-23")
-    assert data["columns"] == ["motor", "freno", "cubo"]
+    # 4 units: a component needs ceil(40 % of 4) = 2 of them to keep a column, so `cubo` (1 unit) is grouped
+    assert data["columns"] == ["motor", "freno"] and data["grouped"] == ["cubo"]
     assert [r["id"] for r in data["rows"]] == ["U1", "U2", "U3", "U4"]      # worst machine first
     assert data["rows"][0]["cells"]["motor"] == {"s": "Anormal", "d": 13}
 
@@ -187,7 +188,8 @@ def test_filters_recompute_the_column_order(fleet):
 
 def test_the_components_filter_changes_which_columns_not_their_order(fleet):
     data = fleet.build_fleet_matrix_data("cda", None, "camion", None, ["cubo", "freno"], today="2026-11-23")
-    assert data["columns"] == ["freno", "cubo"]
+    # the valid units are those of the Sitio / Flota / Estado filters, not the ones the Componentes filter keeps
+    assert data["columns"] == ["freno"] and data["grouped"] == ["cubo"]
 
 
 def test_empty_states_carry_a_message_key(fleet):
@@ -256,17 +258,20 @@ def test_estado_maquina_is_the_first_column_after_unidad(fleet, monkeypatch):
 def test_group_threshold_is_exact_integer_arithmetic():
     from dashboard.components.oil_fleet_matrix import group_threshold
 
-    # ceil(0.20 * 35) is 8 in floating point (7.000000000000001); 20 % of 35 units is exactly 7.
-    assert [group_threshold(n) for n in (0, 1, 5, 10, 11, 35, 100)] == [0, 1, 1, 2, 3, 7, 20]
+    # 40 % of 35 units is exactly 14 (in floating point 0.4 * 35 is 14.000000000000002, which would ceil to 15)
+    assert [group_threshold(n) for n in (0, 1, 5, 10, 11, 15, 35, 100)] == [0, 1, 2, 4, 5, 6, 14, 40]
+    assert [group_threshold(n, 20) for n in (0, 1, 5, 10, 11, 35, 100)] == [0, 1, 1, 2, 3, 7, 20]   # the constant can change
 
 
 def _grouped_classified():
-    """Ten units. `motor` on all, `freno` on half, `borde` on exactly 20 % (keeps its own column), and
-    `cubo`, `tapa`, `rueda` on one unit each (below the threshold of 2 units: grouped)."""
+    """Ten units. `motor` on all, `freno` on half, `borde` on exactly 40 % (4 units: keeps its own column),
+    `codo` on 30 % (3 units) and `cubo`, `tapa`, `rueda` on one unit each (below the threshold of 4 units:
+    grouped)."""
     layout = {
         "motor": {f"U{i:02d}": "Anormal" if i == 9 else "Normal" for i in range(10)},
         "freno": {f"U{i:02d}": "Normal" for i in range(5)},
-        "borde": {"U05": "Normal", "U06": "Normal"},
+        "borde": {f"U{i:02d}": "Normal" for i in range(5, 9)},
+        "codo": {"U05": "Normal", "U06": "Normal", "U07": "Normal"},
         "cubo": {"U00": "Normal"},
         "tapa": {"U00": "Alerta"},
         "rueda": {"U03": "Normal"},
@@ -304,15 +309,29 @@ def _prop(component, name):
 
 def test_components_below_the_threshold_go_to_the_group_in_coverage_order(grouped_fleet):
     data = _group_data(grouped_fleet)
-    assert data["columns"] == ["motor", "freno", "borde"]              # 10, 5 and exactly 20 % of the units
-    assert data["grouped"] == ["cubo", "rueda", "tapa"]                # 1 unit each: a tie, alphabetical
-    assert set(data["rows"][0]["cells"]) <= {"motor", "freno", "borde", "cubo", "rueda", "tapa"}
+    assert data["columns"] == ["motor", "freno", "borde"]              # 10, 5 and exactly 40 % of the units
+    assert data["grouped"] == ["codo", "cubo", "rueda", "tapa"]        # 30 % (3 units), then 1 unit each: a tie
+    assert set(data["rows"][0]["cells"]) <= {"motor", "freno", "borde", "codo", "cubo", "rueda", "tapa"}
+
+
+def test_the_threshold_is_one_constant_and_the_filters_recompute_the_valid_units(grouped_fleet, monkeypatch):
+    # Estado = Anormal leaves one valid unit (U09): every component it has is 100 % covered, the rest is 0 %
+    only = grouped_fleet.build_fleet_matrix_data("cda", None, "camion", ["Anormal"], None, today="2026-11-23")
+    assert [r["id"] for r in only["rows"]] == ["U09"] and only["columns"] == ["motor"]
+    assert only["grouped"] == ["borde", "codo", "cubo", "freno", "rueda", "tapa"]
+    # changing the constant alone changes the grouping: at 30 % the 3-unit component keeps its column
+    monkeypatch.setattr(grouped_fleet, "GROUP_COVERAGE_PCT", 30)
+    data = _group_data(grouped_fleet)
+    assert data["columns"] == ["motor", "freno", "borde", "codo"] and data["grouped"] == ["cubo", "rueda", "tapa"]
 
 
 def test_without_components_below_the_threshold_there_is_no_group(fleet, monkeypatch):
     monkeypatch.setattr(fleet, "recommendations", lambda data, units: {})
+    classified = _classified()
+    monkeypatch.setattr(fleet, "load_oil_classified",
+                        lambda client: classified[classified["componentName"] != "cubo"].copy())   # motor 4/4, freno 2/4
     data = fleet.build_fleet_matrix_data("cda", None, "camion", None, None, today="2026-11-23")
-    assert data["grouped"] == []
+    assert data["columns"] == ["motor", "freno"] and data["grouped"] == []
     block, _ = fleet.render_fleet_matrix(data, {"expanded": True}, None)
     assert not [b for b in buttons(block) if isinstance(b.id, dict) and b.id["type"] == "fleet-group"]
 
@@ -334,8 +353,9 @@ def test_collapsed_group_is_one_column_with_a_toggle_and_a_summary_per_unit(grou
     toggles = [b for b in buttons(block) if isinstance(b.id, dict) and b.id["type"] == "fleet-group"]
     assert len(toggles) == 1
     assert _prop(toggles[0], "aria-expanded") == "false"
-    assert "Otros componentes (3)" in text_of(toggles[0])
-    assert "datos en menos del 20 % de las unidades" in text_of(block)
+    assert "Otros componentes (4)" in text_of(toggles[0])
+    assert "datos en menos del 40 % de las unidades" in text_of(block)
+    assert "20 %" not in text_of(block)
     # not sortable, and the grouped components have no column of their own
     sorts = [b.id["col"] for b in buttons(block) if isinstance(b.id, dict) and b.id["type"] == "fleet-sort"]
     assert sorts == ["unit_id", "machine_status", "motor", "freno", "borde"]
@@ -354,14 +374,14 @@ def test_expanding_the_group_swaps_it_for_its_components_under_a_bar(grouped_fle
     header_rows = [c for c in walk(block) if type(c).__name__ == "Thead"][0].children
     assert len(header_rows) == 2
     bar = [th for th in header_rows[0].children if _prop(th, "scope") == "colgroup"][0]
-    assert _prop(bar, "colSpan") == 3 and "Otros componentes (3)" in text_of(bar)
+    assert _prop(bar, "colSpan") == 4 and "Otros componentes (4)" in text_of(bar)
     assert _prop(buttons(bar)[0], "aria-expanded") == "true"
     assert all(_prop(th, "rowSpan") == 2 for th in header_rows[0].children if th is not bar)
     second = [b.id["col"] for b in buttons(header_rows[1])]
     assert second == data["grouped"]                                    # coverage order, each sortable
     # the components are ordinary pill cells now, and the summary column is gone
     cells = [b.id["component"] for b in buttons(_row_of(block, "U00")) if b.id["type"] == "fleet-cell"]
-    assert cells == ["motor", "freno", "cubo", "tapa"]                  # U00 has no sample for borde / rueda
+    assert cells == ["motor", "freno", "cubo", "tapa"]                  # U00 has no sample for borde / codo / rueda
     assert "comp." not in text_of(block)
 
 
@@ -820,17 +840,31 @@ def test_kpi_tiles_count_units_then_components(frequency):
     data = frequency.build_frequency_data("cda", None, "camion", today=TODAY)
     row = frequency.render_kpis(data)
     tiles = [c for c in walk(row) if type(c).__name__ == "Card"]
-    assert len(tiles) == 5
+    assert len(tiles) == 4
     labels = [text_of(c) for c in walk(row) if getattr(c, "className", "") == "kpi-label"]
-    assert labels == ["Unidades con pendientes", "Componentes vencidos", "Próximos a vencer", "Al día", "Sin historial"]
+    assert labels == ["Unidades con pendientes", "Componentes vencidos", "Próximos a vencer", "Al día"]
     values = [text_of(c) for c in walk(row) if getattr(c, "className", "") == "kpi-value"]
-    assert values == ["40", "40", "0", "1", "39"]               # units with pending / then components
+    assert values == ["40", "40", "0", "1"]                     # units with pending / then components
     chips = [text_of(c) for c in walk(row) if getattr(c, "className", "") == "kpi-chip"]
-    assert chips == ["Solicitar muestra", "Solicitar muestra", "Atención", "Sin acción", "Revisar"]
+    assert chips == ["Solicitar muestra", "Solicitar muestra", "Atención", "Sin acción"]
+    # 80 components, 39 of them "Sin muestra": the component tiles are out of the 41 that can be evaluated
     captions = [text_of(c) for c in walk(row) if getattr(c, "className", "") == "kpi-caption"]
-    assert captions == ["de 40 unidades"] + ["de 80 componentes"] * 4
+    assert captions == ["de 40 unidades"] + ["de 41 componentes"] * 3
+    assert sum(int(v) for v in values[1:]) == 41
     gauges = [c for c in walk(row) if getattr(c, "role", None) == "progressbar"]
-    assert len(gauges) == 5 and gauges[0].to_plotly_json()["props"]["aria-valuenow"] == "100"
+    assert len(gauges) == 4 and gauges[0].to_plotly_json()["props"]["aria-valuenow"] == "100"
+    assert "Sin historial" not in text_of(row)
+
+
+def test_component_tiles_leave_out_the_components_without_a_sample(frequency):
+    # 48 mapped components, 2 without a sample: "de 46 componentes" and the three tiles add up to 46
+    data = {"counts": {"solicitar": 10, "sin_muestra": 2, "proxima": 6, "al_dia": 30},
+            "total": 48, "n_units": 12, "pending_units": 7}
+    row = frequency.render_kpis(data)
+    values = [text_of(c) for c in walk(row) if getattr(c, "className", "") == "kpi-value"]
+    captions = [text_of(c) for c in walk(row) if getattr(c, "className", "") == "kpi-caption"]
+    assert values == ["7", "10", "6", "30"] and sum(int(v) for v in values[1:]) == 46
+    assert captions == ["de 12 unidades"] + ["de 46 componentes"] * 3
 
 
 def test_criteria_card_lists_every_group(frequency):
