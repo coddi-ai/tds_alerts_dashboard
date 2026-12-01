@@ -35,6 +35,7 @@ from typing import Iterable, List, Optional
 import numpy as np
 import pandas as pd
 
+from src.data import unit_filter
 from src.data.loaders import load_maintenance_actions_all_equipment, load_maintenance_intervention_hours_daily
 from src.data.report_health import unit_key
 from src.informe_falla import catalog as c
@@ -80,13 +81,15 @@ _LOCK = threading.Lock()
 def _cargar(cliente: str):
     """(acciones query_3, horas query_7) del cliente; DataFrames vacios si no hay vistas."""
     cliente = (cliente or "").lower()
+    # Las vistas se leen por el filtro temporal de unidades: la clave incluye el alcance (ver aceite._cargar).
+    clave = (cliente, unit_filter.scope_token(cliente))
     with _LOCK:
-        guardado = _CACHE.get(cliente)
+        guardado = _CACHE.get(clave)
         if guardado and time.time() - guardado[0] < get_informe_settings().data_cache_seconds:
             return guardado[1], guardado[2]
         acciones = _preparar_acciones(load_maintenance_actions_all_equipment(cliente))
         horas = _preparar_horas(load_maintenance_intervention_hours_daily(cliente))
-        _CACHE[cliente] = (time.time(), acciones, horas)
+        _CACHE[clave] = (time.time(), acciones, horas)
         return acciones, horas
 
 

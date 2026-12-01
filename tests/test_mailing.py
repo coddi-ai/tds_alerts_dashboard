@@ -263,11 +263,16 @@ def test_unknown_frequency_is_rejected():
 # --------------------------------------------------------------------------- schedule evaluation
 
 
-def test_emin_is_due_every_day_at_1200_chile():
+def test_emin_is_due_only_on_wednesday_at_1200_chile():
+    """Ticket 05: EMIN is weekly like capstone (the daily "previous day" went out empty), at 12:00 so it leaves
+    the 11:30 daily partitioner run its 30 minutes."""
     schedule = config.MAILING_SCHEDULES["emin"]
-    for offset in range(7):
-        day = date(2026, 11, 9) + timedelta(days=offset)
-        assert periods.due_scheduled_date(schedule, at(day)) == day
+    wednesday = date(2026, 11, 11)
+    assert wednesday.weekday() == 2
+    assert periods.due_scheduled_date(schedule, at(wednesday)) == wednesday
+    for offset in (1, 2, 3, 4, 5, 6):
+        assert periods.due_scheduled_date(schedule, at(wednesday + timedelta(days=offset))) is None
+    assert periods.due_scheduled_date(schedule, at(wednesday - timedelta(days=1))) is None
 
 
 def test_capstone_is_due_only_on_wednesday():
@@ -283,7 +288,7 @@ def test_capstone_is_due_only_on_wednesday():
 
 def test_not_due_before_1200_nor_after_the_grace_window():
     schedule = config.MAILING_SCHEDULES["emin"]
-    day = date(2026, 11, 10)
+    day = date(2026, 11, 11)  # a Wednesday
     assert periods.due_scheduled_date(schedule, at(day, 11, 59)) is None
     assert periods.due_scheduled_date(schedule, at(day, 12, 0)) == day
     assert periods.due_scheduled_date(schedule, at(day, 12, 14)) == day
@@ -292,7 +297,7 @@ def test_not_due_before_1200_nor_after_the_grace_window():
 
 def test_schedule_stays_at_1200_chile_across_the_daylight_saving_change():
     schedule = config.MAILING_SCHEDULES["emin"]
-    before, after = date(2026, 9, 2), date(2026, 9, 9)  # invierno (UTC-4) y verano (UTC-3)
+    before, after = date(2026, 9, 2), date(2026, 9, 9)  # two Wednesdays: invierno (UTC-4) y verano (UTC-3)
     m_before, m_after = periods.scheduled_moment(schedule, before), periods.scheduled_moment(schedule, after)
     assert (m_before.hour, m_after.hour) == (12, 12)
     assert m_before.utcoffset() != m_after.utcoffset()
@@ -307,11 +312,11 @@ def test_mailing_schedules_hold_exactly_the_intended_values():
     """Guards against a temporary test schedule being committed (01.1)."""
     assert config.MAILING_TIMEZONE == "America/Santiago"
     assert config.MAILING_SCHEDULES == {
-        "emin": {"frequency": "daily", "time": "12:00"},
+        "emin": {"frequency": "weekly", "weekday": "wednesday", "time": "12:00"},
         "capstone": {"frequency": "weekly", "weekday": "wednesday", "time": "08:30"},
     }
     assert SHIPPED_PARTITION_DEPENDENCY == {"emin": "daily", "capstone": "weekly"}
-    assert SHIPPED_REQUIRE_ALERTS == {"capstone"}  # EMIN has days without alerts: never blocked for that
+    assert SHIPPED_REQUIRE_ALERTS == {"capstone"}  # EMIN's quiet period is a real result: never blocked for it
 
 
 @pytest.mark.parametrize("zone", ["Asia/Tokyo", "America/New_York", "Europe/Madrid", "UTC", "Pacific/Auckland"])
@@ -319,10 +324,10 @@ def test_schedule_is_evaluated_in_chile_time_whatever_the_machine_zone(zone):
     """`now` expressed in any machine zone fires at 12:00 Chile, never at 12:00 of that zone."""
     schedule = config.MAILING_SCHEDULES["emin"]
     machine = ZoneInfo(zone)
-    day = date(2026, 11, 10)
-    chile_noon = datetime(2026, 11, 10, 12, 0, tzinfo=SANTIAGO)
+    day = date(2026, 11, 11)  # a Wednesday
+    chile_noon = datetime(2026, 11, 11, 12, 0, tzinfo=SANTIAGO)
     assert periods.due_scheduled_date(schedule, chile_noon.astimezone(machine)) == day
-    local_noon = datetime(2026, 11, 10, 12, 0, tzinfo=machine)
+    local_noon = datetime(2026, 11, 11, 12, 0, tzinfo=machine)
     if local_noon.astimezone(SANTIAGO).strftime("%H:%M") != "12:00":
         assert periods.due_scheduled_date(schedule, local_noon) is None
 
@@ -330,7 +335,7 @@ def test_schedule_is_evaluated_in_chile_time_whatever_the_machine_zone(zone):
 def test_chile_1200_is_fixed_in_chile_time_across_a_daylight_saving_change_seen_from_another_zone():
     schedule = config.MAILING_SCHEDULES["emin"]
     tokyo = ZoneInfo("Asia/Tokyo")  # no daylight saving: its offset to Chile moves when Chile changes
-    for day in (date(2026, 9, 4), date(2026, 9, 7)):  # before and after Chile's spring forward (Sep 6)
+    for day in (date(2026, 9, 2), date(2026, 9, 9)):  # Wednesdays before and after Chile's spring forward (Sep 6)
         moment = periods.scheduled_moment(schedule, day)
         assert (moment.hour, moment.minute) == (12, 0)
         assert periods.due_scheduled_date(schedule, moment.astimezone(tokyo)) == day
@@ -356,8 +361,8 @@ def test_scheduler_tick_runs_each_due_client_once_per_day():
     assert [c for c, _ in noon] == ["emin"]
     next_day = scheduler.tick(at(wednesday + timedelta(days=1)))
     join()
-    assert [c for c, _ in next_day] == ["emin"]  # on Thursday only the daily one runs
-    assert len(started) == 3
+    assert next_day == []  # both are weekly now: on Thursday nothing runs
+    assert len(started) == 2
 
 
 def test_scheduler_runs_by_default_in_production_and_can_be_switched_off(production, monkeypatch):
@@ -823,12 +828,12 @@ def test_context_in_production_keeps_the_ticket_01_defaults(flask_app, productio
     assert [r["email"] for r in ctx["recipients"] if r["locked"]] == LOCKED_TECHS
 
 
-def test_context_for_emin_is_daily(flask_app):
+def test_context_for_emin_is_weekly_like_capstone(flask_app):
     admin = as_user(flask_app, ADMIN)
-    ctx = get_mailing_context("emin", admin, now=at(date(2026, 11, 10), 15, 0))
-    assert ctx["report_title"] == "Resumen Diario de Alertas"
-    assert ctx["period"]["text"] == "09/11/2026 (último día)"
-    assert ctx["schedule_description"] == "se envía automáticamente todos los días a las 12:00 (hora de Chile)"
+    ctx = get_mailing_context("emin", admin, now=at(date(2026, 11, 11), 15, 0))
+    assert ctx["report_title"] == "Resumen Semanal de Alertas"
+    assert ctx["period"]["text"] == "02/11/2026 – 08/11/2026 (semana anterior, lunes a domingo)"
+    assert ctx["schedule_description"] == "se envía automáticamente los miércoles a las 12:00 (hora de Chile)"
 
 
 def test_context_for_unconfigured_client_says_so(flask_app):
@@ -1239,3 +1244,247 @@ def test_a_regular_scheduled_send_never_asks_for_the_erratum(builder, sent):
     run_scheduled("capstone", date(2026, 11, 11))
     assert [r.erratum for r in builder.calls] == [False]
     assert sent["calls"][0]["subject"] == "[CODDI] Monitoreo de Alertas 11/11/2026"
+
+
+# --------------------------------------------------------------------------- ticket 05: the empty EMIN e-mail
+#
+# Root cause (see src/mailing/config.py, MAILING_SCHEDULES): EMIN was DAILY ("the previous calendar day"), but its
+# alerts reach the server with a median delay of ~53 h, so that day was empty when the e-mail was built. The
+# tests below pin the fix (EMIN weekly) and the safeguards: an empty period and a failed load are different
+# outcomes, and every send logs the data behind it.
+
+
+def _alerts_frame(rows):
+    from tests.test_alert_summary_email import _frame  # the page/e-mail parity tests' own alert frame
+
+    return _frame(rows)
+
+
+def _install(monkeypatch, tmp_path, rows, client="emin"):
+    from tests.alert_partition_support import install_alerts
+
+    install_alerts(monkeypatch, tmp_path, _alerts_frame(rows), client=client)
+
+
+def alert_summary_module():
+    from src.mailing import alert_summary
+
+    return alert_summary
+
+
+def _unknown_clients(schedules, recipients_registry, *others):
+    """Mailing client keys that are not a dashboard client (`src.data.catalog.CLIENTS`, lower-cased)."""
+    from src.data.catalog import CLIENTS
+
+    known = {name.lower() for name in CLIENTS}
+    keys = set(schedules) | set(recipients_registry)
+    for other in others:
+        keys |= set(other)
+    return sorted(keys - known)
+
+
+def test_every_mailing_client_key_is_a_dashboard_client():
+    """A misspelled key (`enim`, `Emin`, `emin `) returns zero alerts without any error: it must fail here."""
+    assert _unknown_clients(
+        config.MAILING_SCHEDULES, config.MAILING_RECIPIENTS,
+        config.MAILING_PARTITION_DEPENDENCY, config.MAILING_REQUIRE_ALERTS, SHIPPED_TECHNICAL_ONLY,
+    ) == []
+    assert all(key == config.normalize_client(key) for key in set(config.MAILING_SCHEDULES) | set(config.MAILING_RECIPIENTS))
+    assert set(config.MAILING_SCHEDULES) <= set(config.MAILING_RECIPIENTS)  # nobody is scheduled without recipients
+
+
+@pytest.mark.parametrize("typo", ["enim", "Emin", "emin ", "capstone-", "emín"])
+def test_the_configuration_check_catches_a_misspelled_client_key(typo):
+    schedules = {**config.MAILING_SCHEDULES, typo: {"frequency": "weekly", "weekday": "wednesday", "time": "12:00"}}
+    assert _unknown_clients(schedules, config.MAILING_RECIPIENTS) == [typo]
+    recipient_registry = {**config.MAILING_RECIPIENTS, typo: []}
+    assert _unknown_clients(config.MAILING_SCHEDULES, recipient_registry) == [typo]
+
+
+def test_regression_emin_summary_has_content_when_its_alerts_arrive_late(monkeypatch, tmp_path, flask_app):
+    """The confirmed root cause. Snapshot of the data at the send time, Wednesday 11/11/2026: the alerts of the
+    last two days (9 and 10 Nov) have not arrived yet (EMIN's alerts take ~53 h). The old daily period (the
+    previous day, 10/11) was empty on that snapshot; the whole previous week has the alerts that did arrive."""
+    _install(monkeypatch, tmp_path, [
+        {"UnitId": "BULL-1", "sistema": "motor", "Timestamp": "2026-11-03 16:00"},
+        {"UnitId": "BULL-1", "sistema": "motor", "Timestamp": "2026-11-04 16:00"},
+        {"UnitId": "BULL-2", "sistema": "frenos", "Timestamp": "2026-11-06 16:00"},
+    ])
+    send_day = date(2026, 11, 11)
+    assert config.MAILING_SCHEDULES["emin"]["frequency"] == "weekly"
+
+    old_period = periods.compute_period("daily", send_day)  # what EMIN used to cover: 10/11
+    assert alert_summary_module().load_period_records("emin", old_period.start, old_period.end) == []  # the bug
+
+    preview = build_preview("emin", as_user(flask_app, ADMIN), now=at(send_day))
+    assert "3 alertas en 2 unidades" in preview["html"]
+    assert "Sin alertas registradas en el período." not in preview["html"]
+
+
+@pytest.mark.parametrize(
+    "send_day, day",
+    [
+        (date(2026, 11, 18), date(2026, 11, 17)),
+        (date(2026, 1, 1), date(2025, 12, 31)),     # across the year
+        (date(2026, 9, 7), date(2026, 9, 6)),       # the 23-hour day: Chile springs forward the night of Sep 5-6
+        (date(2026, 4, 6), date(2026, 4, 5)),       # the 25-hour day: Chile falls back the night of Apr 4-5
+    ],
+)
+def test_daily_period_is_the_previous_calendar_day_with_inclusive_start_and_end(send_day, day):
+    period = periods.compute_period("daily", send_day)
+    assert (period.start, period.end) == (day, day) and period.days == 1
+
+
+DST_SPRING_FORWARD_BUG = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Known defect of the filter the Alertas page shares (`filter_prepared_rows`, `_filter_alerts`): Chile springs "
+        "forward at local midnight, so the boundary of Sunday 06/09/2026 does not exist, `to_utc_naive` returns NaT and "
+        "the filter is IGNORED (open bound) instead of cut at the real instant. Fixing it changes the page too."
+    ),
+)
+DST_25_HOUR_DAY_BUG = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Same shared filter: the end of a day is the start of that day + a fixed 24 h, so on the 25-hour day "
+        "(Saturday 04/04/2026) the repeated hour 23:00-24:00 belongs to no day. Only a one-day period is affected."
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "day, inside, outside",
+    [
+        # 17/11 in summer (UTC-3): 00:00 local = 03:00 UTC, 23:59 local = 02:59 UTC of the 18th.
+        (date(2026, 11, 17), ["2026-11-17 03:00", "2026-11-17 15:00", "2026-11-18 02:59"],
+         ["2026-11-17 02:59", "2026-11-18 03:00"]),
+        # 04/04: the 25-hour day (the clocks fall back 24:00 -> 23:00, UTC-3 -> UTC-4): 03:00 UTC to 04:00 UTC of the 5th.
+        pytest.param(date(2026, 4, 4), ["2026-04-04 03:00", "2026-04-05 03:59"], ["2026-04-04 02:59", "2026-04-05 04:00"],
+                     marks=DST_25_HOUR_DAY_BUG),
+        # 05/04, the day after: 24 hours again, from 04:00 UTC to 04:00 UTC of the 6th.
+        (date(2026, 4, 5), ["2026-04-05 04:00", "2026-04-06 03:59"], ["2026-04-05 03:59", "2026-04-06 04:00"]),
+        # 06/09: the 23-hour day (the clocks jump 00:00 -> 01:00, UTC-4 -> UTC-3): 04:00 UTC to 03:00 UTC of the 7th.
+        pytest.param(date(2026, 9, 6), ["2026-09-06 04:00", "2026-09-07 02:59"], ["2026-09-06 03:59", "2026-09-07 03:00"],
+                     marks=DST_SPRING_FORWARD_BUG),
+    ],
+)
+def test_the_chile_day_filter_keeps_00_00_and_23_59_and_drops_the_neighbours(monkeypatch, day, inside, outside):
+    from src.data import loaders
+
+    stamps = inside + outside
+    frame = _alerts_frame([{"UnitId": f"U-{i}", "sistema": "motor", "Timestamp": s} for i, s in enumerate(stamps)])
+    monkeypatch.setattr(loaders, "load_alerts_for_scope", lambda client, **kwargs: frame)
+    kept = alert_summary_module().load_period_records("emin", day, day)
+    assert sorted(r.unit for r in kept) == sorted(f"U-{i}" for i in range(len(inside)))
+
+
+@DST_SPRING_FORWARD_BUG
+def test_a_week_ending_on_the_spring_forward_sunday_leaves_out_the_next_days(monkeypatch):
+    """The realistic case of that defect: the weekly e-mail sent Wed 09/09/2026 covers Mon 31/08 - Sun 06/09."""
+    from src.data import loaders
+
+    frame = _alerts_frame([
+        {"UnitId": "IN", "sistema": "motor", "Timestamp": "2026-09-07 02:59"},    # Sun 06/09 23:59 Chile (UTC-3)
+        {"UnitId": "OUT", "sistema": "motor", "Timestamp": "2026-09-07 03:00"},   # Mon 07/09 00:00 Chile
+    ])
+    monkeypatch.setattr(loaders, "load_alerts_for_scope", lambda client, **kwargs: frame)
+    period = periods.compute_period("weekly", date(2026, 9, 9))
+    assert [r.unit for r in alert_summary_module().load_period_records("emin", period.start, period.end)] == ["IN"]
+
+
+def test_a_failing_loader_aborts_the_scheduled_send_and_never_builds_an_empty_email(monkeypatch, sent, caplog):
+    from src.data import loaders
+    from src.data.alert_partitions import AlertPartitionError
+
+    calls = []
+
+    def broken(client, **kwargs):
+        calls.append(client)
+        raise AlertPartitionError("Could not read alert partition")
+
+    monkeypatch.setattr(loaders, "load_alerts_for_scope", broken)
+    with caplog.at_level(logging.INFO):
+        result = run_scheduled("emin", date(2026, 11, 11), sleep=lambda seconds: None)
+    assert result == "failed"
+    assert sent["calls"] == []  # nothing went out: in particular no "Sin alertas" e-mail
+    assert len(calls) == len(config.get_retry_delays()) + 1  # retried as ticket 01 defines, then gave up
+    assert state.read("emin", date(2026, 11, 11))["status"] == "failed"
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("UNAVAILABLE" in message and "client=emin" in message for message in errors)
+    assert any("FAILED after" in message for message in errors)
+    assert not any("Sin alertas" in r.getMessage() for r in caplog.records)
+
+
+def test_a_client_without_alert_partitions_is_data_unavailable_not_an_empty_period(monkeypatch, tmp_path, flask_app, sent):
+    """A mismatched client id (or a missing data root) used to read as "no alerts" with no error at all."""
+    monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path / "nothing-here"))
+    admin = as_user(flask_app, ADMIN)
+    with pytest.raises(MailingError) as preview_error:
+        build_preview("emin", admin, now=at(date(2026, 11, 11)))
+    assert preview_error.value.code == "data_unavailable"
+    with pytest.raises(MailingError) as send_error:  # the manual send shows it instead of sending
+        send_manual("emin", [TECH], admin, now=at(date(2026, 11, 11)))
+    assert send_error.value.code == "data_unavailable" and sent["calls"] == []
+    assert "Sin alertas" not in send_error.value.user_message
+
+
+def test_a_successful_load_with_zero_alerts_sends_the_empty_state_email(monkeypatch, tmp_path, sent, caplog):
+    _install(monkeypatch, tmp_path, [{"UnitId": "BULL-1", "sistema": "motor", "Timestamp": "2026-10-01 16:00"}])
+    with caplog.at_level(logging.INFO):
+        assert run_scheduled("emin", date(2026, 11, 11)) == "sent"
+    assert len(sent["calls"]) == 1
+    html = sent["calls"][0]["html"]
+    assert "0 alertas en 0 unidades" in html and "Sin alertas registradas en el período." in html
+    assert "02/11/2026 – 08/11/2026" in html  # the period dates stay in the empty state
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "ZERO alerts" in r.getMessage()]
+    assert len(warnings) == 1 and "client=emin" in warnings[0] and "period=2026-11-02..2026-11-08" in warnings[0]
+
+
+def test_every_send_logs_the_data_behind_it(monkeypatch, tmp_path, sent, flask_app, caplog):
+    _install(monkeypatch, tmp_path, [
+        {"UnitId": "BULL-1", "sistema": "motor", "Timestamp": "2026-11-03 16:00"},
+        {"UnitId": "BULL-1", "sistema": "motor", "Timestamp": "2026-11-04 16:00"},
+        {"UnitId": "BULL-2", "sistema": "frenos", "Timestamp": "2026-11-06 16:00"},
+        {"UnitId": "BULL-3", "sistema": "frenos", "Timestamp": "2026-11-10 16:00"},  # same week partition, outside the period
+    ])
+    with caplog.at_level(logging.INFO):
+        run_scheduled("emin", date(2026, 11, 11))
+        send_manual("emin", [TECH], as_user(flask_app, ADMIN), now=at(date(2026, 11, 11)))
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("mailing send |")]
+    assert len(lines) == 2  # scheduled + manual
+    for line in lines:
+        assert "client=emin period=2026-11-02..2026-11-08 alerts_loaded=4 alerts_after_filters=3 affected_units=2" in line
+    assert "3 alertas en 2 unidades" in sent["calls"][0]["html"]  # the e-mail shows what the log says
+
+
+def test_a_send_log_without_a_built_report_says_so_instead_of_inventing_numbers(builder, sent, caplog):
+    with caplog.at_level(logging.INFO):
+        run_scheduled("capstone", date(2026, 11, 11))
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("mailing send |"))
+    assert "data: client=capstone none (report not built, or the builder gave no data summary)" in line
+
+
+@pytest.mark.parametrize("client", ["emin", "capstone"])
+def test_builder_totals_equal_the_alertas_page_for_emin_and_capstone(monkeypatch, tmp_path, client):
+    """The e-mail and the page read the same partitions: same total, same units."""
+    from dashboard.callbacks import alerts_callbacks
+    from src.mailing import alert_stats as stats
+
+    _install(monkeypatch, tmp_path, [
+        {"UnitId": "U-1", "sistema": "motor", "Timestamp": "2026-11-03 16:00"},
+        {"UnitId": "U-1", "sistema": "motor", "Timestamp": "2026-11-04 16:00"},
+        {"UnitId": "U-2", "sistema": "frenos", "Timestamp": "2026-11-06 16:00"},
+        {"UnitId": "U-3", "sistema": "motor", "Timestamp": "2026-11-09 02:59"},   # Sun 8/11 23:59 Chile: inside
+        {"UnitId": "U-3", "sistema": "motor", "Timestamp": "2026-11-09 03:00"},   # Mon 9/11 00:00 Chile: outside
+        {"UnitId": "U-4", "sistema": "motor", "Timestamp": "2026-10-30 16:00"},   # the week before: outside
+    ], client=client)
+    start, end = date(2026, 11, 2), date(2026, 11, 8)
+    records = alert_summary_module().load_period_records(client, start, end)
+    caption = alerts_callbacks.update_general_tab(client, start.isoformat(), end.isoformat(), {})[5]
+    assert f"Mostrando {len(records)} alertas de {len(stats.unit_counts(records))} unidades" in caption
+    assert (len(records), len(stats.unit_counts(records))) == (4, 3)
+
+    request = report.ReportRequest(client, "weekly", start, end, date(2026, 11, 11))
+    meta = alert_summary_module().build_alert_summary(request).meta
+    assert (meta["total_alerts"], meta["affected_units"]) == (4, 3)
+    assert meta["alerts_after_filters"] == 4 and meta["alerts_loaded"] >= 4

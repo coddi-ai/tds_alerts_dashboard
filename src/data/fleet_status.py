@@ -65,6 +65,7 @@ from src.data.loaders import (
     load_maintenance_equipment_status,
     load_telemetry_unit_health,
 )
+from src.data import unit_filter
 from src.data.unit_ids import normalize_unit_id, unit_key
 
 logger = logging.getLogger(__name__)
@@ -727,15 +728,32 @@ def _read_cached(path: str, mtime_ns: int, size: int) -> pd.DataFrame:
     return frame
 
 
+@lru_cache(maxsize=16)
+def _read_scoped(path: str, mtime_ns: int, size: int, client: str, scope: str) -> pd.DataFrame:
+    """The generation of the file narrowed to the units a restricted viewer may see (unit filter).
+
+    Cached like the file itself so the frame handed back is the SAME object until the file changes: the
+    overview's own cache recognises a generation by identity. `scope` is the key's reason to exist:
+    it names the approved list, so editing the list retires the entry (`unit_filter.scope_token`)."""
+    return unit_filter.restrict_frame(_read_cached(path, mtime_ns, size), client, "unit_id")
+
+
 def load_fleet_status(client: str, root=None) -> pd.DataFrame:
     """The client's golden frame, as the last successful run left it. Raises :class:`FleetStatusUnavailable`
-    when there is none or it cannot be read: callers say so and do not rebuild it from raw data."""
+    when there is none or it cannot be read: callers say so and do not rebuild it from raw data.
+
+    The file always holds every unit of the client (the build runs outside any request, so the unit filter
+    never touches it); a viewer who may only see some units gets those rows, from here, so every consumer
+    (the overview, the criteria, the Unit Detail's source spellings) is narrowed in one place."""
     path = golden_path(client, root)
     try:
         stat = path.stat()
     except OSError as exc:
         raise FleetStatusUnavailable(f"the fleet status of {client} has not been generated ({path})") from exc
     try:
+        scope = unit_filter.scope_token(client)
+        if scope:
+            return _read_scoped(str(path), stat.st_mtime_ns, stat.st_size, str(client or "").lower(), scope)
         return _read_cached(str(path), stat.st_mtime_ns, stat.st_size)
     except FleetStatusUnavailable:
         raise

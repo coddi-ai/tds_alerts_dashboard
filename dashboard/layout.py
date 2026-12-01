@@ -19,6 +19,7 @@ from config.client_services import is_service_enabled
 from dashboard.components.erp_chips import nav_badge_children
 from dashboard.components.language_selector import create_language_selector, LANGUAGE_SYNC_STORE_ID
 from dashboard.auth import current_dashboard_user_data, is_admin
+from dashboard.callbacks.unit_filter_callbacks import UNIT_FILTER_NOTICE_ID
 from dashboard.services_registry import (
     SERVICE_SECTIONS,
     nav_icon,
@@ -45,7 +46,7 @@ def _erp_pending_count(client: Optional[str]) -> Optional[int]:
     if not client:
         return None
     try:
-        return len(erp_warning_store.read(client, "pending"))
+        return len(erp_warning_store.read_visible(client, "pending"))
     except Exception:  # unreadable parquet, unknown client folder...
         return None
 
@@ -667,6 +668,9 @@ def create_main_dashboard(user_data: dict) -> html.Div:
 
     # Content area with proper spacing from header and sidebar
     content_area = html.Div([
+        # Limited-view notice of the temporary unit filter: empty unless the viewer's client has one
+        # (dashboard/callbacks/unit_filter_callbacks.py)
+        html.Div(id=UNIT_FILTER_NOTICE_ID),
         # Routed page content
         dash.page_container
     ], id='app-content-wrapper', style={

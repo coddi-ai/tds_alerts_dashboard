@@ -1,0 +1,49 @@
+# =============================================================================
+# TEMPORARY UNIT FILTER
+# =============================================================================
+# Capstone reduced the number of monitored units for the rest of the year. The
+# pipelines keep collecting and storing every unit; this file only decides what
+# the platform SHOWS and what the alert e-mails MENTION. It is the one place
+# that lists the units: the dashboard and the mailing service both read it.
+# (Code: src/data/unit_filter.py.)
+#
+# What a client listed here gets
+#   * Dashboard: users of the client (any non-admin) see only the units below,
+#     in every list, selector, chart, metric, table, report and direct link.
+#     Admin (internal) users keep seeing the whole fleet.
+#   * Alert e-mails: only alerts of the units below, for EVERY recipient of the
+#     client's e-mail (client contacts and Coddi alike: it is one e-mail).
+#   * Notice: the `notice` text, shown to those users on every page.
+#
+# Nothing else changes: alerts are still generated and stored for every unit.
+#
+# How to remove it (no code change, no restart: the file is re-read when it
+# changes)
+#   * whole filter ......... `enabled: false`, or delete this file
+#   * one client ........... delete its entry under `clients`, or give it
+#                            `enabled: false`
+#   * only the notice ...... delete the client's `notice` line (or leave it empty)
+#
+# Unit names are matched ignoring case, separators and zero padding, so `CA90`
+# also matches the data's `CA-90`.
+#
+# Valid through the end of 2026 (review on 2027-01-01). The filter does NOT
+# switch itself off on that date: remove it here when the full service returns.
+# =============================================================================
+
+enabled: true
+
+clients:
+  capstone:
+    units:
+      - CA90
+      - CA82
+      - CA88
+      - CA50
+      - CA53
+      - CA81
+      - CA83
+      - CA86
+      - CA45
+      - CA32
+    notice: "Está visualizando un subconjunto de su flota. Contáctenos para más información."

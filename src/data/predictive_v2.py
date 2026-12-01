@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 
 from src.utils.logger import get_logger
 from src.utils.file_utils import safe_read_parquet
+from src.data import unit_filter
 from src.data.catalog import dashboard_data_root
 
 logger = get_logger(__name__)
@@ -212,10 +213,12 @@ def _generation_for_last_n_weeks(base: Path, n: int = _DEFAULT_WEEKS) -> tuple:
 
 # ── High-level table readers ────────────────────────────────────────────────
 
+@unit_filter.scoped("Unit")
 def load_risk_scores(client: str, component: str) -> pd.DataFrame:
     return read_last_n_weeks(risk_scores_base_path(client, component))
 
 
+@unit_filter.scoped("Unit")
 def load_unit_status_summary(client: str, component: str) -> pd.DataFrame:
     return read_latest_partition(unit_status_summary_base_path(client, component))
 
@@ -230,6 +233,7 @@ def latest_risk_scores_run(client: str, component: str) -> Optional[tuple]:
     return year, week
 
 
+@unit_filter.scoped("Unit")
 def load_unit_failure_analisis(client: str, component: str, run: Optional[tuple] = None) -> pd.DataFrame:
     """`unit_failure_analisis` (Data Contract v2.3): one AI-written diagnosis per unit
     for its worst mode, wide format, published every run. Source of the Análisis
@@ -250,6 +254,7 @@ def load_unit_failure_analisis(client: str, component: str, run: Optional[tuple]
     return pd.DataFrame()
 
 
+@unit_filter.scoped("Unit")
 def load_unit_state_history(client: str, component: str) -> pd.DataFrame:
     """`Unit`, `Fecha`, `estado`, `year`, `week` from every `unit_failure_analisis`
     partition - the predictive state of each unit run by run, not only the latest.
@@ -304,16 +309,19 @@ def read_all_partitions(base: Path) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
+@unit_filter.scoped("Unit")
 def load_unit_status_history(client: str, component: str) -> pd.DataFrame:
     """`unit_status_summary` from every run (one partition per week), not only the latest."""
     return read_all_partitions(unit_status_summary_base_path(client, component))
 
 
+@unit_filter.scoped("Unit")
 def load_risk_scores_history(client: str, component: str) -> pd.DataFrame:
     """Long-format `risk_scores` from every available week."""
     return read_all_partitions(risk_scores_base_path(client, component))
 
 
+@unit_filter.scoped("Unit")
 def load_signal_daily_status(client: str, component: str) -> pd.DataFrame:
     return read_last_n_weeks(signal_daily_status_base_path(client, component))
 
@@ -375,15 +383,19 @@ def risk_levels_to_wide(df_long: pd.DataFrame) -> pd.DataFrame:
 
 
 @lru_cache(maxsize=16)
-def _risk_levels_cached(client: str, component: str, mtime_ns: int, size: int) -> pd.DataFrame:
+def _risk_levels_cached(client: str, component: str, mtime_ns: int, size: int, scope: str = "") -> pd.DataFrame:
+    # `scope` keys the cache because `load_risk_scores` narrows to the viewer's units (unit filter).
     return risk_levels_to_wide(load_risk_scores(client, component))
 
 
 def load_risk_levels(client: str, component: str) -> pd.DataFrame:
     """Wide `risk_level` frame of the same `risk_scores` window the Predictivo pages
-    read (see `risk_scores_to_wide`), cached on the partitions' generation."""
+    read (see `risk_scores_to_wide`), cached on the partitions' generation (and on the
+    unit-filter scope, so the whole-fleet frame is never served to a restricted viewer)."""
     mtime_ns, size = risk_scores_generation(client, component)
-    return _risk_levels_cached((client or "").lower(), component, mtime_ns, size).copy()
+    return _risk_levels_cached(
+        (client or "").lower(), component, mtime_ns, size, unit_filter.scope_token(client)
+    ).copy()
 
 
 def units_without_data(client: str, component: str) -> set:
@@ -463,6 +475,7 @@ def _load_oil_meter_history_cached(base: str, mtime_ns: int, size: int) -> pd.Da
     return df.drop_duplicates(subset=["Unit", "Fecha"], keep="last").sort_values(["Unit", "Fecha"])
 
 
+@unit_filter.scoped("Unit")
 def load_oil_meter_history(client: str, component: str, unit: str) -> pd.DataFrame:
     """`oil_meter_history` rows for one unit, full history (Unit, Fecha,
     ciclo_motor, `{Metal}_acum_total`...). The running totals reset with every
@@ -530,6 +543,7 @@ def _read_cumulative_curve_cached(path: str, mtime_ns: int, size: int):
     return df, attrs
 
 
+@unit_filter.scoped("Unit")
 def read_cumulative_risk_curve(client: str, component: str) -> Optional[pd.DataFrame]:
     """Dedicated reader for `cumulative_risk_curve` (Change 6).
 

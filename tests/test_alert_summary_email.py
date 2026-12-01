@@ -401,7 +401,13 @@ def test_a_custom_subject_is_the_subject_of_the_html_too():
 
 
 def test_daily_email_variant():
-    content = render(records_for({"BULL-1": 2}), client="emin", send=date(2026, 11, 10))
+    # No client is daily any more (EMIN moved to weekly in ticket 05), but the builder still supports it.
+    schedule = {"frequency": "daily", "time": "12:00"}
+    send = date(2026, 11, 10)
+    content = alert_summary.render_alert_summary(
+        "emin", schedule, periods.compute_period("daily", send), send, records_for({"BULL-1": 2}),
+        "https://dash.example/alertas",
+    )
     assert "Resumen Diario de Alertas" in content.html and "Resumen Semanal" not in content.html
     assert "Flota Emin · Período 09/11/2026<" in content.html
     assert "último día" in content.html

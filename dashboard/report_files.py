@@ -29,6 +29,7 @@ from flask import Response, make_response, redirect, request, stream_with_contex
 from config.client_services import is_service_dummy, is_service_enabled, normalize_client_id
 from config.users import USERS
 from dashboard.auth import resolve_authenticated_username
+from src.data import unit_filter
 from src.data.report_store import (
     TECHNIQUE_SYSTEMS,
     ReportNotFound,
@@ -99,6 +100,10 @@ def report_file_response(app_root: str):
     if entry is None:
         return _plain(400, t("report_files.invalid_key"))
     if entry.system not in visible_systems(client, entry.technique):
+        return _plain(404, t("report_files.not_found"))
+    if not unit_filter.is_unit_visible(client, entry.unit):
+        # The key names the unit: a hidden unit's report cannot be opened by typing its address.
+        logger.warning(f"Reporte denegado: unidad '{entry.unit}' fuera de la vista de '{username}' (cliente '{client}')")
         return _plain(404, t("report_files.not_found"))
 
     store = get_report_store()

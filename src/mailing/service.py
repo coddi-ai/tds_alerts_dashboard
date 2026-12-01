@@ -270,7 +270,10 @@ def send_manual(
         custom = None
         if custom_subject or custom_period:
             custom = "custom" + (f" period={custom_period.start}..{custom_period.end}" if custom_period else "")
-        _log_attempt(key, TRIGGER_MANUAL, requested_by, content.subject, final, outcome, attempt=1, custom=custom)
+        _log_attempt(
+            key, TRIGGER_MANUAL, requested_by, content.subject, final, outcome, attempt=1, custom=custom,
+            meta=content.meta,
+        )
         if outcome.ok:
             _manual_last_success[key] = time.monotonic()
             return _result("sent", content.subject, final, None)
@@ -301,6 +304,11 @@ def alerts_generated_problem(client: str, scheduled_date: date) -> Optional[str]
     Counts the client's alerts of the e-mail's period with the very pipeline the e-mail uses
     (`alert_summary.load_period_records`: the partitions, Chile days), so what is checked is what would be sent.
     Unreadable data counts as a problem too: the e-mail is not built on data that cannot be read.
+
+    The count is of ALL the client's alerts, not only those of the units a temporary unit filter lets the
+    e-mail mention (`config/unit_filter.yaml`, applied by `alert_summary.mailable_records`): this check asks
+    whether the alert CREATION ran, and a week whose alerts all belong to filtered-out units still ran. That
+    week sends the (empty) e-mail, like Emin's empty days. The number never leaves this function.
     """
     key = config.normalize_client(client)
     if key not in config.MAILING_REQUIRE_ALERTS:
@@ -376,6 +384,7 @@ def run_scheduled(
     subject = periods.build_subject(scheduled_date)
 
     for attempt in range(1, attempts + 1):
+        content = None  # a build that fails (data unavailable...) leaves no data to log
         try:
             content = _build_report(key, schedule, scheduled_date)
             subject = content.subject
@@ -385,7 +394,10 @@ def run_scheduled(
         except Exception:  # noqa: BLE001 - a scheduler thread must survive anything
             logger.exception("mailing: unexpected error in scheduled send (client=%s)", key)
             outcome = delivery.DeliveryResult(False, GENERIC_BUILD_ERROR)
-        _log_attempt(key, TRIGGER_SCHEDULED, None, subject, emails, outcome, attempt=attempt)
+        _log_attempt(
+            key, TRIGGER_SCHEDULED, None, subject, emails, outcome, attempt=attempt,
+            meta=content.meta if content else None,
+        )
         if outcome.ok:
             state.finish(key, scheduled_date, "sent")
             return "sent"
@@ -441,6 +453,7 @@ def send_erratum(client: str, send_date: date) -> str:
 
     emails = recipients.scheduled_emails(key)
     subject = periods.build_subject(send_date, erratum=True)
+    content = None
     try:
         content = _build_report(key, schedule, send_date, erratum=True)
         subject = content.subject
@@ -450,7 +463,7 @@ def send_erratum(client: str, send_date: date) -> str:
     except Exception:  # noqa: BLE001
         logger.exception("mailing: unexpected error in the erratum send (client=%s)", key)
         outcome = delivery.DeliveryResult(False, GENERIC_BUILD_ERROR)
-    _log_attempt(key, TRIGGER_ERRATUM, None, subject, emails, outcome, attempt=1)
+    _log_attempt(key, TRIGGER_ERRATUM, None, subject, emails, outcome, attempt=1, meta=content.meta if content else None)
     if outcome.ok:
         state.finish(key, send_date, "sent", kind=state.KIND_ERRATUM)
         return "sent"
@@ -473,16 +486,34 @@ def _log_attempt(
     outcome: delivery.DeliveryResult,
     attempt: int,
     custom: Optional[str] = None,
+    meta: Optional[dict] = None,
 ) -> None:
-    """One line per attempt. Never the HTML body, never the Lambda URL."""
+    """One line per attempt. Never the HTML body, never the Lambda URL.
+
+    `meta` is the built report's `meta`: the data behind the e-mail (client, period, alerts loaded, alerts
+    left after the filters, affected units). Without it (the build failed, so nothing was built) the line
+    says so instead of leaving the data out silently.
+    """
     result = "sent" if outcome.ok else "failed"
     per_recipient: List[str] = [f"{email}={result}" for email in emails]
     logger.info(
         "mailing send | client=%s trigger=%s requested_by=%s environment=%s host=%s attempt=%d "
-        "subject=%r recipients=%s results=[%s]%s%s",
+        "subject=%r recipients=%s results=[%s]%s%s | %s",
         client, trigger, requested_by or "-", config.environment_name(), config.get_hostname(),
         attempt, subject, list(emails),
         ", ".join(per_recipient),
         "" if outcome.ok else f" reason={outcome.reason!r}",
         f" {custom}" if custom else "",
+        _data_summary(client, meta),
+    )
+
+
+def _data_summary(client: str, meta: Optional[dict]) -> str:
+    """`data: client=emin period=2026-11-23..2026-11-29 alerts_loaded=12 alerts_after_filters=9 affected_units=4`."""
+    if not meta or "alerts_loaded" not in meta:
+        return f"data: client={client} none (report not built, or the builder gave no data summary)"
+    return (
+        f"data: client={meta.get('client', client)} period={meta.get('period_start')}..{meta.get('period_end')} "
+        f"alerts_loaded={meta.get('alerts_loaded')} alerts_after_filters={meta.get('alerts_after_filters')} "
+        f"affected_units={meta.get('affected_units')}"
     )

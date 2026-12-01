@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from src.data import unit_filter
 from src.data.report_health import unit_key
 from src.informe_falla import catalog as c
 from src.informe_falla.agent import LlmFn, openai_llm
@@ -87,27 +88,52 @@ def _carpeta(cliente: str) -> Path:
     return output_dir() / (cliente or "").lower()
 
 
+def _unidad_visible(cliente: str, unidad) -> bool:
+    """El filtro temporal de unidades (`src/data/unit_filter.py`): un informe de una unidad que quien mira no
+    puede ver no se lista, no se entrega y no se genera. Sin filtro para el cliente (o para un admin), siempre True."""
+    if not unit_filter.is_restricted(cliente):
+        return True
+    return bool(unidad) and unit_filter.is_unit_visible(cliente, unidad)
+
+
 def ruta_pdf(cliente: str, report_id: str) -> Optional[Path]:
-    """PDF de un informe del cliente, o None si el id no es valido o no existe."""
+    """PDF de un informe del cliente, o None si el id no es valido, no existe o es de una unidad que quien
+    mira no puede ver (un id adivinado o guardado no abre el informe de una unidad oculta)."""
     if not report_id or not _REPORT_ID.match(report_id):
         return None
     ruta = _carpeta(cliente) / f"{report_id}.pdf"
-    return ruta if ruta.is_file() else None
+    if not ruta.is_file():
+        return None
+    if unit_filter.is_restricted(cliente):
+        try:
+            datos = json.loads(ruta.with_suffix(".json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None  # no se puede saber de que unidad es: no se entrega
+        if not _unidad_visible(cliente, (datos.get("resumen") or {}).get("unit")):
+            return None
+    return ruta
 
 
 def listar_informes(cliente: str, limite: int = 50) -> List[dict]:
-    """Resumen de los informes guardados del cliente, del mas reciente al mas antiguo."""
+    """Resumen de los informes guardados del cliente, del mas reciente al mas antiguo.
+
+    Solo los de unidades que quien mira puede ver (filtro temporal de unidades); el limite cuenta los que se muestran."""
     carpeta = _carpeta(cliente)
     if not carpeta.is_dir():
         return []
     resumenes = []
-    for registro in sorted(carpeta.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limite]:
+    for registro in sorted(carpeta.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        if len(resumenes) >= limite:
+            break
         try:
             datos = json.loads(registro.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        resumen = datos.get("resumen", {})
+        if not _unidad_visible(cliente, resumen.get("unit")):
+            continue
         if (carpeta / f"{registro.stem}.pdf").is_file():
-            resumenes.append({"report_id": registro.stem, **datos.get("resumen", {})})
+            resumenes.append({"report_id": registro.stem, **resumen})
     return resumenes
 
 
@@ -223,6 +249,8 @@ def disponibilidad(evid: dict, unidad: str, status, risk) -> dict:
 
 def validar_disponibilidad(cliente: str, unidad: str, fecha: str) -> dict:
     """Validador previo (sin IA): {"ok": bool, "motivo": ..., cifras}. La vista lo llama al elegir unidad y fecha."""
+    if not _unidad_visible(cliente, unidad):
+        return {"ok": False, "motivo": ERROR_UNIT}  # la unidad viene del navegador: una oculta "no existe"
     try:
         status, risk = _cargar_o_error(cliente, fecha)
     except InformeError as exc:
@@ -408,7 +436,12 @@ def _correr(job_id: str, request: dict, sistema_label: Optional[str]) -> None:
 
 
 def iniciar(request: dict, sistema_label: Optional[str] = None) -> str:
-    """Encola la generacion y devuelve el id del trabajo."""
+    """Encola la generacion y devuelve el id del trabajo.
+
+    Se rechaza aqui, en el hilo de la peticion, la unidad que quien pide no puede ver: el trabajo corre despues en
+    otro hilo, ya sin peticion, y desde ahi el filtro de unidades no sabe quien pidio."""
+    if not _unidad_visible(request["client"], request.get("unit")):
+        raise InformeError(ERROR_UNIT, "unidad no disponible para este usuario")
     job_id = uuid.uuid4().hex
     with _LOCK:
         _purgar_viejos()

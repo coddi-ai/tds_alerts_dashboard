@@ -42,6 +42,7 @@ from src.data.fleet_status import (
     resolve_cell,
     techniques_in,
 )
+from src.data import unit_filter
 from src.data.unit_ids import unit_key
 from src.i18n import t as _t, t_or as _t_or
 from src.utils.logger import get_logger
@@ -257,10 +258,13 @@ _ENTRIES: dict = {}
 def _entries_for(client: str) -> tuple:
     """`(entries, entries_by_band)` of the client's golden file. Raises `FleetStatusUnavailable`."""
     frame = load_fleet_status(client)
-    cached = _ENTRIES.get(client)
+    # Keyed by the unit-filter scope too: an admin and a viewer who sees only some units are served
+    # different frames of the same client, and each keeps its own entries (and its own paging order).
+    key = (client, unit_filter.scope_token(client))
+    cached = _ENTRIES.get(key)
     if cached is None or cached[0] is not frame:
         entries = _entries_from_frame(frame)
-        cached = _ENTRIES[client] = (frame, entries, _group_by_band(entries))
+        cached = _ENTRIES[key] = (frame, entries, _group_by_band(entries))
     return cached[1], cached[2]
 
 

@@ -26,6 +26,7 @@ from src.data.loaders import (
     load_telemetry_trends,
     load_telemetry_unit_health,
 )
+from src.data import unit_filter
 from src.data.loaders import _data_path
 from dashboard.components.telemetry_charts import load_signal_registry, translate_signal, translate_system, translate_trend
 
@@ -149,7 +150,11 @@ def load_telemetry_snapshot(client: str, include_detail: bool = False) -> Teleme
     """Load the current snapshot, keeping detail artifacts opt-in."""
     normalized = (client or "").lower()
     manifest = load_telemetry_manifest(normalized)
-    return _load_snapshot_cached(normalized, _manifest_cache_key(manifest), include_detail)
+    # The scope is part of the key every telemetry cache derives from the snapshot (events, event stats,
+    # recent signals): the frames are read through the unit filter, and a whole-fleet snapshot must not
+    # be served to a viewer who sees only some units (`unit_filter.scope_token`).
+    cache_key = "|".join(filter(None, (_manifest_cache_key(manifest), unit_filter.scope_token(normalized))))
+    return _load_snapshot_cached(normalized, cache_key, include_detail)
 
 
 @lru_cache(maxsize=8)

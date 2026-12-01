@@ -26,6 +26,8 @@ from src.data.emin_alert_evidence import (
 )
 from src.data import alert_partitions as alert_store
 from src.data import telemetry_partitions as telemetry_store
+from src.data import unit_filter
+from src.data.maintenance_fleet import rebuild_fleet_daily
 from src.data.fast_io import (
     read_csv as fast_read_csv,
     read_parquet as fast_read_parquet,
@@ -140,7 +142,13 @@ def load_emin_data(file_path: str | Path) -> pd.DataFrame:
     return df
 
 
-def load_component_hours(file_path: str | Path) -> pd.DataFrame:
+def _client_of_golden_file(file_path: Path) -> str:
+    """``data/oil/golden/{client}/file`` -> ``client``: the client a golden file belongs to, for the
+    loaders that are handed a path instead of a client."""
+    return file_path.parent.name
+
+
+def load_component_hours(file_path: str | Path, client: Optional[str] = None) -> pd.DataFrame:
     """
     Load cleaned component hours (horómetro) from Parquet file.
     
@@ -149,6 +157,8 @@ def load_component_hours(file_path: str | Path) -> pd.DataFrame:
     
     Args:
         file_path: Path to cleaned_component_hours.parquet
+        client: Client the file belongs to, for the unit filter (`src/data/unit_filter.py`); by default
+            the folder the file is in (``golden/{client}/``)
     
     Returns:
         DataFrame with columns: client, unitId, componentName, sampleDate,
@@ -171,11 +181,12 @@ def load_component_hours(file_path: str | Path) -> pd.DataFrame:
     if 'sampleDate' in df.columns:
         df['sampleDate'] = pd.to_datetime(df['sampleDate'])
     
+    df = unit_filter.restrict_frame(df, client or _client_of_golden_file(file_path), 'unitId')
     logger.info(f"Loaded {len(df)} component hours records ({df['unitId'].nunique()} units, {df['componentName'].nunique()} components)")
     return df
 
 
-def get_latest_component_hours(file_path: str | Path) -> pd.DataFrame:
+def get_latest_component_hours(file_path: str | Path, client: Optional[str] = None) -> pd.DataFrame:
     """
     Get the most recent component hours for each unit+component combination.
     
@@ -185,7 +196,7 @@ def get_latest_component_hours(file_path: str | Path) -> pd.DataFrame:
     Returns:
         DataFrame with the latest horómetro reading per unit+component
     """
-    df = load_component_hours(file_path)
+    df = load_component_hours(file_path, client)
     
     if df.empty:
         return pd.DataFrame()
@@ -574,6 +585,7 @@ def _utc_bounds(start_date, end_date):
     return lower, (upper + pd.Timedelta(days=1) if upper is not None else None)
 
 
+@unit_filter.scoped("UnitId")
 def load_alerts_for_scope(client: str, *, units=None, start_date=None, end_date=None) -> pd.DataFrame:
     """Alerts of the ``{week}/file.parquet`` partitions a Desde/Hasta range touches.
 
@@ -600,6 +612,7 @@ def load_alerts_for_scope(client: str, *, units=None, start_date=None, end_date=
     return df
 
 
+@unit_filter.scoped("UnitId")
 def load_alerts_since(client: str, since_utc) -> pd.DataFrame:
     """Alerts of the weeks that overlap ``[since_utc, +inf)``, for a trailing-window consumer.
 
@@ -647,6 +660,15 @@ def latest_alert_timestamp(client: str):
     dated = [week for week in weeks if week != alert_store.UNDATED_WEEK]
     if not dated:
         return pd.NaT
+    if unit_filter.is_restricted(client):
+        # A viewer who only sees some units: the newest alert OF THOSE units, so the freshness it
+        # reads does not come from a hidden one. Newest week first; usually the first has one.
+        for week in reversed(dated):
+            stamps = alert_store.read_scope(directory, [week], columns=['Timestamp', 'UnitId'])
+            stamps = unit_filter.restrict_frame(stamps, client, 'UnitId')
+            if not stamps.empty and 'Timestamp' in stamps.columns:
+                return to_utc_naive(stamps['Timestamp']).max()
+        return pd.NaT
     stamps = alert_store.read_scope(directory, dated[-1:], columns=['Timestamp'])
     if stamps.empty or 'Timestamp' not in stamps.columns:
         return pd.NaT
@@ -664,9 +686,10 @@ def load_alert_units(client: str, *, dated_only: bool = False) -> list:
         return []
     if dated_only:
         index = index[index['week'] != alert_store.UNDATED_WEEK]
-    return sorted(index['UnitId'].dropna().unique())
+    return unit_filter.filter_units(sorted(index['UnitId'].dropna().unique()), client)
 
 
+@unit_filter.scoped("UnitId")
 def load_alert_by_id(client: str, fusion_id) -> pd.DataFrame:
     """The one alert with this FusionID (a 0- or 1-row frame of normalized alert rows),
     read from its single week partition, wherever it falls in the history."""
@@ -686,6 +709,7 @@ def load_alert_by_id(client: str, fusion_id) -> pd.DataFrame:
     return df
 
 
+@unit_filter.scoped("UnitId")
 def load_alert_index(client: str) -> pd.DataFrame:
     """One light row per alert of the whole history (UnitId, sistema, Trigger_Var, ...), the
     source of the filter options. ``sistema`` is filled like `_normalize_alerts_frame`."""
@@ -713,6 +737,7 @@ def load_emin_maintenance_evidence(alert_row):
     return resolve_emin_maintenance_evidence(alert_row, weekly_data)
 
 
+@unit_filter.scoped("Unit")
 def load_telemetry_values(client: str) -> pd.DataFrame:
     """
     Load telemetry values in wide format (one column per sensor).
@@ -741,6 +766,7 @@ def load_telemetry_values(client: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+@unit_filter.scoped("Unit")
 def load_telemetry_states(client: str) -> pd.DataFrame:
     """
     Load telemetry states (operational state, payload state).
@@ -796,6 +822,7 @@ def load_telemetry_limits(client: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+@unit_filter.scoped(("Unit", "UnitId", "unit", "unit_id"))
 def load_telemetry_alerts_metadata(client: str) -> pd.DataFrame:
     """
     Load telemetry alerts metadata (includes Trigger field).
@@ -901,6 +928,7 @@ def _load_telemetry_alert_detail_for_alert_cached(
     return frame
 
 
+@unit_filter.scoped("Unit")
 def load_telemetry_alert_detail_for_alert(
     client: str,
     alert_ids: list[str] | tuple[str, ...],
@@ -964,6 +992,7 @@ def _load_oil_classified_cached(
         return pd.DataFrame()
 
 
+@unit_filter.scoped("unitId")
 def load_oil_classified(client: str) -> pd.DataFrame:
     """Return the current classified oil generation as a defensive copy."""
     client_key = (client or '').lower()
@@ -1028,6 +1057,7 @@ def _load_machine_status_cached(
         return pd.DataFrame()
 
 
+@unit_filter.scoped("unit_id")
 def load_machine_status_for_client(client: str) -> pd.DataFrame:
     """Return the current machine status generation as a defensive copy."""
     client_key = (client or '').lower()
@@ -1196,6 +1226,7 @@ def _load_telemetry_unit_health_cached(
         return pd.DataFrame()
 
 
+@unit_filter.scoped("unit")
 def load_telemetry_unit_health(client: str) -> pd.DataFrame:
     """Return cached telemetry unit health data as a defensive copy.
 
@@ -1216,6 +1247,7 @@ def load_telemetry_unit_health(client: str) -> pd.DataFrame:
     ).copy(deep=True)
 
 
+@unit_filter.scoped("unit")
 def load_telemetry_system_health(client: str) -> pd.DataFrame:
     """
     Load system health assessments from golden layer.
@@ -1244,6 +1276,7 @@ def load_telemetry_system_health(client: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+@unit_filter.scoped("unit")
 def load_telemetry_deviation_results(client: str) -> pd.DataFrame:
     """
     Load deviation analysis results from golden layer.
@@ -1262,6 +1295,7 @@ def load_telemetry_deviation_results(client: str) -> pd.DataFrame:
     )
 
 
+@unit_filter.scoped("unit")
 def load_telemetry_events(client: str) -> pd.DataFrame:
     """
     Load event analysis results from golden layer.
@@ -1284,6 +1318,7 @@ def load_telemetry_events(client: str) -> pd.DataFrame:
     )
 
 
+@unit_filter.scoped("unit")
 def load_telemetry_trends(client: str) -> pd.DataFrame:
     """
     Load trend analysis results from golden layer.
@@ -1380,6 +1415,7 @@ def load_telemetry_limits(client: str) -> pd.DataFrame:
     return load_telemetry_baselines(client)
 
 
+@unit_filter.scoped("Unit")
 def load_silver_telemetry_week(
     client: str,
     week: int,
@@ -1427,6 +1463,7 @@ def load_silver_telemetry_week(
         return pd.DataFrame()
 
 
+@unit_filter.scoped("unit")
 def load_telemetry_ai_comments(client: str, level: str) -> pd.DataFrame:
     """
     Load AI diagnostic comments from golden layer.
@@ -1508,6 +1545,7 @@ def list_maintenance_weeks(client: str = "cda") -> List[str]:
     return sorted(weeks, key=_week_key)
 
 
+@unit_filter.scoped("UnitId")
 def load_maintenance_week(client: str, week: str, base_path: Optional[Path] = None) -> pd.DataFrame:
     """
     Load maintenance data for a specific week.
@@ -1578,6 +1616,7 @@ def _get_mantentions_data_path(client: str = "cda") -> Optional[Path]:
     return None
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_actions_all_equipment(client: str = "cda", base_path: Optional[Path] = None) -> pd.DataFrame:
     """
     Load detailed maintenance actions for all equipment from query_3_actions_all_equipment.parquet.
@@ -1627,6 +1666,7 @@ def load_maintenance_actions_all_equipment(client: str = "cda", base_path: Optio
         return pd.DataFrame()
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_unit_records_actions(client: str = "cda", base_path: Optional[Path] = None) -> pd.DataFrame:
     """Load maintenance record intervals from ``query_2``.
 
@@ -1665,6 +1705,7 @@ def load_maintenance_unit_records_actions(client: str = "cda", base_path: Option
         return pd.DataFrame()
 
 
+@unit_filter.scoped("machine_code")
 def load_business_kpis(client: str = "cda", base_path: Optional[Path] = None) -> pd.DataFrame:
     """
     Load pre-calculated monthly business KPIs from query_4_business_kpis.parquet.
@@ -1781,6 +1822,7 @@ def _normalize_maintenance_source_timestamps(
     return frame
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_component_maintenance(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1796,6 +1838,7 @@ def load_maintenance_component_maintenance(
     return frame
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_intervention_hours_daily(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1810,6 +1853,7 @@ def load_maintenance_intervention_hours_daily(
     )
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_intervention_hours_monthly(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1826,8 +1870,13 @@ def load_maintenance_intervention_hours_monthly(
 def load_maintenance_fleet_intervention_daily(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
-    """Load canonical fleet-day hours and equipment counts from query 9."""
-    return _normalize_maintenance_calendar_view(
+    """Load canonical fleet-day hours and equipment counts from query 9.
+
+    Query 9 is a fleet-wide aggregate with no unit column. For a viewer who only sees some units of the
+    client (`src/data/unit_filter.py`) it is rebuilt from their equipment-day rows (query 7) so that no
+    hidden unit contributes to a total, a count or a percentage.
+    """
+    observed = _normalize_maintenance_calendar_view(
         _load_maintenance_view(
             client,
             "query_9_fleet_intervention_daily.parquet",
@@ -1835,8 +1884,18 @@ def load_maintenance_fleet_intervention_daily(
         ),
         date_columns=("day",),
     )
+    if observed.empty or not unit_filter.is_restricted(client):
+        return observed
+    # Both loaders below are scoped to the viewer's units.
+    hours_daily = load_maintenance_intervention_hours_daily(client, base_path=base_path)
+    status = load_maintenance_equipment_status(client, base_path=base_path)
+    roster = status["machine_code"] if "machine_code" in status.columns else pd.Series(dtype=object)
+    if roster.dropna().empty and "machine_code" in hours_daily.columns:
+        roster = hours_daily["machine_code"]
+    return rebuild_fleet_daily(observed, hours_daily, int(roster.dropna().nunique()))
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_equipment_status(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1857,6 +1916,7 @@ def load_maintenance_equipment_status(
     )
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_reliability_monthly(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1873,6 +1933,7 @@ def load_maintenance_reliability_monthly(
     )
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_component_failure_ranking(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:

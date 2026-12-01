@@ -43,6 +43,7 @@ from src.campbell_ai.temporal import current_temporal_context
 from src.campbell_ai.tool_errors import tool_failure
 from src.campbell_ai.grounding import GroundingReport, audit_response
 from src.campbell_ai.visualization import DashboardVisualizationService
+from src.data import unit_filter
 from src.charts.signals import describe_signals as describe_signal_catalog
 from src.utils.openai_key import (
     ENV_KEY,
@@ -66,8 +67,14 @@ def _with_oil_glossary(instructions: str) -> str:
     return instructions.rstrip() + "\n\n" + load_prompt("oil_entity_levels.md")
 
 
-def _offloading(function_tool):
+def _offloading(function_tool, viewer_is_admin: bool | None = None):
     """Wrap the SDK's tool decorator so synchronous tool bodies leave the event loop.
+
+    ``viewer_is_admin`` says who the tools of this bundle answer to, for the temporary unit filter
+    (`src/data/unit_filter.py`): ``False`` runs every tool body inside the filtered view of the user's client,
+    ``True`` inside the whole fleet. It is declared HERE, around the one place every tool body runs, and in the
+    worker thread that runs it, so no tool can forget it and no context has to travel with the event loop.
+    ``None`` (the default) declares nothing.
 
     The Agents SDK calls a non-async tool body inline (``agents/tool.py``: if the
     function is not a coroutine function it is simply invoked). Every data tool here is
@@ -87,9 +94,17 @@ def _offloading(function_tool):
         if inspect.iscoroutinefunction(func):
             return function_tool(func)
 
+        if viewer_is_admin is None:
+            call = func
+        else:
+            @functools.wraps(func)
+            def call(*args, **kwargs):
+                with unit_filter.viewing_as(admin=viewer_is_admin):
+                    return func(*args, **kwargs)
+
         @functools.wraps(func)
         async def offloaded(*args, **kwargs):
-            return await asyncio.to_thread(func, *args, **kwargs)
+            return await asyncio.to_thread(call, *args, **kwargs)
 
         return function_tool(offloaded)
 
@@ -367,7 +382,9 @@ class CampbellAgentRuntime:
         Agent, ModelSettings, Runner, function_tool = self._load_sdk()
         # Every `@function_tool` below is registered through the offloading wrapper, so
         # a blocking tool body never runs on the event loop. See `_offloading`.
-        function_tool = _offloading(function_tool)
+        # The role comes from the server-side user registry (`identity.resolve_dashboard_principal`), never
+        # from the request: an admin sees the whole fleet, anyone else the client's filtered view.
+        function_tool = _offloading(function_tool, viewer_is_admin=principal.role == "admin")
         client = principal.company_id
         repository = self.repository
         generated_visualizations: list[VisualizationArtifact] = []

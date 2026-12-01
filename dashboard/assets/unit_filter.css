@@ -1,0 +1,31 @@
+/* Limited-view notice of the temporary unit filter (dashboard/callbacks/unit_filter_callbacks.py).
+   Sits above the page content, empty (and invisible) unless the viewer's client has a filter. */
+
+#unit-filter-notice:empty {
+    display: none;
+}
+
+.unit-filter-notice {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 18px;
+    padding: 11px 16px;
+    border: 1px solid #f0d58a;
+    border-left: 4px solid #d99a00;
+    border-radius: 6px;
+    background: #fff8e1;
+    color: #5c4300;
+    font-size: 0.92rem;
+    line-height: 1.35;
+}
+
+.unit-filter-notice__icon {
+    flex: 0 0 auto;
+    color: #b07d00;
+    font-size: 1.05rem;
+}
+
+.unit-filter-notice__text {
+    flex: 1 1 auto;
+}

@@ -37,6 +37,7 @@ from typing import List, Optional
 import pandas as pd
 
 from src.data import predictive_catalog
+from src.data import unit_filter
 from src.data.loaders import load_oil_classified
 from src.data.report_health import unit_key
 from src.informe_falla import catalog as c
@@ -71,12 +72,16 @@ _LOCK = threading.Lock()
 def _cargar(cliente: str) -> pd.DataFrame:
     """Muestras clasificadas del cliente, listas para filtrar; DataFrame vacio si no hay fuente."""
     cliente = (cliente or "").lower()
+    # `load_oil_classified` narrows to the units the viewer may see (filtro temporal de unidades): la clave incluye
+    # el alcance, para que la tabla de la flota completa (la del hilo que genera el informe) no se sirva a quien
+    # solo ve algunas unidades, ni al reves.
+    clave = (cliente, unit_filter.scope_token(cliente))
     with _LOCK:
-        guardado = _CACHE.get(cliente)
+        guardado = _CACHE.get(clave)
         if guardado and time.time() - guardado[0] < get_informe_settings().data_cache_seconds:
             return guardado[1]
         tabla = _preparar(load_oil_classified(cliente))
-        _CACHE[cliente] = (time.time(), tabla)
+        _CACHE[clave] = (time.time(), tabla)
         return tabla
 
 

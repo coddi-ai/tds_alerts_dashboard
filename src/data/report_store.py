@@ -36,6 +36,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
+from src.data import unit_filter
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -145,7 +146,17 @@ class ReportStore:
         return f"{self.root}/{str(client).strip().lower()}/reports/"
 
     def list_reports(self, client: str, refresh: bool = False) -> List[ReportEntry]:
-        """Reportes del cliente, del lote mas nuevo al mas viejo."""
+        """Reportes del cliente, del lote mas nuevo al mas viejo.
+
+        Solo los de unidades que quien mira puede ver (filtro temporal de unidades, `src/data/unit_filter.py`). El
+        cache de abajo guarda el listado completo; el filtro se aplica a lo que se devuelve, porque quien mira cambia
+        de una llamada a otra."""
+        entries = self._list_all(client, refresh)
+        if not unit_filter.is_restricted(client):
+            return entries  # the cached list itself: nothing is hidden from this viewer
+        return [e for e in entries if unit_filter.is_unit_visible(client, e.unit)]
+
+    def _list_all(self, client: str, refresh: bool = False) -> List[ReportEntry]:
         client_key = str(client).strip().lower()
         if not client_key:
             return []

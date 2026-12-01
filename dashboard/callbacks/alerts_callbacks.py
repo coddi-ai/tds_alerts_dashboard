@@ -22,6 +22,7 @@ from src.data.emin_alert_evidence import (
 )
 
 from src.data.alert_partitions import AlertPartitionError
+from src.data import unit_filter
 from src.data.loaders import (
     alert_index_signature,
     client_has_alert_partitions,
@@ -396,7 +397,10 @@ def _chart_click_filter(chart_id: str, click_data) -> tuple[str, str] | None:
 
 
 @lru_cache(maxsize=8)
-def _cached_alert_catalog(client: str, _mtime_ns: int, _size: int) -> dict:
+def _cached_alert_catalog(client: str, _mtime_ns: int, _size: int, _scope: str = "") -> dict:
+    # `_scope` is part of the key because the index is read through the unit filter: a viewer who sees
+    # only some of the units must not be served the catalog (the unit list, the systems) built for the
+    # whole fleet, nor the other way round (`unit_filter.scope_token`).
     return alert_filter_catalog(load_alert_index(client))
 
 
@@ -407,7 +411,7 @@ def _alert_catalog(client: str) -> dict:
     signature = alert_index_signature(client)
     if signature is None:
         return alert_filter_catalog(pd.DataFrame())
-    return _cached_alert_catalog(client, *signature)
+    return _cached_alert_catalog(client, *signature, unit_filter.scope_token(client))
 
 
 def _reconcile_filters(filters: dict, changed: str | None, catalog: dict) -> dict:

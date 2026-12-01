@@ -11,6 +11,7 @@ requesting admin's browser uses, so the preview equals the scheduled send.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import List, Optional
@@ -78,28 +79,72 @@ def slice_to_period(alerts: pd.DataFrame, start: date, end: date) -> pd.DataFram
     return alerts[(stamps >= low) & (stamps < high)]
 
 
-def load_period_records(client: str, start: date, end: date) -> List[stats.AlertRecord]:
-    """The client's alerts with a Chile date in `[start, end]`, as plain records.
+DATA_UNAVAILABLE_MESSAGE = "No se pudieron cargar las alertas del cliente; el resumen no se envió."
+
+
+@dataclass(frozen=True)
+class PeriodLoad:
+    """What a successful load of a period produced, with the count left after each step.
+
+    `loaded` = rows of the weekly partitions the period touches (whole weeks); `in_window` = after the
+    coarse cut around the period; `records` = after the exact Chile-day filter.
+    """
+
+    records: List[stats.AlertRecord]
+    loaded: int
+    in_window: int
+
+
+def _data_unavailable(client: str, start: date, end: date, why: str) -> MailingError:
+    """The failure of a load, as an error: it must never be mistaken for a period without alerts."""
+    logger.error(
+        "mailing: alert data UNAVAILABLE, nothing is built (client=%s period=%s..%s): %s", client, start, end, why
+    )
+    return MailingError(DATA_UNAVAILABLE_MESSAGE, code="data_unavailable")
+
+
+def load_period_data(client: str, start: date, end: date) -> PeriodLoad:
+    """The client's alerts with a Chile date in `[start, end]`, as plain records, with the counts per step.
 
     Same pipeline as the Alertas page: `load_alerts_for_scope` -> `prepare_alert_rows` ->
     `filter_prepared_rows` (Chile calendar days, both ends inclusive). Only the weekly partitions
     that overlap the period are read, and the raw alerts are sliced to the period before they are
     prepared (see `slice_to_period`).
+
+    Every alert of the client comes back, whatever its unit: this is also what
+    `service.alerts_generated_problem` counts to check the alert CREATION ran, which a temporary unit
+    filter must not change. What an e-mail may mention is decided by `mailable_records`.
+
+    "No alerts" and "could not load" are different outcomes. A load that works and finds nothing
+    returns an empty `PeriodLoad`; a load that fails (an unreadable partition) or that cannot have
+    worked (the client has no alert partitions at all: a misspelled client, a missing data root, a
+    source that was never built) raises `MailingError(code="data_unavailable")`, so no e-mail is built.
     """
     # Imported here: the dashboard components are heavy and only the builder needs them.
     from dashboard.components.alerts_report import filter_prepared_rows, prepare_alert_rows
-    from src.data.loaders import load_alerts_for_scope
+    from src.data.loaders import client_has_alert_partitions, load_alerts_for_scope
 
-    with forced_language("es"):
-        alerts = load_alerts_for_scope(client, start_date=start, end_date=end)
-        if alerts is None or alerts.empty:
-            return []
-        alerts = slice_to_period(alerts, start, end)
-        if alerts.empty:
-            return []
-        frame = filter_prepared_rows(prepare_alert_rows(alerts), start_date=start, end_date=end)
+    try:
+        with forced_language("es"):
+            alerts = load_alerts_for_scope(client, start_date=start, end_date=end)
+            loaded = 0 if alerts is None else len(alerts)
+            if alerts is None or alerts.empty:
+                # An empty frame is also what a client without partitions returns: tell them apart.
+                if not client_has_alert_partitions(client):
+                    raise _data_unavailable(client, start, end, "the client has no alert partitions")
+                return PeriodLoad([], 0, 0)
+            alerts = slice_to_period(alerts, start, end)
+            in_window = len(alerts)
+            if alerts.empty:
+                return PeriodLoad([], loaded, 0)
+            frame = filter_prepared_rows(prepare_alert_rows(alerts), start_date=start, end_date=end)
+    except MailingError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any failure to read or prepare is "data unavailable"
+        logger.exception("mailing: loading the alerts failed (client=%s period=%s..%s)", client, start, end)
+        raise _data_unavailable(client, start, end, type(exc).__name__) from exc
     if frame.empty:
-        return []
+        return PeriodLoad([], loaded, in_window)
 
     local = (
         pd.to_datetime(frame["Timestamp"]).dt.tz_localize("UTC").dt.tz_convert(config.MAILING_TIMEZONE)
@@ -117,13 +162,43 @@ def load_period_records(client: str, start: date, end: date) -> List[stats.Alert
             is_multi=str(row.get("Trigger_type", "")).strip() == "Mixto",
             diagnosis=_text(row.get("diagnosis_display")),
         ))
-    return records
+    return PeriodLoad(records, loaded, in_window)
+
+
+def load_period_records(client: str, start: date, end: date) -> List[stats.AlertRecord]:
+    """The records of `load_period_data` (see it for what raises)."""
+    return load_period_data(client, start, end).records
 
 
 def _text(value) -> str:
     if value is None or (not isinstance(value, (list, tuple, dict)) and pd.isna(value)):
         return ""
     return str(value).strip()
+
+
+def mailable_records(client: str, records: List[stats.AlertRecord]) -> List[stats.AlertRecord]:
+    """The records an e-mail of this client may mention.
+
+    A client with a temporary unit filter (`config/unit_filter.yaml`, `src/data/unit_filter.py`) keeps
+    only the alerts of its approved units. Everything the e-mail shows (totals, affected units, the
+    unit ranking, the system split, the featured alerts, the summary sentence) is computed from what
+    this returns, so a hidden unit appears nowhere in it: not as an individual alert, not in a digest
+    row, not in a count. The summary is ONE e-mail to every recipient of the client (client contacts
+    and Coddi alike), which is why the rule asks who the client is and never who receives it.
+
+    Alerts are still created and stored for every unit; only what is mailed is narrowed. A client
+    with no filter (or with it switched off) gets `records` back unchanged.
+    """
+    from src.data import unit_filter
+
+    if not unit_filter.is_restricted(client, for_mail=True):
+        return records
+    kept = [record for record in records if unit_filter.is_unit_visible(client, record.unit, for_mail=True)]
+    logger.info(
+        "mailing: unit filter applied (client=%s): %d of %d alert(s) kept for the e-mail",
+        client, len(kept), len(records),
+    )
+    return kept
 
 
 # --------------------------------------------------------------------------- rendering
@@ -272,7 +347,8 @@ def build_alert_summary(request: ReportRequest) -> ReportContent:
     if schedule is None:
         raise MailingError("Este cliente no tiene envío de resúmenes configurado.", code="not_configured")
     period = periods.Period(request.period_start, request.period_end)
-    records = load_period_records(request.client, period.start, period.end)
+    loaded = load_period_data(request.client, period.start, period.end)  # raises when the data is unavailable
+    records = mailable_records(request.client, loaded.records)
 
     url = get_dashboard_alerts_url()
     if not url:
@@ -281,8 +357,38 @@ def build_alert_summary(request: ReportRequest) -> ReportContent:
         request.client, schedule, period, request.send_date, records, url, request.subject,
         erratum=request.erratum,
     )
-    logger.info("mailing: alert summary built (client=%s meta=%s)", request.client, content.meta)
+    # What the send log records for every e-mail (service._log_attempt): which data fed it.
+    meta = {
+        **content.meta,
+        "client": request.client,
+        "period_start": period.start.isoformat(),
+        "period_end": period.end.isoformat(),
+        "alerts_loaded": loaded.loaded,
+        "alerts_in_window": loaded.in_window,
+        "alerts_after_filters": len(records),
+    }
+    content = replace(content, meta=meta)
+    logger.info("mailing: alert summary built (client=%s meta=%s)", request.client, meta)
+    if not records:
+        # A load that WORKED and found nothing (a failed one raised above). It is a legitimate result, but a
+        # quiet client that "normally has alerts" is exactly how the empty EMIN e-mail went unnoticed.
+        logger.warning(
+            "mailing: the summary has ZERO alerts (client=%s period=%s..%s alerts_loaded=%d alerts_in_window=%d "
+            "newest_alert_in_data=%s)",
+            request.client, period.start, period.end, loaded.loaded, loaded.in_window, _newest_alert(request.client),
+        )
     return content
+
+
+def _newest_alert(client: str) -> str:
+    """When the newest alert of the client is (UTC), to tell "quiet" from "the data stops before the period"."""
+    try:
+        from src.data.loaders import latest_alert_timestamp
+
+        newest = latest_alert_timestamp(client)
+    except Exception:  # noqa: BLE001 - a diagnostic aid, never a reason to fail the build
+        return "unknown"
+    return "none" if newest is None or pd.isna(newest) else str(newest)
 
 
 register_report_builder(ALERT_SUMMARY, build_alert_summary)

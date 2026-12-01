@@ -16,6 +16,7 @@ from functools import lru_cache
 
 from src.utils.logger import get_logger
 from src.data.catalog import resolve_data_file
+from src.data import unit_filter
 from config.freshness_thresholds import FRESHNESS_CRITERIA, FRESHNESS_STATUS_STYLE
 
 logger = get_logger(__name__)
@@ -40,6 +41,7 @@ def _load_data_freshness_cached(client: str, path: str, mtime_ns: int, size: int
         return pd.DataFrame()
 
 
+@unit_filter.scoped("Unit_Id")
 def load_data_freshness(client: str = "cda") -> pd.DataFrame:
     """
     Load data freshness information from Data_Date_Last_Update.csv

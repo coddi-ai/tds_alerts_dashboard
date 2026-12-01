@@ -318,7 +318,11 @@ def test_email_builds_from_the_partitions_without_the_csv(data_root, history, mo
     monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(data_root))
     _csv_is_unreadable(data_root, monkeypatch)
     content = alert_summary.build_alert_summary(request)
-    assert content.html == expected.html and content.meta == expected.meta
+    assert content.html == expected.html
+    # What was READ differs by design (the whole history vs the weeks the period touches); what was SHOWN must not.
+    read_counts = ("alerts_loaded", "alerts_in_window")
+    shown = lambda meta: {key: value for key, value in meta.items() if key not in read_counts}  # noqa: E731
+    assert shown(content.meta) == shown(expected.meta)
     assert content.meta["total_alerts"] > 0
 
 
@@ -337,7 +341,8 @@ def test_email_reads_only_the_weeks_of_its_period(data_root, monkeypatch):
     assert 1 <= len(requested[-1]) <= 2 and len(requested[-1]) < len(every_week)
 
 
-def test_email_for_a_period_without_partitions_is_the_empty_email(data_root):
+def test_email_for_a_period_without_partitions_is_the_empty_email(data_root, history):
+    """A client that HAS partitions but none for the period: a real empty period, the empty-state e-mail."""
     from datetime import date
 
     from src.mailing import alert_summary
@@ -345,7 +350,18 @@ def test_email_for_a_period_without_partitions_is_the_empty_email(data_root):
 
     request = ReportRequest(CLIENT, "weekly", date(2019, 1, 7), date(2019, 1, 13), date(2019, 1, 16))
     assert "Sin alertas registradas en el período." in alert_summary.build_alert_summary(request).html
-    assert alert_summary.load_period_records(EMPTY_CLIENT, date(2026, 1, 1), date(2026, 1, 7)) == []
+
+
+def test_a_client_without_any_partition_is_data_unavailable_not_an_empty_email(data_root):
+    """Ticket 05: no partitions at all (a misspelled client, a source never built) used to read as "no alerts"."""
+    from datetime import date
+
+    from src.mailing import alert_summary
+    from src.mailing.errors import MailingError
+
+    with pytest.raises(MailingError) as error:
+        alert_summary.load_period_records(EMPTY_CLIENT, date(2026, 1, 1), date(2026, 1, 7))
+    assert error.value.code == "data_unavailable"
 
 
 def test_data_source_chip_and_probe_are_dated_by_the_newest_partition(data_root, history, monkeypatch):

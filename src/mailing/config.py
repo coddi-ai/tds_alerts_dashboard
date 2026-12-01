@@ -69,7 +69,13 @@ MAILING_TIMEZONE = "America/Santiago"
 # file. A temporary test schedule must never be committed (manual send is the way to test; a test
 # in tests/test_mailing.py guards these exact values).
 MAILING_SCHEDULES: Dict[str, dict] = {
-    "emin": {"frequency": "daily", "time": "12:00"},
+    # EMIN is WEEKLY, like capstone (ticket 05). It used to be daily ("the previous calendar day") and
+    # went out empty: EMIN's alerts reach the server with a median delay of ~53 h (34 h at best; of 35
+    # new alerts measured, only 2 were there the next morning), so the previous day was empty at send
+    # time almost every time. A whole previous Monday-Sunday week is what the data can honestly fill.
+    # 12:00 and not 08:30: EMIN's CSV reaches S3 around 11:10 and its daily partitioner runs at 11:30
+    # (MAILING_PARTITION_DEPENDENCY below), so the e-mail leaves that run 30 minutes.
+    "emin": {"frequency": "weekly", "weekday": "wednesday", "time": "12:00"},
     # 08:30: the weekly partitioner runs at 08:00, one hour after the 07:00 alert creation
     # (src/data/partition_scheduler.py). The time leaves the partitioner time to finish; it is NOT what
     # keeps the order: see MAILING_PARTITION_DEPENDENCY.
@@ -89,8 +95,9 @@ MAILING_PARTITION_DEPENDENCY: Dict[str, str] = {
 # Clients whose scheduled e-mail also needs ALERTS to exist: before building, the period's partitions must hold
 # at least one alert of the client, otherwise the e-mail is NOT sent (error logged, no retry): the weekly
 # alert creation (07:00) either did not run or did not reach the partitions, and an e-mail built on that
-# would be the incomplete one of 25/11. Capstone only. EMIN is NOT here on purpose: it generates alerts
-# daily and not every day has alerts, so an empty day is normal and still gets its (empty) e-mail.
+# would be the incomplete one of 25/11. Capstone only. EMIN is NOT here on purpose: its alerts are sparse
+# and a quiet period is a real result, so it still gets its (empty-state) e-mail; the build logs a WARNING
+# with the client and the period whenever an e-mail has zero alerts (alert_summary.build_alert_summary).
 # The cost: a week in which capstone truly has zero alerts sends nothing (an error is logged instead).
 MAILING_REQUIRE_ALERTS: frozenset = frozenset({"capstone"})
 
