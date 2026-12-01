@@ -42,7 +42,7 @@ def _units(data=DATA, components=COMPONENTS):
 
 def _model(**kwargs) -> fs.FleetSummaryPdf:
     base = dict(fleet_title="Rock Drilling Machine", client="CDA", site_text="Todos los sitios",
-                status_text="Todos los estados", data_date="2026-11-30", generated_on="2026-11-30",
+                data_date="2026-11-30", generated_on="2026-11-30",
                 components=COMPONENTS, units=_units(), stale_days=90, logos=NO_LOGOS)
     base.update(kwargs)
     return fs.FleetSummaryPdf(**base)
@@ -121,15 +121,16 @@ def test_the_reference_case_is_one_a4_landscape_page_with_every_section():
     assert round(page.rect.width) == 842 and round(page.rect.height) == 595                 # A4 landscape
     text = page.get_text()
     for expected in ("RESUMEN DE FLOTA", "Rock Drilling Machine", "Cliente:", "CDA", "Sitio / Área:", "Todos los sitios",
-                     "Estado:", "Todos los estados", "Datos al", "2026-11-30", "Máquinas", "de 63 evaluados",
+                     "Datos al", "2026-11-30", "Máquinas", "de 63 evaluados",
                      "Componentes que requieren atención", "con muestra desactualizada", "en 7 de 10 máquinas",
                      "Muestras desactualizadas (más de 90 d)", "Estado por componente y máquina", "Más de 90 d sin muestra",
-                     "Sin componente", "Unidad", "Estado máquina", "Atención", "Desact.", "Requieren atención",
+                     "Sin componente", "Unidad", "Estado máquina", "Requieren atención",
                      "Cifra = días desde la última muestra", "umbral configurable", "Generado 2026-11-30 · Página 1 de 1",
                      "Resumen de flota · Rock Drilling Machine · Datos al 2026-11-30"):
         assert expected in text, expected
     for unit in DATA:
         assert text.count(unit) == 1
+    assert "Estado:" not in text and "Todos los estados" not in text and "Unidades:" not in text   # no Estado filter, no pick
     assert "[Cliente]" not in text and "[ Logo ]" not in text and "Mockup" not in text and "umbral de 90 d ilustrativo" not in text
 
 
@@ -201,7 +202,7 @@ def _flat(page_or_text) -> str:
 
 def _x(page, text):
     """The x of `text` in the table's header row (the cards and notes say "atención" too)."""
-    line_y = page.search_for("Desact.")[0].y0
+    line_y = page.search_for("Estado máquina")[0].y0
     return min((r for r in page.search_for(text) if abs(r.y0 - line_y) < 40), key=lambda r: abs(r.y0 - line_y)).x0
 
 
@@ -214,11 +215,13 @@ def _dashed(page):
     return [d for d in page.get_drawings() if d.get("dashes") and str(d["dashes"]).strip() != "[] 0"]
 
 
-def test_column_order_is_unit_status_attention_stale_then_the_components():
+def test_column_order_is_unit_status_then_the_components():
     page = _render(_generated(5, 4, 3))[0]
-    order = [_x(page, name) for name in ("Unidad", "Estado máquina", "Atención", "Desact.", "Componente 0", "Componente 3",
+    order = [_x(page, name) for name in ("Unidad", "Estado máquina", "Componente 0", "Componente 3",
                                          "Otros componentes (3)")]
-    assert order == sorted(order) and len(set(order)) == 7
+    assert order == sorted(order) and len(set(order)) == 5
+    text = page.get_text()
+    assert "Desact." not in text and "Atención" not in text    # no Atención / Desact. columns
 
 
 def test_full_mode_up_to_8_columns_counting_otros_has_horizontal_headers_and_days_with_unit():
@@ -229,19 +232,18 @@ def test_full_mode_up_to_8_columns_counting_otros_has_horizontal_headers_and_day
     assert not _rotated_lines(page)
 
 
-def test_compact_mode_over_8_columns_shows_numbers_only_and_rotated_headers():
+def test_compact_mode_over_8_columns_keeps_the_n_d_text_and_rotates_the_headers():
     page = _render(_generated(6, 9))[0]                                      # 9 columns: compact
     text = page.get_text()
-    assert not re.search(r"^\d+ d$", text, flags=re.M)                       # symbol + number, no "d"
-    assert re.search(r"^\d+$", text, flags=re.M)
+    assert re.search(r"^\d+ d$", text, flags=re.M)                           # symbol + "N d", as in full mode
     rotated = _rotated_lines(page)
-    assert len(rotated) >= 9 + 2                                             # every component + Atención + Desact.
+    assert len(rotated) >= 9                                                 # every component
     assert all(span["size"] >= 9.0 for line in rotated for span in line["spans"])
     assert max(len(line["spans"][0]["text"]) for line in rotated) > 0
 
 
 def test_compact_cells_cap_the_days_at_999_plus():
-    assert fs.days_cell_text(1234, True) == "999+" and fs.days_cell_text(999, True) == "999" and fs.days_cell_text(12, True) == "12"
+    assert fs.days_cell_text(1234, True) == "999+" and fs.days_cell_text(999, True) == "999 d" and fs.days_cell_text(12, True) == "12 d"
     assert fs.days_cell_text(1234, False) == "1.234 d"
     model = _generated(4, 9)
     model.units[0].cells["c0"] = fs.FleetCell(N, 1500)
@@ -249,18 +251,32 @@ def test_compact_cells_cap_the_days_at_999_plus():
 
 
 def test_compact_column_widths_follow_the_requirement():
-    assert (fs.C_UNIT_W, fs.C_STATUS_W, fs.C_ATTENTION_W, fs.C_STALE_W) == (48.0, 60.0, 33.0, 33.0)          # 64 / 80 / 44 / 44 px
+    assert (fs.C_UNIT_W, fs.C_STATUS_W) == (48.0, 60.0)                                                      # 64 / 80 px
     assert fs.C_MIN_COMPONENT_W == 33.75 and fs.C_HEADER_H == 90.0                                          # 45 px, 120 px
-    widest = fs.CONTENT_W - (fs.C_UNIT_W + fs.C_STATUS_W + fs.C_ATTENTION_W + fs.C_STALE_W)
+    widest = fs.CONTENT_W - (fs.C_UNIT_W + fs.C_STATUS_W)
     assert widest / fs.BLOCK_MAX_COLUMNS >= fs.C_MIN_COMPONENT_W                                             # 18 columns fit
 
 
-def test_a_header_that_does_not_fit_two_lines_is_cut_and_the_full_names_are_printed():
-    long_name = "Mando Final Delantero Izquierdo Superior Trasero Auxiliar"
+def test_a_long_header_grows_the_header_row_instead_of_being_cut():
+    name = "Mando Final Delantero Izquierdo Superior Trasero Auxiliar"
+    model = _generated(4, 9)
+    model.components[0] = ("c0", name)
+    block = fs.column_list(model)
+    assert fs.rotated_lines(name)[1]                                                       # too long for the base header...
+    height = fs.compact_header_height(block)
+    assert fs.C_HEADER_H < height <= fs.C_HEADER_MAX_H and not fs.rotated_lines(name, height)[1]   # ...fits the grown one
+    assert fs.compact_header_height(fs.column_list(_generated(4, 9))) == fs.C_HEADER_H     # short names: the base height
+    text = _text(_render(model))
+    assert "…" not in text and "Componentes, en orden" not in text                          # nothing cut: nothing to repeat
+
+
+def test_a_header_beyond_the_tallest_row_is_cut_and_the_full_names_are_printed():
+    long_name = " ".join(["Mando Final Delantero Izquierdo Superior Trasero Auxiliar"] * 3)
     model = _generated(4, 9)
     model.components[0] = ("c0", long_name)
     text = _text(_render(model))
-    assert fs.rotated_lines(long_name)[1] and not fs.rotated_lines("Motor Diesel")[1]
+    assert fs.compact_header_height(fs.column_list(model)) == fs.C_HEADER_MAX_H
+    assert fs.rotated_lines(long_name, fs.C_HEADER_MAX_H)[1] and not fs.rotated_lines("Motor Diesel")[1]
     assert "…" in text and f"Componentes, en orden: {long_name}" in text.replace("\n", " ")
     assert "Componentes, en orden" not in _text(_render(_generated(4, 9)))                  # nothing cut: nothing to repeat
 
@@ -289,7 +305,7 @@ def test_long_unit_ids_widen_the_unit_column_instead_of_being_cut():
     compact = _generated(4, 17)
     compact.units[0].unit = "Lomas Bayas 1 _ RACK 1"
     width = fs._unit_width(compact, 17, True)
-    assert (fs.CONTENT_W - width - fs.C_STATUS_W - fs.C_ATTENTION_W - fs.C_STALE_W) / 17 >= fs.C_MIN_COMPONENT_W - 1e-6
+    assert (fs.CONTENT_W - width - fs.C_STATUS_W) / 17 >= fs.C_MIN_COMPONENT_W - 1e-6
     # at 18 columns there is no room: the id wraps on two lines but every character is still printed
     wide = _generated(4, 18)
     wide.units[0].unit = "Lomas Bayas 1 _ RACK 1"
@@ -339,13 +355,16 @@ def test_the_otros_cell_carries_no_stale_marker():
     assert len(_dashed(page)) == 2
 
 
-def test_the_otros_detail_lists_the_flagged_grouped_components_in_matrix_order():
+def test_the_otros_detail_lists_every_grouped_component_with_data_in_matrix_order():
     model = _generated(12, 4, 3)
     page_text = _text(_render(model))
-    flagged = fs.attention_in_others(model)
-    assert flagged and all(cell.status in (A, L) for _u, _label, cell in flagged)
-    assert [u for u, _l, _c in flagged] == [u.unit for u in model.units for k, _l in model.grouped
-                                            if u.cells.get(k) and u.cells[k].status in (A, L)]
+    detail = fs.others_detail(model)
+    assert {cell.status for _u, _label, cell in detail} == {N, L, A}                       # Normal rows are in it too
+    assert [(u, label) for u, label, _c in detail] == [(u.unit, label) for u in model.units for k, label in model.grouped
+                                                       if u.cells.get(k)]
+    # the rows add up to the ×n of the Otros column
+    assert len(detail) == sum(fs.others_cell(u, model.grouped)[1] for u in model.units if fs.others_cell(u, model.grouped))
+    flagged = detail
     assert "Otros componentes (3)" in page_text and f"datos en menos del {GROUP_COVERAGE_PCT} % de las unidades" in page_text
     assert "Otro 0 · Otro 1 · Otro 2" in page_text.replace("\n", " ")
     assert "Días desde la muestra" in page_text
@@ -360,10 +379,18 @@ def test_the_otros_detail_marks_stale_days_with_a_dashed_box():
     assert "900 d" in page.get_text() and "12 d" in page.get_text()
 
 
-def test_when_no_grouped_component_needs_attention_the_section_says_so():
+def test_a_normal_grouped_component_is_in_the_detail():
     unit = fs.FleetUnit("U1", N, {"c0": fs.FleetCell(N, 5), "g0": fs.FleetCell(N, 9)})
+    model = _model(components=[("c0", "Uno")], grouped=[("g0", "Raro")], units=[unit])
+    text = _text(_render(model))
+    assert fs.others_detail(model) == [("U1", "Raro", fs.FleetCell(N, 9))]
+    assert "Ningún componente de Otros" not in text and "Otros componentes (1)" in text and "9 d" in text
+
+
+def test_when_no_grouped_component_has_data_the_section_says_so():
+    unit = fs.FleetUnit("U1", N, {"c0": fs.FleetCell(N, 5), "g0": None})
     text = _text(_render(_model(components=[("c0", "Uno")], grouped=[("g0", "Raro")], units=[unit])))
-    assert "Ningún componente de Otros requiere atención" in text and "Otros componentes (1)" in text
+    assert "Ningún componente de Otros tiene datos en las unidades impresas" in text and "Otros componentes (1)" in text
 
 
 def test_without_an_otros_column_there_is_no_otros_section():
@@ -375,7 +402,7 @@ def test_a_long_otros_list_still_renders_across_pages():
     model = _generated(120, 4, 6)
     document = _render(model)
     assert len(document) >= 3 and all(f"Página {n} de {len(document)}" in p.get_text() for n, p in enumerate(document, 1))
-    assert len(fs.attention_in_others(model)) > 20
+    assert len(fs.others_detail(model)) > 20
 
 
 # ---- pagination ----------------------------------------------------------------------------------
@@ -398,7 +425,7 @@ def test_rows_never_split_and_the_header_repeats_and_summary_closes_the_table():
     last = document[-1]
     summary = last.search_for("Requieren atención")[0]
     assert all(last.search_for(u.unit)[0].y0 < summary.y0 for u in model.units if last.search_for(u.unit))
-    assert full.count("Requieren atención") == 1 and full.count("Muestras desactualizadas") >= 1
+    assert full.count("Requieren atención") == 2 and full.count("Muestras desactualizadas") >= 1      # the row + the footnote that explains it
 
 
 def test_the_summary_rows_never_sit_alone_at_the_top_of_a_page():
@@ -420,10 +447,10 @@ def test_up_to_18_columns_are_never_split_by_columns():
         document = _render(model)
         text = _text(document)
         assert len(fs.column_list(model)) == columns and fs.block_sizes(columns) == [columns]
-        in_detail = [unit for unit, _label, _cell in fs.attention_in_others(model)]
+        in_detail = [unit for unit, _label, _cell in fs.others_detail(model)]
         assert all(text.count(u.unit) == 1 + in_detail.count(u.unit) for u in model.units)   # one matrix row each
-        closing = next(i for i, page in enumerate(document) if page.search_for("Requieren atención") and page.search_for("Desact."))
-        assert all(page.search_for("Desact.") for page in document[:closing + 1])        # the header row repeats until the summary
+        closing = next(i for i, page in enumerate(document) if page.search_for("Requieren atención") and page.search_for("Estado máquina"))
+        assert all(page.search_for("Estado máquina") for page in document[:closing + 1])        # the header row repeats until the summary
 
 
 def _dozer():
@@ -465,7 +492,6 @@ def test_blocks_above_18_columns_are_balanced_and_each_starts_a_page():
     full_first, full_second = _flat(first), _flat(second)
     assert "Componente 0" in full_first and "Componente 18" not in full_first
     assert "Componente 18" in full_second and "Otros componentes (2)" in full_second
-    assert "Atención" in full_first and "Atención" in full_second
     assert "Otros componentes (2)" not in full_first                                       # Otros is in the last block
 
 
@@ -560,7 +586,7 @@ def test_the_model_is_the_dashboards_own_matrix(fleet):
     assert model.units[0].cells["freno"] == fs.FleetCell("Normal", 10)
     assert "freno" not in model.units[1].cells                                              # no component: "—"
     assert (model.fleet_title, model.client, model.data_date) == ("Camión", "CDA", "2026-11-30")
-    assert (model.site_text, model.status_text) == ("Todos los sitios", "Todos los estados")
+    assert model.site_text == "Todos los sitios" and model.units_text == ""                  # no pick: no Unidades item
     assert model.stale_days == 90
 
 
@@ -570,11 +596,16 @@ def test_the_rows_follow_the_sort_applied_on_screen_and_the_note_says_so(fleet):
                                      today="2026-11-30", logos=NO_LOGOS)
     by_motor = cb.build_fleet_summary("cda", None, "camion", None, ["motor", "freno"], {"sort": {"col": "motor", "dir": "asc"}},
                                       today="2026-11-30", logos=NO_LOGOS)
-    assert [u.unit for u in default.units] == ["U1", "U2", "U3"] and "primero Anormal" in default.order_text
-    assert [u.unit for u in by_unit.units] == ["U3", "U2", "U1"] and by_unit.order_text == "Unidad, Z-A"
-    assert [u.unit for u in by_motor.units] == ["U3", "U2", "U1"] and by_motor.order_text == "Motor, mejor estado primero"
-    assert "Orden: Unidad, Z-A." in _flat(_render(by_unit)[0])
-    assert cb.order_text({"col": "machine_status", "dir": "desc"}) == "Estado Máquina, peor estado primero"
+    assert [u.unit for u in default.units] == ["U1", "U2", "U3"] and default.order_text == "Estado Máquina (peor estado primero), luego Unidad (ascendente)"
+    assert [u.unit for u in by_unit.units] == ["U3", "U2", "U1"] and by_unit.order_text == "Unidad (descendente)"
+    assert [u.unit for u in by_motor.units] == ["U3", "U2", "U1"] and by_motor.order_text == "Motor (mejor estado primero)"
+    assert "Orden: Unidad (descendente)." in _flat(_render(by_unit)[0])
+    assert cb.order_text({"col": "unit_id", "dir": "asc"}) == "Unidad (ascendente)"
+    assert cb.order_text({"col": "machine_status", "dir": "desc"}) == "Estado Máquina (peor estado primero)"
+    # a rule marks each change of machine status only when the rows are ordered by it
+    assert default.group_by_status and not by_unit.group_by_status and not by_motor.group_by_status
+    assert cb.build_fleet_summary("cda", None, "camion", None, ["motor"], {"sort": {"col": "machine_status", "dir": "desc"}},
+                                  today="2026-11-30", logos=NO_LOGOS).group_by_status
 
 
 def test_the_export_needs_a_machine_and_a_component():
@@ -585,8 +616,8 @@ def test_the_export_needs_a_machine_and_a_component():
 
 
 def test_the_filters_reach_the_model(fleet):
-    model = cb.build_fleet_summary("cda", "Mina", "camion", ["Alerta", "Anormal"], ["motor"], today="2026-11-30", logos=NO_LOGOS)
-    assert model.site_text == "Mina" and model.status_text == "Anormal · Alerta"
+    model = cb.build_fleet_summary("cda", "Mina", "camion", ["U2", "U1"], ["motor"], today="2026-11-30", logos=NO_LOGOS)
+    assert model.site_text == "Mina" and model.units_text == "2 de 3"
     assert [k for k, _ in model.components] == ["motor"] and [u.unit for u in model.units] == ["U1", "U2"]
     stats = fs.compute_stats(model)
     assert (stats.machines, stats.evaluated, stats.total.attention, stats.total.stale) == (2, 2, 2, 1)   # U1 motor: 182 d
@@ -637,3 +668,222 @@ def test_catalogs_have_every_pdf_key_in_both_languages():
         "tab_machines.descargar_resumen_pdf", "tab_machines.generando_resumen_pdf", "tab_machines.error_resumen_pdf"]
     assert len(keys) > 25
     assert all(k in load_catalog("en") for k in keys)
+
+
+# ---- the screen state: Unidades, the sort, "Otros componentes" expanded or collapsed -------------------------
+
+
+def _build(fleet, units=None, components=("motor", "freno"), view=None):
+    return cb.build_fleet_summary("cda", None, "camion", units, list(components), view, today="2026-11-30", logos=NO_LOGOS)
+
+
+def test_the_header_has_no_estado_item_and_shows_unidades_only_when_units_are_picked(fleet):
+    plain = _flat(_render(_build(fleet))[0])
+    assert "Estado:" not in plain and "Unidades:" not in plain
+    assert "Cliente: CDA · Sitio / Área: Todos los sitios · Datos al 2026-11-30" in plain
+    picked = _flat(_render(_build(fleet, ["U2", "U3"]))[0])
+    assert "Cliente: CDA · Sitio / Área: Todos los sitios · Unidades: 2 de 3 · Datos al 2026-11-30" in picked
+    assert "Estado:" not in picked
+    with forced_language("en"):
+        assert "Units: 2 of 3" in _flat(_render(_build(fleet, ["U2", "U3"]))[0])
+
+
+def test_only_the_picked_units_are_printed_and_every_total_is_recomputed_from_them(fleet):
+    everyone = _build(fleet)
+    picked = _build(fleet, ["U3", "U2"])
+    assert [u.unit for u in picked.units] == ["U2", "U3"]                                  # the screen's order, not the pick's
+    text = _text(_render(picked))
+    assert "U2" in text and "U3" in text and "U1" not in text
+    full, part = fs.compute_stats(everyone), fs.compute_stats(picked)
+    assert (full.machines, part.machines) == (3, 2)
+    assert part.by_status == {"Anormal": 0, "Alerta": 1, "Normal": 1}
+    assert part.total.attention == 1 and part.evaluated == 2                                  # U1's cells are not counted
+
+
+def test_an_empty_pick_means_every_unit(fleet):
+    assert [u.unit for u in _build(fleet, []).units] == [u.unit for u in _build(fleet, None).units] == ["U1", "U2", "U3"]
+    assert _build(fleet, []).units_text == ""
+
+
+def test_a_pick_that_matches_no_unit_has_nothing_to_export(fleet):
+    with pytest.raises(cb.NothingToExport):
+        _build(fleet, ["nope"])
+
+
+def test_the_estado_filter_is_gone_from_the_page_and_the_callbacks():
+    from dashboard.tabs.tab_machines import create_machines_tab
+
+    ids = set()
+
+    def walk(node):
+        if getattr(node, "id", None) and isinstance(node.id, str):
+            ids.add(node.id)
+        children = getattr(node, "children", None)
+        for child in children if isinstance(children, (list, tuple)) else [children]:
+            if hasattr(child, "children") or hasattr(child, "id"):
+                walk(child)
+
+    walk(create_machines_tab())
+    assert "fleet-status-filter" not in ids
+    assert {"fleet-site-filter", "fleet-machine-type-filter", "fleet-unit-filter", "fleet-unit-scope",
+            "fleet-pdf-button-wrap", "fleet-pdf-scope"} <= ids
+    for path in ("dashboard/callbacks/machines_callbacks.py", "dashboard/callbacks/fleet_summary_pdf_callbacks.py"):
+        assert "fleet-status-filter" not in open(path, encoding="utf-8").read()
+
+
+def test_the_selected_count_chip_is_translated_in_both_multi_selects():
+    from dashboard.tabs.tab_machines import create_machines_tab
+    from src.i18n import t
+
+    found = {}
+
+    def walk(node):
+        if getattr(node, "id", None) in ("fleet-unit-filter", "fleet-component-columns-selector"):
+            found[node.id] = node.labels
+        children = getattr(node, "children", None)
+        for child in children if isinstance(children, (list, tuple)) else [children]:
+            if hasattr(child, "children") or hasattr(child, "id"):
+                walk(child)
+
+    walk(create_machines_tab())
+    assert set(found) == {"fleet-unit-filter", "fleet-component-columns-selector"}
+    for labels in found.values():
+        assert labels["selected_count"] == t("tab_machines.seleccionadas") and "{num_selected}" in labels["selected_count"]
+
+
+def test_group_collapsed_on_screen_is_one_column_plus_a_detail_with_every_grouped_component(fleet):
+    model = _build(fleet, view={"expanded": False})
+    assert [k for k, _ in model.components] == ["motor"] and [k for k, _ in model.grouped] == ["freno"]
+    detail = fs.others_detail(model)
+    assert detail == [("U1", "Freno", fs.FleetCell(N, 10))]                               # a Normal component is listed
+    text = _flat(_render(model)[0])
+    assert "Otros componentes (1)" in text and "Días desde la muestra" in text and "×1" in text
+
+
+def test_group_expanded_on_screen_is_one_column_per_component_and_no_detail(fleet):
+    model = _build(fleet, view={"expanded": True})
+    assert [k for k, _ in model.components] == ["motor", "freno"] and model.grouped == []
+    text = _flat(_render(model)[0])
+    assert "Otros componentes" not in text and "Días desde la muestra" not in text and "×" not in text
+    assert "Motor" in text and "Freno" in text
+    assert fs.column_list(model)[-1].kind == "component"
+    stats = fs.compute_stats(model)
+    collapsed = fs.compute_stats(_build(fleet, view={"expanded": False}))
+    assert (stats.total.attention, stats.total.stale, stats.evaluated) == (collapsed.total.attention, collapsed.total.stale,
+                                                                          collapsed.evaluated)
+
+
+def test_expanded_without_grouped_components_changes_nothing(fleet):
+    collapsed, expanded = _build(fleet, None, ["motor"], {"expanded": False}), _build(fleet, None, ["motor"], {"expanded": True})
+    assert collapsed.grouped == expanded.grouped == [] and collapsed.components == expanded.components
+
+
+def test_the_printed_columns_are_exactly_the_selected_components_in_screen_order(fleet):
+    screen = fleet.build_fleet_matrix_data("cda", None, "camion", None, ["freno", "motor"], today="2026-11-30")
+    model = _build(fleet, components=["freno", "motor"], view={"expanded": True})
+    assert [k for k, _ in model.components] == screen["columns"] + screen["grouped"]
+    assert {k for u in model.units for k in u.cells} <= {"freno", "motor"}
+
+
+def test_the_row_order_and_the_footnote_follow_the_screen_sort(fleet):
+    model = _build(fleet, view={"sort": {"col": "unit_id", "dir": "asc"}})
+    assert [u.unit for u in model.units] == ["U1", "U2", "U3"] and model.order_text == "Unidad (ascendente)"
+    assert "Orden: Unidad (ascendente)." in _flat(_render(model)[0])
+    desc = _build(fleet, view={"sort": {"col": "unit_id", "dir": "desc"}})
+    assert [u.unit for u in desc.units] == ["U3", "U2", "U1"] and "Orden: Unidad (descendente)." in _flat(_render(desc)[0])
+    assert "estado, luego unidad" not in _flat(_render(desc)[0])
+
+
+def test_rows_are_all_pages_of_the_table_not_the_visible_one(fleet, monkeypatch):
+    from dashboard.components import oil_fleet_matrix as m
+
+    many = pd.DataFrame([{"unitId": f"U{i:03d}", "machineName": "camion", "componentName": "motor", "site": "Mina",
+                          "sampleDate": pd.Timestamp("2026-11-20"), "report_status": "Normal", "ai_recommendation": ""}
+                         for i in range(m.PAGE_SIZE * 2 + 5)])
+    monkeypatch.setattr(m, "load_oil_classified", lambda client: many.copy())
+    model = _build(fleet, components=["motor"], view={"page": 1})
+    assert len(model.units) == m.PAGE_SIZE * 2 + 5
+
+
+def test_nothing_is_cut_off_with_many_rows_and_many_columns(fleet):
+    model = _generated(70, 25, 6)
+    document = _render(model)
+    text = _text(document)
+    assert len(document) >= 4
+    assert all(text.count(u.unit) >= 1 for u in model.units)
+    assert all(label in _flat(text) for _key, label in model.components if len(label) <= 14)       # every column is somewhere
+    for page in document[1:]:
+        assert page.search_for("Unidad")                                                   # every page repeats a header row
+    matrix_pages = [page for page in document if page.search_for("Estado máquina")]
+    assert len(matrix_pages) >= 3 and all(page.search_for("Estado máquina") for page in matrix_pages)
+
+
+# ---- the button: the sentence, the reason it is off -------------------------------------------------------
+
+
+def _data(rows=3, fleet_units=3):
+    return {"message": None, "rows": [{"id": f"U{i}"} for i in range(rows)], "fleet_units": fleet_units}
+
+
+def test_the_scope_sentence_counts_units_and_components():
+    assert cb.scope_text(_data(14, 14), None, ["a"] * 5) == "El PDF incluye las 14 unidades de la flota y los 5 componentes que ves en pantalla."
+    assert cb.scope_text(_data(14, 14), [], ["a"] * 5) == cb.scope_text(_data(14, 14), None, ["a"] * 5)
+    assert cb.scope_text(_data(2, 14), ["U1", "U2"], ["a"] * 3) == "El PDF incluye las 2 unidades elegidas y los 3 componentes que ves en pantalla."
+    with forced_language("en"):
+        assert "all 14 units of the fleet and the 5 components" in cb.scope_text(_data(14, 14), None, ["a"] * 5)
+
+
+def test_the_button_is_off_with_a_reason_when_there_is_no_fleet_no_unit_or_no_component():
+    ok = _data()
+    assert cb.export_blocker("camion", ok, ["motor"]) is None
+    assert cb.export_blocker(None, ok, ["motor"]) == "tab_machines.resumen_pdf_sin_flota"
+    assert cb.export_blocker("camion", {"message": "x", "rows": []}, ["motor"]) == "tab_machines.resumen_pdf_sin_unidades"
+    assert cb.export_blocker("camion", None, ["motor"]) == "tab_machines.resumen_pdf_sin_unidades"
+    assert cb.export_blocker("camion", ok, []) == "tab_machines.resumen_pdf_sin_componentes"
+    assert cb.export_blocker("camion", ok, None) == "tab_machines.resumen_pdf_sin_componentes"
+    for key in ("sin_flota", "sin_unidades", "sin_componentes"):
+        assert load_catalog("es")[f"tab_machines.resumen_pdf_{key}"] and load_catalog("en")[f"tab_machines.resumen_pdf_{key}"]
+
+
+def test_the_scope_sentence_is_a_13px_grey_sentence_beside_the_button():
+    css = open("dashboard/assets/fleet_filters.css", encoding="utf-8").read()
+    block = css[css.index(".fleet-pdf-scope"):]
+    assert "font-size: 13px" in block and "color: #6c757d" in block
+
+
+# ---- the Unidades filter ---------------------------------------------------------------------------------
+
+
+def test_the_unit_list_is_the_fleets_units_in_the_site_ordered_by_id(fleet):
+    assert fleet.fleet_unit_ids("cda", None, "camion") == ["U1", "U2", "U3"]
+    assert fleet.fleet_unit_ids("cda", "Mina", "camion") == ["U1", "U2", "U3"]
+    assert fleet.fleet_unit_ids("cda", "Otro sitio", "camion") == []
+    assert fleet.fleet_unit_ids("cda", None, None) == [] and fleet.fleet_unit_ids(None, None, "camion") == []
+
+
+def test_unit_ids_are_ordered_ascending_whatever_their_case(fleet, monkeypatch):
+    frame = _classified()
+    frame["unitId"] = frame["unitId"].map({"U1": "b10", "U2": "A2", "U3": "b2"})
+    monkeypatch.setattr(fleet, "load_oil_classified", lambda client: frame.copy())
+    assert fleet.fleet_unit_ids("cda", None, "camion") == ["A2", "b10", "b2"]
+
+
+def test_the_unit_filter_states(fleet, monkeypatch):
+    from dashboard.callbacks import machines_callbacks as mc
+
+    monkeypatch.setattr(mc, "fleet_unit_ids", fleet.fleet_unit_ids)
+    # 1. no fleet: disabled, asks for one, nothing to pick
+    options, value, disabled, placeholder, scope = mc.unit_filter_state("cda", None, None, ["U1"], None)
+    assert (options, value, disabled, placeholder, scope) == ([], [], True, "Elige una flota primero", None)
+    # 2. a fleet, no pick: enabled, "Todas las unidades…", the fleet's units
+    options, value, disabled, placeholder, scope = mc.unit_filter_state("cda", None, "camion", [], None)
+    assert [o["value"] for o in options] == ["U1", "U2", "U3"] and value == [] and not disabled
+    assert placeholder == "Todas las unidades…" and scope == {"client": "cda", "fleet": "camion"}
+    # the same fleet again keeps the pick; a new site keeps only the units it still has
+    assert mc.unit_filter_state("cda", None, "camion", ["U2"], scope)[1] == ["U2"]
+    assert mc.unit_filter_state("cda", "Mina", "camion", ["U2", "ghost"], scope)[1] == ["U2"]
+    # a new fleet or client empties the pick (units belong to one fleet)
+    assert mc.unit_filter_state("cda", None, "pala", ["U2"], scope)[1] == []
+    assert mc.unit_filter_state("emin", None, "camion", ["U2"], scope)[1] == []
+    # an unknown scope (first render) starts empty
+    assert mc.unit_filter_state("cda", None, "camion", ["U2"], None)[1] == []

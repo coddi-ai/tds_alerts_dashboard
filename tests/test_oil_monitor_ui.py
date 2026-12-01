@@ -176,19 +176,20 @@ def test_matrix_columns_follow_coverage_and_machine_status_comes_with_each_row(f
 
 
 def test_filters_recompute_the_column_order(fleet):
-    # Only the Normal machines (U3, U4): `motor` is the only component with data left. `cubo` and `freno`
+    # Only units U3, U4: `motor` is the only component with data left. `cubo` and `freno`
     # have none, which is below the threshold (at least one unit), so they fall into the group, in
     # coverage order (a tie: alphabetical).
-    data = fleet.build_fleet_matrix_data("cda", None, "camion", ["Normal"], None, today="2026-11-23")
+    data = fleet.build_fleet_matrix_data("cda", None, "camion", ["U3", "U4"], None, today="2026-11-23")
     assert data["columns"] == ["motor"] and data["grouped"] == ["cubo", "freno"]
-    # Only Anormal / Alerta machines (U1, U2): motor 2, freno 2 (alphabetical tie), cubo 1
-    data = fleet.build_fleet_matrix_data("cda", None, "camion", ["Anormal", "Alerta"], None, today="2026-11-23")
+    assert data["fleet_units"] == 4 and [r["id"] for r in data["rows"]] == ["U3", "U4"]
+    # Only units U1, U2: motor 2, freno 2 (alphabetical tie), cubo 1
+    data = fleet.build_fleet_matrix_data("cda", None, "camion", ["U1", "U2"], None, today="2026-11-23")
     assert data["columns"] == ["freno", "motor", "cubo"]
 
 
 def test_the_components_filter_changes_which_columns_not_their_order(fleet):
     data = fleet.build_fleet_matrix_data("cda", None, "camion", None, ["cubo", "freno"], today="2026-11-23")
-    # the valid units are those of the Sitio / Flota / Estado filters, not the ones the Componentes filter keeps
+    # the valid units are those of the Sitio / Flota / Unidades filters, not the ones the Componentes filter keeps
     assert data["columns"] == ["freno"] and data["grouped"] == ["cubo"]
 
 
@@ -315,8 +316,8 @@ def test_components_below_the_threshold_go_to_the_group_in_coverage_order(groupe
 
 
 def test_the_threshold_is_one_constant_and_the_filters_recompute_the_valid_units(grouped_fleet, monkeypatch):
-    # Estado = Anormal leaves one valid unit (U09): every component it has is 100 % covered, the rest is 0 %
-    only = grouped_fleet.build_fleet_matrix_data("cda", None, "camion", ["Anormal"], None, today="2026-11-23")
+    # picking unit U09 leaves one valid unit: every component it has is 100 % covered, the rest is 0 %
+    only = grouped_fleet.build_fleet_matrix_data("cda", None, "camion", ["U09"], None, today="2026-11-23")
     assert [r["id"] for r in only["rows"]] == ["U09"] and only["columns"] == ["motor"]
     assert only["grouped"] == ["borde", "codo", "cubo", "freno", "rueda", "tapa"]
     # changing the constant alone changes the grouping: at 30 % the 3-unit component keeps its column

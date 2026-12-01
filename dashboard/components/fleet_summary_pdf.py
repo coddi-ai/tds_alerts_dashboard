@@ -3,25 +3,27 @@
 This module only draws. Everything it prints arrives already resolved in a `FleetSummaryPdf`
 (dashboard/callbacks/fleet_summary_pdf_callbacks.py builds it from the same `build_fleet_matrix_data` the
 table on screen reads), so statuses, days and the machine status are never recomputed here. The only
-arithmetic is counting what the matrix already shows: cards, "Atención" / "Desact." columns and the two
-summary rows all come from `compute_stats`, at the level of the individual components (also those grouped
+arithmetic is counting what the matrix already shows: the cards and the two summary rows
+all come from `compute_stats`, at the level of the individual components (also those grouped
 under "Otros componentes"), so they cannot disagree with the cells.
 
-Columns: Unidad | Estado máquina | Atención | Desact. | components... | Otros componentes (N), in every mode.
+Columns: Unidad | Estado máquina | the selected components... | Otros componentes (N), in every mode
+(the same columns as the table on screen).
 
 Display mode, by the number of component columns (Otros counts as one):
   * full (up to `FULL_MAX_COLUMNS`): symbol + "N d", dashed border + clock when stale, horizontal headers,
     fixed identification columns and equal component columns;
-  * compact (more): symbol + number ("999+" above 999), dashed border alone, headers rotated 90 degrees
-    (two lines at most, 12 px, cut with an ellipsis when longer), 64 / 80 / 44 / 44 / 45 px columns.
+  * compact (more): symbol + "N d" ("999+" above 999), dashed border alone, headers rotated 90 degrees
+    (three lines, 12 px; the header row grows up to `C_HEADER_MAX_H` before a name is cut with an ellipsis),
+    64 / 80 / 45 px columns.
 
 Page flow: header (with the shared logo slot) -> three summary cards -> "Estado por componente y máquina"
 with its legend -> the matrix -> note -> the Otros componentes detail. Header and cards are page 1 only; later
 pages open with a compact running header. The matrix flows across pages between rows (a row never splits),
 repeats its header row, and its summary rows never sit alone at the top of a page (the last machine row
 moves with them). Up to `BLOCK_MAX_COLUMNS` component columns the matrix is never split by columns; above
-that it is cut into balanced column blocks, each on a new page, each repeating Unidad, Estado máquina,
-Atención and Desact., Otros always in the last. Every page carries the footer.
+that it is cut into balanced column blocks, each on a new page, each repeating Unidad and Estado máquina,
+Otros always in the last. Every page carries the footer.
 
 Rules the drawing follows:
   * Status is never carried by color alone: ◆ Anormal, ▲ Alerta, ● Normal are drawn shapes next to the
@@ -96,22 +98,24 @@ FULL_MAX_COLUMNS = 8                    # component columns (Otros included) tha
 BLOCK_MAX_COLUMNS = 18                  # component columns per column block
 
 # full mode: fixed identification columns, equal component columns
-UNIT_W, STATUS_W, ATTENTION_W, STALE_W = 62.0, 76.0, 58.0, 54.0
+UNIT_W, STATUS_W = 62.0, 76.0
 FULL_MIN_COMPONENT_W = 80 * PX          # full mode: the unit column never takes a component column below this
 MAX_COMPONENT_W = 130.0
 ROW_H = 20.0
 ATTENTION_ROW_H = 28.0
 STALE_ROW_H = 20.0
 HEADER_MIN_H = 36.0
-# compact mode: 64 / 80 / 44 / 44 px, components and Otros at least 45 px
-C_UNIT_W, C_STATUS_W, C_ATTENTION_W, C_STALE_W = 64 * PX, 80 * PX, 44 * PX, 44 * PX
+# compact mode: 64 / 80 px, components and Otros at least 45 px
+C_UNIT_W, C_STATUS_W = 64 * PX, 80 * PX
 C_MIN_COMPONENT_W = 45 * PX
 C_MAX_COMPONENT_W = 60.0
 C_ROW_H = 17.0
 C_ATTENTION_ROW_H = 30.0
 C_STALE_ROW_H = 26.0
 C_HEADER_H = 120 * PX                   # rotated headers: about 120 px
-C_HEADER_TEXT_LEN = C_HEADER_H - 4      # room for a rotated line
+C_HEADER_MAX_H = 180 * PX               # a header grows up to this before a name is cut
+C_HEADER_LINES = 3                      # lines of a rotated header (33.75 pt columns hold three 9 pt lines)
+C_HEADER_STEP = 6.0
 C_DAYS_CAP = 999
 UNIT_LINE_H = 10.5                      # a unit id too long for one line takes more
 UNIT_MAX_LINES = 4
@@ -163,7 +167,6 @@ class FleetSummaryPdf:
     fleet_title: str                     # machine_name(s): the title and the footer
     client: str
     site_text: str                       # "Todos los sitios" or the site
-    status_text: str                     # "Todos los estados" or the selected ones
     data_date: str                       # ISO: the reference day of every "N d" and of "Datos al"
     generated_on: str                    # ISO
     components: List[Tuple[str, str]]    # (key, label) of the components with a column of their own, as on screen
@@ -172,6 +175,8 @@ class FleetSummaryPdf:
     logos: PdfLogos = NO_LOGOS
     grouped: List[Tuple[str, str]] = field(default_factory=list)   # (key, label) of "Otros componentes"
     order_text: str = ""                 # how the rows are ordered, for the note under the table
+    group_by_status: bool = True         # rows are ordered by machine status: a rule marks each change of status
+    units_text: str = ""                 # "N de M" when specific units are chosen on screen, else "" (no header item)
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +228,7 @@ class FleetStats:
 
 
 def compute_stats(model: FleetSummaryPdf) -> FleetStats:
-    """The figures of the cards, the "Atención" / "Desact." columns and the summary rows, from the cells of
+    """The figures of the cards and the summary rows, from the cells of
     every selected component: the individual columns and the grouped ones alike, never from the Otros cell."""
     stats = FleetStats(machines=len(model.units))
     grouped_keys = {key for key, _ in model.grouped}
@@ -433,10 +438,10 @@ def draw_chip_frame(canv, x: float, y: float, w: float, h: float, status: str, s
 
 
 def days_cell_text(days: int, compact: bool) -> str:
-    """Full mode "N d"; compact mode the bare number, "999+" above 999."""
-    if not compact:
-        return days_text(days)
-    return f"{C_DAYS_CAP}+" if days > C_DAYS_CAP else format_number(days, 0)
+    """"N d" in both modes. Compact cells are narrow, so above 999 they print "999+" alone (no room for the d)."""
+    if compact and days > C_DAYS_CAP:
+        return f"{C_DAYS_CAP}+"
+    return days_text(days)
 
 
 def cell_runs(cell: FleetCell, stale: bool, compact: bool = False) -> List[tuple]:
@@ -457,7 +462,7 @@ def cell_runs(cell: FleetCell, stale: bool, compact: bool = False) -> List[tuple
 
 class CellMark(Flowable):
     """One component cell: symbol + "N d" (+ clock), tinted by status, dashed when stale. Compact mode
-    drops the unit and the clock: symbol + number, the dashed border alone says stale."""
+    drops the clock: the dashed border alone says stale."""
 
     def __init__(self, cell: FleetCell, stale: bool, compact: bool = False):
         super().__init__()
@@ -576,16 +581,18 @@ class AttentionStack(Flowable):
 
 
 class RotatedHeader(Flowable):
-    """A column header written bottom to top, up to two lines of 12 px, cut with an ellipsis when longer."""
+    """A column header written bottom to top, up to three lines of 12 px in a header as tall as the longest
+    name needs (up to `C_HEADER_MAX_H`); only beyond that is a name cut with an ellipsis."""
 
     LEADING = 10.6
 
-    def __init__(self, label: str):
+    def __init__(self, label: str, height: float = C_HEADER_H):
         super().__init__()
-        self.lines, self.truncated = rotated_lines(label)
+        self.header_h = height
+        self.lines, self.truncated = rotated_lines(label, height)
 
     def wrap(self, availWidth, availHeight):
-        self.width, self.height = availWidth, C_HEADER_H
+        self.width, self.height = availWidth, self.header_h
         return self.width, self.height
 
     def draw(self):
@@ -604,10 +611,18 @@ class RotatedHeader(Flowable):
         canv.restoreState()
 
 
-def rotated_lines(label: str) -> Tuple[List[str], bool]:
-    """`(lines, truncated)` of a compact column header: two lines at most, the last cut with "…"."""
-    lines = wrap_lines(label, C_HEADER_TEXT_LEN, FONT_BOLD, MIN_FONT, 2)
+def rotated_lines(label: str, height: float = C_HEADER_H) -> Tuple[List[str], bool]:
+    """`(lines, truncated)` of a compact column header of this height: three lines at most, the last cut with "…"."""
+    lines = wrap_lines(label, height - 4, FONT_BOLD, MIN_FONT, C_HEADER_LINES)
     return lines, "…" in "".join(lines) and "…" not in label
+
+
+def compact_header_height(block: List[Column]) -> float:
+    """The header row height of a compact block: the base height, grown in steps while a name would be cut."""
+    height = C_HEADER_H
+    while height < C_HEADER_MAX_H and any(rotated_lines(column.label, height)[1] for column in block):
+        height = min(height + C_HEADER_STEP, C_HEADER_MAX_H)
+    return height
 
 
 # ---------------------------------------------------------------------------
@@ -853,9 +868,9 @@ def _unit_width(model: FleetSummaryPdf, count: int, compact: bool) -> float:
     size, indent = STYLES[style].fontSize, STYLES[style].leftIndent
     needed = max((stringWidth(safe_text(u.unit), FONT_BOLD, size) for u in model.units), default=0.0) + indent + 3
     if compact:
-        base, others, minimum = C_UNIT_W, C_STATUS_W + C_ATTENTION_W + C_STALE_W, C_MIN_COMPONENT_W
+        base, others, minimum = C_UNIT_W, C_STATUS_W, C_MIN_COMPONENT_W
     else:
-        base, others, minimum = UNIT_W, STATUS_W + ATTENTION_W + STALE_W, FULL_MIN_COMPONENT_W
+        base, others, minimum = UNIT_W, STATUS_W, FULL_MIN_COMPONENT_W
     return max(base, min(needed, CONTENT_W - others - count * minimum))
 
 
@@ -865,10 +880,6 @@ def _unit_cell(unit: str, compact: bool, width: float) -> Tuple[Paragraph, int]:
     style = "unit_compact" if compact else "unit"
     room = width - STYLES[style].leftIndent - 1.0
     return _wrapped_cell(unit, room, style, FONT_BOLD, STYLES[style].fontSize, UNIT_MAX_LINES)
-
-
-def _unit_attention_color(tally: Tally):
-    return RED if tally.abnormal else AMBER_INK if tally.alert else MUTED
 
 
 def _number(value: int, ink, bold: bool) -> Paragraph:
@@ -915,22 +926,20 @@ def _matrix_table(model: FleetSummaryPdf, stats: FleetStats, block: List[Column]
                   notes: Sequence[str] = ()) -> Table:
     unit_w = _unit_width(model, len(block), compact)
     if compact:
-        fixed = [unit_w, C_STATUS_W, C_ATTENTION_W, C_STALE_W]
+        fixed = [unit_w, C_STATUS_W]
         comp_w = min((CONTENT_W - sum(fixed)) / len(block), C_MAX_COMPONENT_W)
         row_h, att_h, stale_h = C_ROW_H, C_ATTENTION_ROW_H, C_STALE_ROW_H
     else:
-        fixed = [unit_w, STATUS_W, ATTENTION_W, STALE_W]
+        fixed = [unit_w, STATUS_W]
         comp_w = min((CONTENT_W - sum(fixed)) / len(block), MAX_COMPONENT_W)
         row_h, att_h, stale_h = ROW_H, ATTENTION_ROW_H, STALE_ROW_H
     col_widths = fixed + [comp_w] * len(block)
 
     head: list = [_p(t("fleet_pdf.col_unit"), "head_left"), _p(t("fleet_pdf.col_status"), "head")]
     if compact:
-        head += [RotatedHeader(t("fleet_pdf.col_attention")), RotatedHeader(t("fleet_pdf.col_stale"))]
-        head += [RotatedHeader(column.label) for column in block]
-        head_h = C_HEADER_H
+        head_h = compact_header_height(block)
+        head += [RotatedHeader(column.label, head_h) for column in block]
     else:
-        head += [_p(t("fleet_pdf.col_attention"), "head"), _p(t("fleet_pdf.col_stale"), "head")]
         head += [_p(column.label, "head") for column in block]
         head_h = max(HEADER_MIN_H, max(cell.wrap(w - 6, 1000)[1] for cell, w in zip(head, col_widths)) + 10)
 
@@ -939,14 +948,11 @@ def _matrix_table(model: FleetSummaryPdf, stats: FleetStats, block: List[Column]
     boundaries: List[int] = []                                  # rows where the machine status changes
     previous = None
     for unit in model.units:
-        if previous is not None and canonical(unit.status) != previous:
+        if model.group_by_status and previous is not None and canonical(unit.status) != previous:
             boundaries.append(len(rows))
         previous = canonical(unit.status)
-        tally = stats.per_unit[unit.unit]
         unit_cell, unit_lines = _unit_cell(unit.unit, compact, col_widths[0])
-        row: list = [unit_cell, StatusPill(unit.status, compact),
-                     _number(tally.attention, _unit_attention_color(tally), bool(tally.attention)),
-                     _number(tally.stale, INK if tally.stale else MUTED, bool(tally.stale))]
+        row: list = [unit_cell, StatusPill(unit.status, compact)]
         for column in block:
             if column.kind == "others":
                 summary = others_cell(unit, model.grouped)
@@ -959,10 +965,8 @@ def _matrix_table(model: FleetSummaryPdf, stats: FleetStats, block: List[Column]
 
     # summary rows, after the last machine
     first_summary = len(rows)
-    attention_row: list = [SummaryLabel(escape(safe_text(t("fleet_pdf.row_attention"))), STYLES["label"]), "",
-                           _number(stats.total.attention, INK, True), ""]
-    stale_row: list = [SummaryLabel(escape(safe_text(t("fleet_pdf.row_stale"))), STYLES["label"]), "", "",
-                       _number(stats.total.stale, INK, True)]
+    attention_row: list = [SummaryLabel(escape(safe_text(t("fleet_pdf.row_attention"))), STYLES["label"]), ""]
+    stale_row: list = [SummaryLabel(escape(safe_text(t("fleet_pdf.row_stale"))), STYLES["label"]), ""]
     for column in block:
         tally = stats.others if column.kind == "others" else stats.per_component[column.key]
         attention_row.append(AttentionStack(tally.abnormal, tally.alert, att_h))
@@ -1004,8 +1008,9 @@ def _matrix_table(model: FleetSummaryPdf, stats: FleetStats, block: List[Column]
 
 
 def _truncated_names(block: List[Column]) -> List[str]:
-    """The full names of a compact block's columns, when any of their headers had to be cut."""
-    if not any(rotated_lines(column.label)[1] for column in block):
+    """The full names of a compact block's columns, when any of their headers had to be cut even at the tallest header."""
+    height = compact_header_height(block)
+    if not any(rotated_lines(column.label, height)[1] for column in block):
         return []
     return [column.label for column in block]
 
@@ -1023,7 +1028,7 @@ SIDE_BY_SIDE_MAX_H = 360.0
 
 
 class StatusText(Flowable):
-    """◆ Anormal / ▲ Alerta, shape plus word, in the status ink."""
+    """◆ Anormal / ▲ Alerta / ● Normal, shape plus word, in the status ink."""
 
     def __init__(self, status: str):
         super().__init__()
@@ -1035,7 +1040,8 @@ class StatusText(Flowable):
 
     def draw(self):
         ink = colors.HexColor(CELL_STYLE[self.status]["ink"])
-        runs = [("shape", self.status, ink), ("gap", 4), ("text", status_label(self.status), FONT_BOLD, BASE, ink)]
+        marker = GREEN if self.status == "Normal" else ink
+        runs = [("shape", self.status, marker), ("gap", 4), ("text", status_label(self.status), FONT_BOLD, BASE, ink)]
         draw_runs(self.canv, 6, self.height / 2, runs)
 
 
@@ -1065,24 +1071,26 @@ class DaysChip(Flowable):
         canv.restoreState()
 
 
-def attention_in_others(model: FleetSummaryPdf) -> List[Tuple[str, str, FleetCell]]:
-    """`(unit, component label, cell)` of every grouped component in Alerta or Anormal, in the matrix's row
-    order and, within a unit, the group's own order."""
+def others_detail(model: FleetSummaryPdf) -> List[Tuple[str, str, FleetCell]]:
+    """`(unit, component label, cell)` of every grouped component with data for the printed units, whatever its
+    status (Normal included, so the rows add up to the ×n of the Otros column), in the matrix's row order and,
+    within a unit, the group's own order."""
     out = []
     for unit in model.units:
         for key, label in model.grouped:
             cell = unit.cells.get(key)
-            if cell is not None and canonical(cell.status) in ("Anormal", "Alerta"):
+            if cell is not None:
                 out.append((unit.unit, label, cell))
     return out
 
 
 def _others_section(model: FleetSummaryPdf) -> list:
-    """The detail of "Otros componentes": what the group is, and which of its components need attention.
-    Empty when the matrix has no such column."""
+    """The detail of "Otros componentes" (collapsed on screen): what the group is, and every one of its components
+    with data for the printed units. Empty when the matrix has no such column (no grouped components, or the
+    group is expanded and each of them has a column of its own)."""
     if not model.grouped:
         return []
-    flagged = attention_in_others(model)
+    flagged = others_detail(model)
     names = " · ".join(label for _key, label in model.grouped)
     rule = t("oil_fleet.grupo_subtitulo", pct=GROUP_COVERAGE_PCT)
     unit_w = min(max(DETAIL_COLS[0], max((stringWidth(safe_text(u), FONT_BOLD, BASE) for u, _l, _c in flagged), default=0) + 12),
@@ -1240,9 +1248,10 @@ def _subtitle(model: FleetSummaryPdf) -> Paragraph:
     parts = [
         part("fleet_pdf.client", model.client),
         part("fleet_pdf.site", model.site_text),
-        part("fleet_pdf.state", model.status_text),
-        part("fleet_pdf.data_at", model.data_date),
     ]
+    if model.units_text:                                        # only when units were picked: no filter, no item
+        parts.append(part("fleet_pdf.units", model.units_text))
+    parts.append(part("fleet_pdf.data_at", model.data_date))
     return Paragraph(" · ".join(parts), STYLES["subtitle"])
 
 

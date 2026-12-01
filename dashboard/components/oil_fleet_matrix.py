@@ -144,8 +144,37 @@ def _message(key: str) -> dict:
     return {"rev": new_revision(), "message": key, "columns": [], "grouped": [], "rows": []}
 
 
-def build_fleet_matrix_data(client, site, fleet, statuses, selected_components, today=None) -> dict:
+def unit_sort_key(unit) -> tuple:
+    """Units A-Z, the order of the "Unidad" column and of the Unidades filter's list."""
+    return (str(unit).casefold(), str(unit))
+
+
+def fleet_unit_ids(client, site, fleet) -> List[str]:
+    """The ids of the units of `fleet` (restricted to `site` when one is set), ordered by id, ascending.
+
+    These are the units the matrix can show and the options of the "Unidades" filter. Empty until a
+    client and a fleet are chosen."""
+    if not client or not fleet:
+        return []
+    if not get_settings().get_classified_reports_path(client.lower()).exists():
+        return []
+    try:
+        df = load_oil_classified(client)
+        if site:
+            df = df[df["site"] == site]
+        df = df[(df["machineName"] == fleet) & df["report_status"].notna()]
+        return sorted({str(u) for u in df["unitId"].dropna().unique()}, key=unit_sort_key)
+    except Exception:
+        logger.exception("Unit list could not be read for %s / %s / %s", client, site, fleet)
+        return []
+
+
+def build_fleet_matrix_data(client, site, fleet, units, selected_components, today=None) -> dict:
     """The matrix for these filters: the component columns, ordered by coverage, and one entry per unit.
+
+    `units` are the unit ids picked in the "Unidades" filter; none (None or empty) means every unit of
+    the fleet. `fleet_units` in the result is how many units the fleet has (after the site), whatever
+    the pick. The machine status is not a filter: it is a column the table can be sorted by.
 
     `columns` are the components that keep a column of their own and `grouped` the ones merged into
     "Otros componentes" (both in coverage order); each unit's `cells` hold both kinds.
@@ -174,8 +203,9 @@ def build_fleet_matrix_data(client, site, fleet, statuses, selected_components, 
         pivot = latest.pivot_table(index="unitId", columns="componentName", values="report_status", aggfunc="first")
         pivot[STATUS_COL] = [ms_map.get(u) if canonical_estado(ms_map.get(u)) else infer_machine_status(pivot.loc[u])
                              for u in pivot.index]
-        if statuses:
-            pivot = pivot[pivot[STATUS_COL].isin(statuses)]
+        fleet_units = len(pivot)
+        if units:
+            pivot = pivot[pivot.index.astype(str).isin([str(u) for u in units])]
         if pivot.empty:
             return _message("machines_callbacks.sin_datos_para_los_filtros_seleccionados")
 
@@ -197,7 +227,7 @@ def build_fleet_matrix_data(client, site, fleet, statuses, selected_components, 
                     cells[col] = {"s": status, "d": int(days.get((unit, col), 0))}
             rows.append({"id": unit, "machine_status": pivot.loc[unit, STATUS_COL], "cells": cells})
         return {"rev": new_revision(), "message": None, "client": client, "site": site, "fleet": fleet,
-                "columns": columns, "grouped": grouped, "rows": rows}
+                "fleet_units": fleet_units, "columns": columns, "grouped": grouped, "rows": rows}
     except Exception:
         logger.exception("Fleet matrix error")
         return _message("machines_callbacks.error_al_cargar_la_matriz")
@@ -212,7 +242,7 @@ def sort_matrix_rows(rows: List[dict], sort: Optional[dict]) -> List[dict]:
 
     if col == UNIT_COL:
         def key(row):
-            return (str(row["id"]).casefold(), str(row["id"]))
+            return unit_sort_key(row["id"])
     elif col == STATUS_COL:
         def key(row):
             return SEVERITY_RANK.get(canonical_estado(row["machine_status"]))

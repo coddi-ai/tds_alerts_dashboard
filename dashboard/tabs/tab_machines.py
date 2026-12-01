@@ -11,6 +11,9 @@ Updated November 2026 (Monitor de Aceite UI/UX alignment, ui_notes_improved.md):
 - the matrix is a table of real buttons (dashboard/components/oil_fleet_matrix.py); Estado Máquina sits
   right after Unidad and the component columns are ordered by coverage;
 - every filter has its <label for>; status colors come from shared/severity.py.
+
+Updated December 2026 (Resumen de flota): the filters are Sitio / Área -> Flota -> Unidades. The "Estado"
+filter is gone (the Estado Máquina column and the state strip stay); an empty Unidades pick means every unit.
 """
 
 from src.i18n import t
@@ -41,42 +44,54 @@ def create_machines_tab() -> dbc.Container:
         html.Hr(),
 
         # ========================================
-        # SECTION 0: Fleet Filters (Site → Fleet → Status)
+        # SECTION 0: Fleet Filters (Site → Fleet → Units). Three equal columns, 24 px apart, a bold
+        # 14 px label above a 40 px control (dashboard/assets/fleet_filters.css).
         # ========================================
-        dbc.Row([
-            dbc.Col([
+        html.Div([
+            html.Div([
                 html.Label(t("tab_machines.sitio_area"), htmlFor='fleet-site-filter', className="fw-bold small"),
                 dcc.Dropdown(
                     id='fleet-site-filter',
                     placeholder=t("tab_machines.todos_los_sitios"),
                     multi=False,
-                    className="mb-2"
-                )
-            ], md=4),
-            dbc.Col([
+                ),
+            ], className="fleet-filter"),
+            html.Div([
                 html.Label(t("tab_machines.flota_tipo_de_equipo"), htmlFor='fleet-machine-type-filter', className="fw-bold small"),
                 dcc.Dropdown(
                     id='fleet-machine-type-filter',
                     placeholder=t("tab_machines.seleccionar_flota"),
                     multi=False,
-                    className="mb-2"
-                )
-            ], md=4),
-            dbc.Col([
-                html.Label(t("tab_machines.estado"), htmlFor='fleet-status-filter', className="fw-bold small"),
+                ),
+            ], className="fleet-filter"),
+            html.Div([
+                html.Label(t("tab_machines.unidades"), htmlFor='fleet-unit-filter', className="fw-bold small"),
+                # Same multi-select as Componentes (checkboxes, search, "N selected" chip, clear, chevron).
+                # Empty = every unit; disabled, with its own placeholder, until a fleet is chosen. The list
+                # stays open while units are ticked (the table follows each tick). Not persisted.
                 dcc.Dropdown(
-                    id='fleet-status-filter',
-                    placeholder=t("tab_machines.todos_los_estados"),
-                    options=[
-                        {'label': t("tab_machines.normal"), 'value': 'Normal'},
-                        {'label': t("tab_machines.alerta"), 'value': 'Alerta'},
-                        {'label': t("tab_machines.anormal"), 'value': 'Anormal'},
-                    ],
+                    id='fleet-unit-filter',
+                    options=[],
+                    value=[],
                     multi=True,
-                    className="mb-2"
-                )
-            ], md=4),
-        ], className="mb-3 p-3 bg-light rounded"),
+                    disabled=True,
+                    placeholder=t("tab_machines.unidades_elige_flota"),
+                    closeOnSelect=False,
+                    optionHeight=36,
+                    search_order='original',
+                    labels={
+                        'select_all': t("tab_machines.unidades_seleccionar_todas"),
+                        'deselect_all': t("tab_machines.unidades_limpiar"),
+                        'search': t("tab_machines.unidades_buscar"),
+                        'clear_selection': t("tab_machines.unidades_limpiar_seleccion"),
+                        'no_options_found': t("tab_machines.unidades_sin_resultados"),
+                        'selected_count': t("tab_machines.seleccionadas"),
+                    },
+                ),
+                # whose units the pick belongs to (client + fleet): see populate_unit_filter
+                dcc.Store(id='fleet-unit-scope', data=None),
+            ], className="fleet-filter"),
+        ], className="fleet-filters mb-3 p-3 bg-light rounded"),
 
         # ========================================
         # SECTION 1: KPIs (compact, filter-reactive)
@@ -100,22 +115,28 @@ def create_machines_tab() -> dbc.Container:
                     dbc.Col([
                         html.H5(t("tab_machines.estado_por_componente_y_maquina"), className="fw-bold d-inline mb-0"),
                         html.Span(id='table-filter-badge', className="ms-2"),
-                        # PDF of what the table shows (fleet_summary_pdf_callbacks): enabled only while the
-                        # table has at least one machine.
+                        # PDF of what the table shows (fleet_summary_pdf_callbacks): enabled only with a fleet,
+                        # at least one unit and at least one component. The wrapper carries the tooltip that
+                        # says why it is disabled (a disabled button receives no pointer events), and the
+                        # sentence beside it says what the PDF will contain.
                         html.Div([
-                            dbc.Button(
-                                [html.I(className="fas fa-file-pdf me-2", **{"aria-hidden": "true"}),
-                                 t("tab_machines.descargar_resumen_pdf")],
-                                id='fleet-pdf-button', color="primary", outline=True, size="sm", disabled=True,
-                                n_clicks=0,
+                            html.Span(
+                                dbc.Button(
+                                    [html.I(className="fas fa-file-pdf me-2", **{"aria-hidden": "true"}),
+                                     t("tab_machines.descargar_resumen_pdf")],
+                                    id='fleet-pdf-button', color="primary", outline=True, size="sm", disabled=True,
+                                    n_clicks=0,
+                                ),
+                                id='fleet-pdf-button-wrap', className="d-inline-block",
                             ),
+                            html.Span(id='fleet-pdf-scope', className="fleet-pdf-scope"),
                             html.Span(
                                 [html.Span(className="spinner-border spinner-border-sm me-2", **{"aria-hidden": "true"}),
                                  t("tab_machines.generando_resumen_pdf")],
                                 id='fleet-pdf-loading', role="status", className="small text-muted",
                                 style={'display': 'none'}
                             ),
-                        ], className="d-flex align-items-center gap-3 mt-2"),
+                        ], className="d-flex align-items-center flex-wrap gap-2 gap-md-3 mt-2"),
                         html.Div(id='fleet-pdf-feedback', className="mt-2"),
                         dcc.Download(id='fleet-pdf-download'),
                     ], md=5),
@@ -126,6 +147,7 @@ def create_machines_tab() -> dbc.Container:
                             id='fleet-component-columns-selector',
                             placeholder=t("tab_component_hours.seleccionar_componentes_2"),
                             multi=True,
+                            labels={'selected_count': t("tab_machines.seleccionadas")},
                             style={'minWidth': '280px', 'fontSize': '0.85rem'}
                         )
                     ], md=7, className="d-flex align-items-center justify-content-end"),

@@ -1,7 +1,7 @@
 """
 Machines Overview callbacks — July 2026 v3.
 
-Filter chain: Site → Fleet → Status (dynamic dependencies).
+Filter chain: Site → Fleet → Units (dynamic dependencies). The machine status is not a filter.
 Heatmap requires fleet selection when multiple fleets exist.
 Default components: all with ≥1 sample for the selected fleet.
 """
@@ -15,6 +15,7 @@ from dashboard.components.oil_fleet_matrix import (
     FIRST_DIRS,
     TABLE as FLEET_TABLE,
     build_fleet_matrix_data,
+    fleet_unit_ids,
     infer_machine_status,
     render_fleet_matrix,
 )
@@ -53,6 +54,25 @@ def report_navigation(client, unit_id, component):
     if familia:
         nav['familia'] = familia
     return 'report-detail', nav
+
+
+def unit_filter_state(client, site, fleet, picked, scope) -> tuple:
+    """`(options, value, disabled, placeholder, scope)` of the Unidades filter.
+
+    The options are the units of the chosen fleet (inside the chosen site), by id. Without a fleet the control
+    is disabled, empty, and asks for one. A new client or fleet empties the pick (units belong to one fleet); a
+    new site keeps the picked units it still has. An empty pick means every unit.
+
+    `scope` (the `fleet-unit-scope` store) remembers whose units the pick is. Comparing against it, rather than
+    asking which input fired, makes the rule hold when several inputs change together (a site change re-sets
+    the fleet too)."""
+    if not client or not fleet:
+        return [], [], True, t("tab_machines.unidades_elige_flota"), None
+    ids = fleet_unit_ids(client, site, fleet)
+    available = set(ids)
+    now = {'client': client, 'fleet': fleet}
+    kept = [u for u in (picked or []) if u in available] if scope == now else []
+    return ([{'label': u, 'value': u} for u in ids], kept, False, t("tab_machines.unidades_todas"), now)
 
 
 def _clicked():
@@ -96,10 +116,12 @@ def register_machines_callbacks(app):
         [Output('fleet-machine-type-filter', 'options'),
          Output('fleet-machine-type-filter', 'value')],
         [Input('client-selector', 'value'),
-         Input('fleet-site-filter', 'value')]
+         Input('fleet-site-filter', 'value')],
+        [State('fleet-machine-type-filter', 'value')]
     )
-    def populate_fleet_filter(client, site):
-        """Populate fleet options based on selected site. Auto-select if only one."""
+    def populate_fleet_filter(client, site, current_fleet):
+        """Populate fleet options based on selected site. A fleet that is still offered at the new site
+        stays selected (so the units picked in it can stay too); otherwise auto-select if only one."""
         if not client:
             return [], None
         settings = get_settings()
@@ -112,12 +134,32 @@ def register_machines_callbacks(app):
                 df = df[df['site'] == site]
             fleets = sorted(df['machineName'].dropna().unique().tolist())
             options = [{'label': f.title(), 'value': f} for f in fleets]
+            if current_fleet in fleets and ctx.triggered_id == 'fleet-site-filter':
+                return options, current_fleet
             # Auto-select if only one fleet
             value = fleets[0] if len(fleets) == 1 else None
             return options, value
         except Exception as e:
             logger.error(f"Error loading fleets: {e}")
             return [], None
+
+    # ========================================
+    # Filter Chain: Unit options (depend on fleet and site)
+    # ========================================
+    @app.callback(
+        [Output('fleet-unit-filter', 'options'),
+         Output('fleet-unit-filter', 'value'),
+         Output('fleet-unit-filter', 'disabled'),
+         Output('fleet-unit-filter', 'placeholder'),
+         Output('fleet-unit-scope', 'data')],
+        [Input('client-selector', 'value'),
+         Input('fleet-site-filter', 'value'),
+         Input('fleet-machine-type-filter', 'value')],
+        [State('fleet-unit-filter', 'value'),
+         State('fleet-unit-scope', 'data')]
+    )
+    def populate_unit_filter(client, site, fleet, picked, scope):
+        return unit_filter_state(client, site, fleet, picked, scope)
 
     # ========================================
     # KPIs (reactive to all filters)
@@ -132,9 +174,9 @@ def register_machines_callbacks(app):
         [Input('client-selector', 'value'),
          Input('fleet-site-filter', 'value'),
          Input('fleet-machine-type-filter', 'value'),
-         Input('fleet-status-filter', 'value')]
+         Input('fleet-unit-filter', 'value')]
     )
-    def update_kpis(client, site, fleet, statuses):
+    def update_kpis(client, site, fleet, units):
         empty = ("0", "0", "0", "0", [], [])
         if not client:
             return empty
@@ -167,8 +209,8 @@ def register_machines_callbacks(app):
                 lambda u: ms_map.get(u) if isinstance(ms_map.get(u), str)
                 else infer_machine_status(pivot.loc[u].drop('__ms__', errors='ignore')))
 
-            if statuses:
-                pivot = pivot[pivot['__ms__'].isin(statuses)]
+            if units:
+                pivot = pivot[pivot.index.astype(str).isin([str(u) for u in units])]
 
             total = len(pivot)
             sc = pivot['__ms__'].value_counts()
@@ -225,13 +267,13 @@ def register_machines_callbacks(app):
         [Input('client-selector', 'value'),
          Input('fleet-site-filter', 'value'),
          Input('fleet-machine-type-filter', 'value'),
-         Input('fleet-status-filter', 'value'),
+         Input('fleet-unit-filter', 'value'),
          Input('fleet-component-columns-selector', 'value')]
     )
-    def update_fleet_matrix_data(client, site, fleet, statuses, selected_components):
+    def update_fleet_matrix_data(client, site, fleet, units, selected_components):
         """Apply the filters. The component columns come back ordered by how many of the filtered
         units have data for them (see oil_fleet_matrix.order_components_by_coverage)."""
-        return build_fleet_matrix_data(client, site, fleet, statuses, selected_components)
+        return build_fleet_matrix_data(client, site, fleet, units, selected_components)
 
     register_view_controller(app, FLEET_TABLE, FIRST_DIRS)
 
