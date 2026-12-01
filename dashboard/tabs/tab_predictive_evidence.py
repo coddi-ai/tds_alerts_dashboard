@@ -41,6 +41,8 @@ from dashboard.components.predictive_charts import (
     create_telemetry_signal_chart_from_long,
 )
 from dashboard.components.predictive_tables import create_oil_variables_table
+from dashboard.components.predictive_evidence_export import telemetry_window
+from dashboard.components.predictive_downloads_ui import failure_mode_selector_card
 from dashboard.components.oil_charts import get_essay_limits_four, classify_four_limit_value
 from dashboard.components.ai_analysis_panel import create_ai_analysis_panel
 from src.i18n.data_text import localized_value
@@ -1020,12 +1022,8 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
         if use_long_signal:
             df_signal_all = predictive_v2.load_signal_daily_status(client, component)
             if not df_signal_all.empty and "Unit" in df_signal_all.columns:
-                df_signal_unit = df_signal_all[df_signal_all["Unit"] == unit]
-                if not df_signal_unit.empty:
-                    fecha_fin_sig = df_signal_unit["Fecha"].max()
-                    df_signal_unit = df_signal_unit[
-                        df_signal_unit["Fecha"] >= fecha_fin_sig - pd.Timedelta(days=90)
-                    ]
+                # the same window the raw-evidence export reads (predictive_evidence_export)
+                df_signal_unit = telemetry_window(df_signal_all[df_signal_all["Unit"] == unit])
 
         charts = []
         for signal in telem_signals:
@@ -1162,22 +1160,8 @@ def layout(client: str, component: str):
         # KPIs and fleet (updated by callback)
         html.Div(id="predictive-ev-initial-content", className="mt-4"),
 
-        # Failure mode selector
-        html.Div([
-            html.Div([
-                html.H5([html.I(className="fas fa-cogs me-2"), t("tab_predictive_component.seleccionar_modo_de_falla")], className="mb-2"),
-                html.P(t("tab_predictive_component.elige_un_modo_de_falla_para"),
-                       className="text-muted mb-2", style={"fontSize": "12px"}),
-            ]),
-            dcc.Dropdown(
-                id="predictive-ev-failure-mode",
-                options=failure_mode_options,
-                value=None,
-                clearable=False,
-                className="ev-unit-dropdown",
-                style={"marginTop": "8px"}
-            ),
-        ], className="card shadow-sm", style={"marginBottom": "1.5rem", "padding": "16px"}),
+        # Failure mode selector, with the raw-evidence (.xlsx) downloads beside it
+        failure_mode_selector_card(failure_mode_options, units[0] if units else None),
 
         # Detailed evidence (updated by callback)
         html.Div(id="predictive-ev-detailed-content"),

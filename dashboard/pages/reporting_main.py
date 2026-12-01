@@ -91,9 +91,16 @@ def _history_panel() -> html.Div:
         **{"aria-labelledby": "reporting-tab-history"})
 
 
-def layout(report=None, **kwargs):
-    """`?report=<clave>` abre ese informe (enlaces de tarjetas y fichas); se valida contra el catalogo."""
-    initial_view = {"tab": "current", "key": report if isinstance(report, str) else None, "list_date": None}
+def layout(report=None, unit=None, system=None, **kwargs):
+    """`?report=<clave>` abre ese informe (enlaces de tarjetas y fichas); se valida contra el catalogo.
+
+    `?unit=<id>[&system=<sistema>]` abre el Historial ya filtrado por esa unidad (el enlace "Ver reporte" de
+    Predictivo > Evidencia). Ambos se validan contra el catalogo cargado: una unidad o un sistema que no estan
+    en el no filtran nada (ver `reporting_callbacks.preset_filters`)."""
+    report = report if isinstance(report, str) else None
+    unit = unit.strip() if isinstance(unit, str) and unit.strip() else None
+    initial_view = {"tab": "history" if unit and not report else "current", "key": report, "list_date": None}
+    preset = {"unit": unit, "system": system.strip().lower() if isinstance(system, str) else None}
     return html.Div([
         html.Div([
             html.Div([
@@ -110,6 +117,8 @@ def layout(report=None, **kwargs):
         dcc.Store(id="reporting-catalog-store"),
         dcc.Store(id="reporting-action"),
         dcc.Store(id="reporting-view-store", data=initial_view),
+        # Filtros pedidos por la URL (`?unit=&system=`); los aplica la carga del catalogo.
+        dcc.Store(id="reporting-preset-store", data=preset),
         dcc.Store(id="reporting-state-filter", data=ALL),
         dcc.Store(id="reporting-history-state", data=DEFAULT_HISTORY_STATE),
         html.Div(id="reporting-status"),

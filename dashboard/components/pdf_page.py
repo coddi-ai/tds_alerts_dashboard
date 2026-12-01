@@ -261,6 +261,8 @@ class PageFurniture:
     footer_left: str            # "document · scope · date"
     generated_on: str           # YYYY-MM-DD
     doc_title: str = ""
+    footer_center: str = ""     # centred between the left and right texts ("Vista en desarrollo: ..."); "" = none
+    running_title_size: float = 14.0    # pt of the running header's title
 
 
 class _FurnitureCanvas(pdfcanvas.Canvas):
@@ -290,6 +292,9 @@ class _FurnitureCanvas(pdfcanvas.Canvas):
         right = safe_text(t("pdf_page.footer_right", date=furniture.generated_on, page=page, total=total))
         right_w = stringWidth(right, FONT, MIN_FONT)
         left_room = CONTENT_W - right_w - 16
+        center = safe_text(furniture.footer_center)
+        if center:                                      # the left text may not run into the centred one
+            left_room = min(left_room, PAGE_W / 2 - line_width(center, FONT, MIN_FONT) / 2 - 12 - MARGIN_X)
         if line_width(furniture.footer_left, FONT, MIN_FONT) <= left_room:
             left_lines = [furniture.footer_left]
         else:                                           # two lines at most; a long text loses its drawn arrows
@@ -300,6 +305,8 @@ class _FurnitureCanvas(pdfcanvas.Canvas):
         self.line(MARGIN_X, 46, PAGE_W - MARGIN_X, 46)
         for index, line in enumerate(left_lines):
             draw_line(self, MARGIN_X, 33 - index * 11, line, FONT, MIN_FONT, MUTED)
+        if center:
+            draw_line(self, PAGE_W / 2, 33, center, FONT, MIN_FONT, MUTED, "center")
         self.setFillColor(MUTED)
         self.setFont(FONT, MIN_FONT)
         self.drawRightString(PAGE_W - MARGIN_X, 33, right)
@@ -313,12 +320,13 @@ def draw_running_header(canv, furniture: PageFurniture):
     right_w = line_width(right, FONT, MIN_FONT)
     label = safe_text(furniture.eyebrow.upper())
     label_w = stringWidth(label, FONT_BOLD, MIN_FONT)
-    title = fit_one_line(furniture.running_title, CONTENT_W - right_w - label_w - 40, FONT_BOLD, 14)
+    size = furniture.running_title_size
+    title = fit_one_line(furniture.running_title, CONTENT_W - right_w - label_w - 40, FONT_BOLD, size)
     canv.saveState()
     canv.setFont(FONT_BOLD, MIN_FONT)
     canv.setFillColor(MUTED)
     canv.drawString(MARGIN_X, top - 16, label)
-    canv.setFont(FONT_BOLD, 14)
+    canv.setFont(FONT_BOLD, size)
     canv.setFillColor(INK)
     canv.drawString(MARGIN_X + label_w + 10, top - 17, safe_text(title))
     draw_line(canv, PAGE_W - MARGIN_X, top - 16, right, FONT, MIN_FONT, MUTED, "right")

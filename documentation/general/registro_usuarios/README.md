@@ -111,6 +111,13 @@ ERROR). De-duplication (2 s) is per process.
 | `AUTH_EVENTS_PAGE_VIEW_FLUSH_WINDOW` | `07:00-22:00` | display timezone, `HH:MM-HH:MM` (may cross midnight) or `always` |
 | `AUTH_EVENTS_PAGE_VIEW_BUFFER_CAP` / `_DEDUP_SECONDS` | 5000 / 2 | |
 
+**Diagnostics (TR-8).** On start each process logs `Page-view capture ENABLED ...` with the flush interval, size,
+buffer cap and window, or a WARNING `Page-view capture DISABLED ...`. Every flush logs `Page-view flush: N event(s)
+written to <key>` (or an ERROR with the payload). Compaction logs `read / written / rejected` per event type for
+each day and in total, and `python -m src.auth_events.compaction` prints the same. If page views are missing,
+grep the start-up log for `Page-view capture` first: a default deployment has it DISABLED. To see a view
+within seconds while testing, set `AUTH_EVENTS_PAGE_VIEW_FLUSH_SECONDS=15` and `..._FLUSH_WINDOW=always`.
+
 **Schema v2.** `page_id`, `path`, `tab` are added (null on logins). Logins are still written as the nine-field
 v1 object; readers fill the missing columns with null. Compaction reads `.json` and `.jsonl`, rejects a
 `page_view` without `page_id`/`path` (logged, object kept), rewrites a v1 day with the new columns, and

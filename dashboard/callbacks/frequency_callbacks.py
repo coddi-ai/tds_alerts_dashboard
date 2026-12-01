@@ -13,6 +13,7 @@ written in the clicked button's own id (never from the row's position in the pag
 from dash import ALL, Input, Output, State, ctx, html, no_update
 from dash.exceptions import PreventUpdate
 
+from dashboard.callbacks.frequency_pdf_callbacks import button_state
 from dashboard.callbacks.machines_callbacks import report_navigation
 from dashboard.components.labels import display_component_name
 from dashboard.components.oil_frequency import (
@@ -81,7 +82,9 @@ def register_frequency_callbacks(app):
 
     # Filters -> data
     @app.callback(
-        Output(f'{TABLE}-data', 'data'),
+        [Output(f'{TABLE}-data', 'data'),
+         Output('freq-pdf-button', 'disabled'),
+         Output('freq-pdf-button', 'title')],
         [Input('client-selector', 'value'),
          Input('freq-site-filter', 'value'),
          Input('freq-fleet-filter', 'value'),
@@ -93,8 +96,10 @@ def register_frequency_callbacks(app):
     def update_frequency_data(client, site, fleet, component, group, status, mode):
         # Only the mode changed: the user is looking at the same filters, so keep the page they are on.
         only_mode = set(ctx.triggered_prop_ids) == {f"{MODE_STORE}.data"}
-        return build_frequency_data(client, site, fleet, component, _as_filter(group), _as_filter(status),
+        data = build_frequency_data(client, site, fleet, component, _as_filter(group), _as_filter(status),
                                     mode=mode or sf.DAYS, keep_view=only_mode)
+        # The "Descargar PDF" button follows the same data in the same response (frequency_pdf_callbacks).
+        return (data, *button_state(data))
 
     # Días | Horas: the chosen mode, the buttons' state and what sits beside them
     @app.callback(

@@ -45,6 +45,14 @@ def report_link(key: str) -> str:
     return dash.get_relative_path(SYSTEM_PATH) + "?" + urlencode({"report": key})
 
 
+def unit_link(unit: str, system: Optional[str] = None) -> str:
+    """URL de la pagina con el Historial filtrado por esa unidad (y sistema): el enlace de Predictivo > Evidencia."""
+    params = {"unit": unit}
+    if system:
+        params["system"] = system
+    return dash.get_relative_path(SYSTEM_PATH) + "?" + urlencode(params)
+
+
 def _open(key: str, context: str, focus: Optional[str] = None) -> dict:
     """Atributos de un elemento que abre un informe. `focus` es su identidad estable para devolverle el foco."""
     attrs = {"data-rp": "open", "data-rp-key": key, "data-rp-ctx": context}

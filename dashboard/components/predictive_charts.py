@@ -492,6 +492,26 @@ def _long_view_alert_fraction(active):
     return k_alerta / k_sigma
 
 
+def long_view_zone_edges(active, df, x_up, y_up):
+    """(hours grid, Normal/Alerta edge, Alerta/Anormal edge) of the Long View's reference band over
+    0..`x_up` hours, both edges clipped to `y_up`; None when the curve carries no band. Normal lies
+    below the first edge, Alerta between the two, Anormal above (median + 1 / + 2 sigma). `df` is the
+    plotted frame (its per-row band columns are the fallback of `_long_view_band`). One definition for
+    the on-screen chart and the fleet PDF."""
+    band = _long_view_band(active, df)
+    if band is None:
+        return None
+    grid, media, umbral = band
+    order = np.argsort(grid)
+    grid, media, umbral = grid[order], media[order], umbral[order]
+    if grid[-1] < x_up:  # hold the last band value out to the axis end
+        grid = np.append(grid, x_up)
+        media, umbral = np.append(media, media[-1]), np.append(umbral, umbral[-1])
+    # Normal < median + 1 sigma <= Alerta < median + 2 sigma (= umbral) <= Anormal
+    alerta = media + _long_view_alert_fraction(active) * (umbral - media)
+    return grid, np.minimum(alerta, y_up), np.minimum(umbral, y_up)
+
+
 def create_empty_selection_figure(message_key="predictive_charts.selection_empty"):
     """A blank chart (no points, no axes) saying that no unit is selected - what an
     empty unit selection shows on either chart. Never a fallback to the whole fleet.
@@ -553,17 +573,9 @@ def create_long_view_chart(active, selected_units=None):
     annotations = []
 
     # ── Reference band: three zones, then the Alerta/Anormal edges ──
-    band = _long_view_band(active, df)
-    if band is not None:
-        grid, media, umbral = band
-        order = np.argsort(grid)
-        grid, media, umbral = grid[order], media[order], umbral[order]
-        if grid[-1] < x_up:  # hold the last band value out to the axis end
-            grid = np.append(grid, x_up)
-            media, umbral = np.append(media, media[-1]), np.append(umbral, umbral[-1])
-        # Normal < median + 1 sigma <= Alerta < median + 2 sigma (= umbral) <= Anormal
-        alerta = media + _long_view_alert_fraction(active) * (umbral - media)
-        alerta_c, umbral_c = np.minimum(alerta, y_up), np.minimum(umbral, y_up)
+    edges = long_view_zone_edges(active, df, x_up, y_up)
+    if edges is not None:
+        grid, alerta_c, umbral_c = edges
         loop_x = np.concatenate([grid, grid[::-1]])
         for zone, lower, upper in (
             ("Normal", np.zeros_like(grid), alerta_c),
@@ -974,6 +986,29 @@ def create_radar_comparison(unit_row, df_latest, failure_modes):
     return fig
 
 
+OIL_WINDOW_DAYS = 90
+OIL_WINDOW_MIN_SAMPLES = 3
+
+
+def oil_window(df_sorted, date_col):
+    """The samples the oil chart of Evidencia shows: those of the last `OIL_WINDOW_DAYS` days before
+    the unit's last sample, extended back to cover its last `OIL_WINDOW_MIN_SAMPLES` real samples
+    (distinct sample dates) when those reach further back. `df_sorted` is one unit's samples sorted by
+    `date_col`. The raw-evidence export reads the same window, so file and chart cannot disagree."""
+    if df_sorted.empty:
+        return df_sorted
+    dates = pd.to_datetime(df_sorted[date_col])
+    fecha_inicio = dates.max() - pd.Timedelta(days=OIL_WINDOW_DAYS)
+    muestras_reales = df_sorted.drop_duplicates(subset=[date_col], keep="last").sort_values(date_col)
+    if len(muestras_reales) >= OIL_WINDOW_MIN_SAMPLES:
+        # whichever reaches further back: 90 days or the last 3 real samples
+        fecha_inicio = min(fecha_inicio, pd.to_datetime(muestras_reales.tail(OIL_WINDOW_MIN_SAMPLES)[date_col].min()))
+    else:
+        # fewer samples than that: all of them
+        fecha_inicio = pd.to_datetime(muestras_reales[date_col].min())
+    return df_sorted[dates >= fecha_inicio]
+
+
 def create_oil_timeseries_90d(df_unit, variables, oil_labels, oil_limits_four=None, oil_range=None):
     """
     Crear serie temporal de variables de aceite.
@@ -991,28 +1026,8 @@ def create_oil_timeseries_90d(df_unit, variables, oil_labels, oil_limits_four=No
     df_sorted = df_unit.sort_values(date_col)
     if df_sorted.empty:
         return None
-    
-    # Calcular ventana de 90 días
-    fecha_fin = pd.to_datetime(df_sorted[date_col].max())
-    fecha_inicio_90d = fecha_fin - pd.Timedelta(days=90)
-    
-    # Identificar últimas 3 muestras REALES (deduplicar por fecha de muestra)
-    muestras_reales = df_sorted.drop_duplicates(subset=[date_col], keep="last").sort_values(date_col)
-    
-    if len(muestras_reales) >= 3:
-        # Tomar las últimas 3 muestras reales
-        ultimas_3_muestras = muestras_reales.tail(3)
-        fecha_inicio_3_muestras = pd.to_datetime(ultimas_3_muestras[date_col].min())
-        
-        # Ventana final: lo que cubra más hacia atrás
-        fecha_inicio = min(fecha_inicio_90d, fecha_inicio_3_muestras)
-    else:
-        # Si hay menos de 3 muestras, usar todas las disponibles
-        fecha_inicio = pd.to_datetime(muestras_reales[date_col].min()) if not muestras_reales.empty else fecha_inicio_90d
-    
-    # Filtrar datos con la ventana expandida
-    df_filtered = df_sorted[pd.to_datetime(df_sorted[date_col]) >= fecha_inicio]
-    
+
+    df_filtered = oil_window(df_sorted, date_col)
     if df_filtered.empty:
         return None
     

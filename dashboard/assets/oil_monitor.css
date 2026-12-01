@@ -519,3 +519,9 @@ button.oil-level-pill:focus-visible { outline: 2px solid var(--oil-focus); outli
 .oil-level-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 12px; font-size: 12px; color: var(--oil-ink); }
 .oil-legend__title { font-weight: 700; }
 .oil-level-legend .oil-caption { margin: 0; }
+
+/* The "Descargar PDF" control: while there is no error to show, its message area takes no room, so the button
+   lines up with the dropdowns beside it. */
+.oil-pdf-control > div:empty {
+  margin-top: 0 !important;
+}

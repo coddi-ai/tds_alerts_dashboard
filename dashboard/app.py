@@ -39,6 +39,7 @@ from dashboard.callbacks.fleet_summary_pdf_callbacks import register_fleet_summa
 from dashboard.callbacks.lab_compliance_pdf_callbacks import register_lab_compliance_pdf_callbacks
 from dashboard.callbacks.component_analysis_pdf_callbacks import register_component_analysis_pdf_callbacks
 from dashboard.callbacks.frequency_callbacks import register_frequency_callbacks
+from dashboard.callbacks.frequency_pdf_callbacks import register_frequency_pdf_callbacks
 from dashboard.callbacks.component_analysis_callbacks import register_component_analysis_callbacks
 from dashboard.callbacks.mantenciones_general_callbacks import register_mantenciones_general_callbacks
 from dashboard.callbacks.overview_general_callbacks import register_overview_general_callbacks
@@ -76,6 +77,7 @@ from dashboard.callbacks.health_index_callbacks import register_health_index_cal
 
 # Import predictive callbacks
 from dashboard.callbacks.predictive_callbacks import register_callbacks as register_predictive_callbacks
+from dashboard.callbacks.predictive_downloads_callbacks import register_predictive_downloads_callbacks
 from dashboard.campbell_ai.callbacks import register_campbell_ai_callbacks
 from dashboard.campbell_ai.stream import register_campbell_ai_stream
 from config.settings import get_settings
@@ -258,6 +260,7 @@ register_fleet_summary_pdf_callbacks(app)
 register_lab_compliance_pdf_callbacks(app)
 register_component_analysis_pdf_callbacks(app)
 register_frequency_callbacks(app)
+register_frequency_pdf_callbacks(app)
 register_component_analysis_callbacks(app)
 register_mantenciones_general_callbacks(app)
 register_overview_general_callbacks(app)
@@ -265,6 +268,7 @@ register_emin_historical_callbacks(app)
 register_unit_summary_callbacks(app)
 register_health_index_callbacks(app)
 register_predictive_callbacks(app)
+register_predictive_downloads_callbacks(app)
 register_component_hours_callbacks(app)
 register_predictive_pages_callbacks(app)
 register_campbell_ai_callbacks(app)

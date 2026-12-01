@@ -10,9 +10,9 @@ is read-only: it does not create or send sample requests.
 from dash import dcc, html
 import dash_bootstrap_components as dbc
 
-from dashboard.components.oil_frequency import UNITS_ID, group_hours_label, group_label, status_text
+from dashboard.components.oil_frequency import TABLE, UNITS_ID, group_hours_label, group_label, status_text
 from dashboard.components.oil_table import stores
-from dashboard.components.oil_ui import filter_field, is_preview_tab, page_header, preview_pill
+from dashboard.components.oil_ui import filter_field, is_preview_tab, page_header, pdf_download_control, preview_pill
 from src.data import sampling_frequency as sf
 from src.i18n import t
 
@@ -104,7 +104,8 @@ def create_frequency_tab() -> dbc.Container:
         html.Div(id="freq-hours-notes"),
         html.Hr(),
 
-        # Filters
+        # Filters, and at the right end of the same row the PDF of what the tab lists (frequency_pdf_callbacks):
+        # enabled only while at least one unit matches the filters.
         dbc.Row([
             filter_field(t("frequency.filtro_sitio_area"),
                          _dropdown("freq-site-filter", t("frequency.todos")), "freq-site-filter", md=6, lg=2),
@@ -112,36 +113,48 @@ def create_frequency_tab() -> dbc.Container:
                          _dropdown("freq-fleet-filter", t("frequency.seleccionar")), "freq-fleet-filter", md=6, lg=2),
             filter_field(t("frequency.filtro_componente"),
                          _dropdown("freq-component-filter", t("frequency.todos_los_componentes")),
-                         "freq-component-filter", md=6, lg=3),
+                         "freq-component-filter", md=6, lg=2),
             filter_field(t("frequency.filtro_criticidad"),
                          _dropdown("freq-group-filter", "", value="all", clearable=False, options=group_options()),
                          "freq-group-filter", md=6, lg=2),
             filter_field(t("frequency.filtro_estado_de_frecuencia"),
                          _dropdown("freq-status-filter", "", value="all", clearable=False, options=status_options()),
-                         "freq-status-filter", md=6, lg=3),
-        ], className="mb-3 p-3 bg-light rounded"),
+                         "freq-status-filter", md=6, lg=2),
+            dbc.Col(pdf_download_control("freq-pdf", t("frequency_pdf.descargar_pdf"), t("frequency_pdf.generando")),
+                    xs=12, md=6, lg=2, className="mb-2 ms-auto"),
+        ], className="mb-3 p-3 bg-light rounded align-items-end"),
 
-        # KPI tiles (follow the filters)
-        html.Div(id="freq-kpis", className="mb-2"),
+        # Everything the filters drive sits under one spinner. It also watches the data store: the slow step is
+        # the data callback (freq-data), which finishes before the KPIs and the table are drawn, so a spinner
+        # on the table alone left the page looking frozen until that step was over.
+        dcc.Loading(
+            [
+            # KPI tiles (follow the filters)
+            html.Div(id="freq-kpis", className="mb-2"),
 
-        # Criterios de Criticidad
-        html.Div(id="freq-groups"),
+            # Criterios de Criticidad
+            html.Div(id="freq-groups"),
 
-        # Estado de Muestreo por Unidad
-        dbc.Card([
-            dbc.CardHeader(dbc.Row([
-                dbc.Col([
-                    html.H5(t("frequency.estado_de_muestreo"), className="fw-bold d-inline mb-0"),
-                    html.Span(id="freq-count-chip", className="ms-2"),
-                ], md=5),
-                dbc.Col(html.Span(id="freq-sort-note", className="oil-caption"), md=4),
-                dbc.Col(_expand_all_button(), md=3, className="text-md-end"),
-            ], align="center")),
-            dbc.CardBody([
-                dcc.Loading(html.Div(id=UNITS_ID), type="circle", delay_show=250),
-                html.P(t("frequency.nota_al_pie"), id="freq-footnote", className="oil-footnote mb-0"),
-            ]),
-        ], className="shadow-sm mb-4"),
+            # Estado de Muestreo por Unidad
+            dbc.Card([
+                dbc.CardHeader(dbc.Row([
+                    dbc.Col([
+                        html.H5(t("frequency.estado_de_muestreo"), className="fw-bold d-inline mb-0"),
+                        html.Span(id="freq-count-chip", className="ms-2"),
+                    ], md=5),
+                    dbc.Col(html.Span(id="freq-sort-note", className="oil-caption"), md=4),
+                    dbc.Col(_expand_all_button(), md=3, className="text-md-end"),
+                ], align="center")),
+                dbc.CardBody([
+                    html.Div(id=UNITS_ID),
+                    html.P(t("frequency.nota_al_pie"), id="freq-footnote", className="oil-footnote mb-0"),
+                ]),
+            ], className="shadow-sm mb-4"),
+            ],
+            type="circle", delay_show=250, parent_style={"minHeight": "260px"},
+            target_components={f"{TABLE}-data": "data", "freq-kpis": "children", "freq-groups": "children",
+                               UNITS_ID: "children"},
+        ),
 
         dcc.Store(id=MODE_STORE, data=sf.DAYS),
         *stores("freq"),

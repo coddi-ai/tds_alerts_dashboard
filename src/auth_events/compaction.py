@@ -18,12 +18,14 @@ page columns as null the next time it is compacted.
 import argparse
 import json
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
 from src.auth_events import settings
 from src.auth_events.events import (
-    InvalidEvent, day_from_key, decode_batch, event_id_from_raw_key, is_batch_key, utc_date, validate_event,
+    EVENT_TYPES, UNKNOWN_EVENT_TYPE, InvalidEvent, day_from_key, decode_batch_typed, event_id_from_raw_key,
+    event_type_of_raw, is_batch_key, utc_date, validate_event,
 )
 from src.auth_events.parquet_io import events_to_parquet_bytes, parquet_bytes_to_events, parquet_is_current
 from src.auth_events.storage import ObjectNotFound, Storage, get_storage
@@ -43,11 +45,29 @@ class DayReport:
     raw_deleted: int = 0
     invalid_raw: list[str] = field(default_factory=list)
     error: str | None = None
+    # Per event type (TR-8 item 3): valid events read from the raw objects, events newly added to the
+    # daily file, and lines/objects rejected (invalid, or dated outside this day).
+    read: Counter = field(default_factory=Counter)
+    written: Counter = field(default_factory=Counter)
+    rejected: Counter = field(default_factory=Counter)
+
+    def counts_text(self) -> str:
+        types = [t for t in (*EVENT_TYPES, UNKNOWN_EVENT_TYPE)
+                 if self.read[t] or self.written[t] or self.rejected[t] or t in EVENT_TYPES]
+        return "; ".join(f"{t}: read={self.read[t]} written={self.written[t]} rejected={self.rejected[t]}"
+                         for t in types)
 
 
 @dataclass
 class CompactionReport:
     days: list[DayReport] = field(default_factory=list)
+
+    def totals(self) -> dict[str, Counter]:
+        total = {"read": Counter(), "written": Counter(), "rejected": Counter()}
+        for day in self.days:
+            for name in total:
+                total[name].update(getattr(day, name))
+        return total
 
     @property
     def ok(self) -> bool:
@@ -118,9 +138,11 @@ def compact_day(storage: Storage, day: str, raw_keys: list[str], today: date,
         if utc_date(event) != day:
             return False
         raw_ids.add(event["event_id"])
+        report.read[event["event_type"]] += 1
         if event["event_id"] not in merged:
             merged[event["event_id"]] = event
             report.new_events += 1
+            report.written[event["event_type"]] += 1
         return True
 
     for key in raw_keys:
@@ -129,15 +151,20 @@ def compact_day(storage: Storage, day: str, raw_keys: list[str], today: date,
             if not _should_read_batch(day, today, retention_days, daily_exists):
                 continue
             try:
-                events, rejected = decode_batch(storage.get(key))
+                events, rejected, rejected_types = decode_batch_typed(storage.get(key))
             except ObjectNotFound:
                 continue
             for message in rejected:
                 logger.warning("Raw batch %s has an invalid event (%s); the object was left in place", key, message)
+            report.rejected.update(rejected_types)
             misplaced = [e["event_id"] for e in events if not take(e)]
             for event_id in misplaced:
                 logger.warning("Raw batch %s holds event %s dated outside dt=%s; the object was left in place",
                                key, event_id, day)
+            misplaced_ids = set(misplaced)
+            for event in events:
+                if event["event_id"] in misplaced_ids:
+                    report.rejected[event["event_type"]] += 1
             if rejected or misplaced:
                 report.invalid_raw.append(key)
                 continue
@@ -148,15 +175,18 @@ def compact_day(storage: Storage, day: str, raw_keys: list[str], today: date,
         if key_event_id in existing:
             raw_event_ids[key] = {key_event_id}  # already compacted: no need to read it again
             continue
+        body = storage.get(key)
         try:
-            event = validate_event(json.loads(storage.get(key).decode("utf-8")))
+            event = validate_event(json.loads(body.decode("utf-8")))
         except (InvalidEvent, ValueError, UnicodeDecodeError) as exc:
             logger.warning("Raw event %s is invalid and was left in place: %s", key, exc)
             report.invalid_raw.append(key)
+            report.rejected[event_type_of_raw(body)] += 1
             continue
         if not take(event):
             logger.warning("Raw event %s is dated outside dt=%s and was left in place", key, day)
             report.invalid_raw.append(key)
+            report.rejected[event["event_type"]] += 1
             continue
         raw_event_ids[key] = raw_ids
 
@@ -199,6 +229,11 @@ def compact(storage: Storage, today: date | None = None, retention_days: int | N
             logger.error("Compaction of dt=%s failed: %s: %s", day, type(exc).__name__, exc)
             day_report = DayReport(day=day, error=f"{type(exc).__name__}: {exc}")
         report.days.append(day_report)
+        logger.info("Compaction dt=%s: %d rows, %s, %s", day, day_report.rows, day_report.counts_text(),
+                    "written" if day_report.wrote else "unchanged")
+    totals = report.totals()
+    logger.info("Compaction finished: %d day(s); read %s; written %s; rejected %s", len(report.days),
+                dict(totals["read"]), dict(totals["written"]), dict(totals["rejected"]))
     return report
 
 
@@ -215,7 +250,8 @@ def main(argv=None) -> int:
     for d in report.days:
         status = d.error or ("written" if d.wrote else "unchanged")
         print(f"dt={d.day}: {d.rows} rows, {d.new_events} new, {status}, {d.raw_deleted} raw deleted"
-              + (f", {len(d.invalid_raw)} invalid raw kept" if d.invalid_raw else ""))
+              + (f", {len(d.invalid_raw)} invalid raw kept" if d.invalid_raw else "")
+              + f" | {d.counts_text()}")
     return 0 if report.ok else 1
 
 

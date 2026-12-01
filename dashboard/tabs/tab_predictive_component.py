@@ -14,6 +14,7 @@ from dashboard.tabs.tab_predictive_evidence import (
     _load_component_data as _load_evidence_data,
 )
 from src.utils.logger import get_logger
+from dashboard.components.predictive_downloads_ui import failure_mode_selector_card
 from dashboard.components.source_status import render_service_data_sources
 
 logger = get_logger(__name__)
@@ -84,22 +85,8 @@ def layout(client: str, component: str, unit: str | None = None):
         # KPIs and fleet (updated by callback)
         html.Div(id="predictive-ev-initial-content", className="mt-4"),
 
-        # Failure mode selector
-        html.Div([
-            html.Div([
-                html.H5([html.I(className="fas fa-cogs me-2"), t("tab_predictive_component.seleccionar_modo_de_falla")], className="mb-2"),
-                html.P(t("tab_predictive_component.elige_un_modo_de_falla_para"),
-                       className="text-muted mb-2", style={"fontSize": "12px"}),
-            ]),
-            dcc.Dropdown(
-                id="predictive-ev-failure-mode",
-                options=failure_mode_options,
-                value=None,
-                clearable=False,
-                className="ev-unit-dropdown",
-                style={"marginTop": "8px"}
-            ),
-        ], className="card shadow-sm", style={"marginBottom": "1.5rem", "padding": "16px"}),
+        # Failure mode selector, with the raw-evidence (.xlsx) downloads beside it
+        failure_mode_selector_card(failure_mode_options, units[0] if units else None),
 
         # Detailed evidence (updated by callback)
         html.Div(id="predictive-ev-detailed-content"),

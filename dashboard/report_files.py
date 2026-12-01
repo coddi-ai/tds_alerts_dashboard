@@ -31,6 +31,7 @@ from config.users import USERS
 from dashboard.auth import resolve_authenticated_username
 from src.data import unit_filter
 from src.data.report_store import (
+    TECHNIQUE_PREDICTIVE,
     TECHNIQUE_SYSTEMS,
     ReportNotFound,
     get_report_store,
@@ -58,6 +59,28 @@ def visible_systems(client: str, technique: str) -> List[str]:
 def reporting_available(client: str) -> bool:
     client = normalize_client_id(client)
     return bool(client) and is_service_enabled(client, SERVICE_ID) and not is_service_dummy(client, SERVICE_ID)
+
+
+def unit_has_report(client: str, system: str, unit: str) -> bool:
+    """True when Reportabilidad lists at least one report of `unit` for the predictive `system` ("motor",
+    "transmision") of `client`, seen the way that page sees it: the service must be enabled and not dummy, the
+    system visible to the client and the unit inside the viewer's unit filter. Any storage problem is False
+    (the caller shows "Sin reporte disponible"; Reportabilidad itself explains the problem)."""
+    from src.data.report_health import unit_key
+
+    client = normalize_client_id(client)
+    if not reporting_available(client) or system not in visible_systems(client, TECHNIQUE_PREDICTIVE):
+        return False
+    store = get_report_store()
+    if store is None:
+        return False
+    try:
+        entries = store.list_reports(client)
+    except Exception as exc:
+        logger.warning(f"Ver reporte {client}/{unit}: no se pudo listar S3 ({type(exc).__name__}: {exc})")
+        return False
+    wanted = unit_key(unit)
+    return any(e.system == system and unit_key(e.unit) == wanted for e in entries)
 
 
 def report_file_href(client: str, key: str, download: bool = False) -> str:

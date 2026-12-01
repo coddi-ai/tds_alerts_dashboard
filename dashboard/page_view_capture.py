@@ -28,7 +28,7 @@ from flask import request
 from config.users import is_admin
 from dashboard.auth import resolve_authenticated_username
 from src.auth_events import settings
-from src.auth_events.pageviews import record_page_view
+from src.auth_events.pageviews import log_startup_config, record_page_view
 from src.auth_events.registry import normalize_path, template_matches
 from src.utils.logger import get_logger
 
@@ -157,5 +157,8 @@ def capture_page_view():
 
 
 def register_page_view_capture(app) -> None:
-    """Install the hook. It stays inert until `AUTH_EVENTS_PAGE_VIEWS` is turned on."""
+    """Install the hook. It stays inert until `AUTH_EVENTS_PAGE_VIEWS` is turned on.
+
+    Logs at startup whether capture is on and with which flush values (TR-8 item 3)."""
     app.server.before_request(capture_page_view)
+    log_startup_config()
