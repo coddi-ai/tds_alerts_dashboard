@@ -455,4 +455,3 @@ def sort_matrix(rows: List[dict], column: Optional[str], descending: bool = Fals
     present = [r for r in rows if key(r) is not None]
     missing = [r for r in rows if key(r) is None]
     return sorted(present, key=key, reverse=descending) + missing
-

@@ -40,6 +40,7 @@ from dashboard.callbacks.frequency_callbacks import register_frequency_callbacks
 from dashboard.callbacks.component_analysis_callbacks import register_component_analysis_callbacks
 from dashboard.callbacks.mantenciones_general_callbacks import register_mantenciones_general_callbacks
 from dashboard.callbacks.overview_general_callbacks import register_overview_general_callbacks
+from dashboard.callbacks.emin_historical_callbacks import register_emin_historical_callbacks
 from dashboard.callbacks.unit_summary_callbacks import register_unit_summary_callbacks
 from dashboard.components.language_selector import register_language_callbacks
 
@@ -173,6 +174,7 @@ server = app.server
 # after the app is created since register_page() looks up the active app).
 import dashboard.pages.index
 import dashboard.pages.overview_general
+import dashboard.pages.overview_emin_historical
 import dashboard.pages.overview_unit_summary
 import dashboard.pages.monitoring_alerts
 import dashboard.pages.monitoring_telemetry
@@ -255,6 +257,7 @@ register_frequency_callbacks(app)
 register_component_analysis_callbacks(app)
 register_mantenciones_general_callbacks(app)
 register_overview_general_callbacks(app)
+register_emin_historical_callbacks(app)
 register_unit_summary_callbacks(app)
 register_health_index_callbacks(app)
 register_predictive_callbacks(app)
