@@ -1,9 +1,17 @@
 """Oil sampling frequency: which units and components are due a new sample.
 
-Feeds the Monitor de Aceite > Panel de Frecuencia. Everything is derived from the client's
-`classified.parquet` plus `config/sampling_frequency.yaml` (intervals, thresholds and the
-machine/component -> group mapping, owned by the dashboard team). Nothing here is stored: the
-days since the last sample are computed against "today" every time the panel renders, so changing
+Feeds the Monitor de Aceite > Panel de Frecuencia. Everything is derived from the client's oil data plus
+`config/sampling_frequency.yaml` (intervals, thresholds, overrides and the machine/component -> group
+mapping, owned by the dashboard team). The panel measures the time since the last sample in one of two
+bases (the "Días | Horas" toggle):
+
+* `DAYS`: calendar days since the last sample, counted against "today" every time the panel renders.
+* `HOURS`: hours the machine operated since it, read from `sampling_frequency.parquet` (written by the
+  hour-meter pipeline, `src/data/hourmeter_pipeline.py`). The dashboard never computes hours; its only
+  hours arithmetic is the interval consumed, the time to the limit and the "Horómetro Límite".
+
+Both bases read the same rows (the pairs of that file when it exists, else the ones derived from
+`classified.parquet`), so they always list the same units and components. Nothing is stored: changing
 the configuration or the date changes the result without a pipeline run.
 
 No Dash import: the rules are tested on their own (tests/test_sampling_frequency.py).
@@ -11,6 +19,12 @@ No Dash import: the rules are tested on their own (tests/test_sampling_frequency
 Row identity is the (unit, component) pair. `component` is the oil data's own `componentName`
 (so a "mando final" mapping covers its left and right side); a unit that was never sampled for a
 mapped component has no `componentName` of its own, so the normalized name stands in for it.
+
+A row frame carries both families of columns. The Días ones (`group_days`, `days_since`, `due_date`,
+`days_to_due`, `avg_hist`) never change meaning; the hours ones (`group_hours`, `hours_since`,
+`hours_to_due`, `hourmeter_limit`, `avg_hours`...) are filled when the hours file is there. `status` and
+`interval_pct` are the ones of the requested basis: every rule below that reads them (filtering, sorting,
+counting) is written once and works on either.
 """
 
 from __future__ import annotations
@@ -27,16 +41,30 @@ import pandas as pd
 import yaml
 
 from shared.severity import classify_severity
+from src.data.hourmeter_config import normalize_unit_code
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "sampling_frequency.yaml"
+
+DAYS = "days"
+HOURS = "hours"
+BASES = (DAYS, HOURS)
 
 # Row states, in the order the panel lists them by default (see `urgency_rank`).
 SOLICITAR = "solicitar"        # Solicitar muestra: the interval is used up (>= 100 %)
 SIN_MUESTRA = "sin_muestra"    # Sin muestra: a mapped component this unit was never sampled for
+SIN_HOROMETRO = "sin_horometro"  # Sin horómetro (Horas only): sampled, but the hour meter gives no hours for it
 PROXIMA = "proxima"            # Próxima a vencer: 80 % up to 100 %
 AL_DIA = "al_dia"              # Al día: below 80 %
 STATUSES = (SOLICITAR, SIN_MUESTRA, PROXIMA, AL_DIA)
-_URGENCY = {status: rank for rank, status in enumerate(STATUSES)}
+HOURS_STATUSES = (SOLICITAR, SIN_MUESTRA, SIN_HOROMETRO, PROXIMA, AL_DIA)
+# "Sin horómetro" ranks like "Sin muestra" (the unit's Estado, the order of a unit's components).
+_URGENCY = {SOLICITAR: 0, SIN_MUESTRA: 1, SIN_HOROMETRO: 1, PROXIMA: 2, AL_DIA: 3}
+# A component that has no figure to measure: it is neither overdue, nor close to it, nor up to date.
+UNMEASURED = (SIN_MUESTRA, SIN_HOROMETRO)
+
+QUALITY_LOW = "baja"
+SOURCE_OIL_REPORT = "oil_report"
+DEFAULT_STALE_HOURS = 48
 
 # The severity tier that colors each state (shared/severity.py). "Sin muestra" is not a severity.
 SEVERITY_BY_STATUS = {SOLICITAR: "alto", PROXIMA: "atencion", AL_DIA: "bajo"}
@@ -53,8 +81,36 @@ class FrequencyConfigError(ValueError):
 
 @dataclass(frozen=True)
 class Group:
+    """A criticality group: the same component interval in both bases (`hours` is None in a file that has
+    not been given the hours yet; the Horas mode then has nothing to measure against)."""
+
     key: str
     days: int
+    hours: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class Override:
+    """An interval that replaces the group's for the rows it matches. Each of `client`, `machine` and
+    `component` that is set must match (names compared like the mapping's: ignoring case and accents);
+    `days` and / or `hours` are the values it replaces."""
+
+    client: Optional[str] = None
+    machine: Optional[str] = None
+    component: Optional[str] = None
+    days: Optional[int] = None
+    hours: Optional[int] = None
+
+    @property
+    def specificity(self) -> int:
+        """Client + machine + component beats machine + component, which beats component alone (and so on):
+        a bigger number is more specific. Component outweighs machine, machine outweighs client."""
+        return (1 if self.client else 0) + (2 if self.machine else 0) + (4 if self.component else 0)
+
+    def matches(self, client: Optional[str], machine_key: str, component_key: str) -> bool:
+        return ((not self.client or normalize_name(client) == self.client)
+                and (not self.machine or machine_key == self.machine)
+                and (not self.component or component_key == self.component))
 
 
 @dataclass(frozen=True)
@@ -63,16 +119,40 @@ class FrequencyConfig:
     mapping: Dict[Tuple[str, str], str]   # (machine, component) normalized -> group key
     proxima_pct: float = DEFAULT_PROXIMA_PCT
     vencida_pct: float = DEFAULT_VENCIDA_PCT
+    overrides: Tuple[Override, ...] = ()
+    stale_hours: int = DEFAULT_STALE_HOURS   # hours data older than this (hours) is flagged as stale
 
-    def ordered_groups(self) -> List[Group]:
-        """Groups from the shortest interval to the longest (ties by key)."""
+    def ordered_groups(self, basis: str = DAYS) -> List[Group]:
+        """Groups from the shortest interval to the longest (ties by key), in the basis' own interval."""
+        if basis == HOURS and self.has_hours:
+            return sorted(self.groups.values(), key=lambda g: (g.hours, g.days, g.key))
         return sorted(self.groups.values(), key=lambda g: (g.days, g.key))
+
+    @property
+    def has_hours(self) -> bool:
+        """Whether every group has its interval in hours (the Horas mode needs them all)."""
+        return bool(self.groups) and all(group.hours for group in self.groups.values())
 
     def components_by_machine(self) -> Dict[str, Dict[str, str]]:
         by_machine: Dict[str, Dict[str, str]] = {}
         for (machine, component), group in self.mapping.items():
             by_machine.setdefault(machine, {})[component] = group
         return by_machine
+
+    def interval_for(self, group_key: str, client: Optional[str] = None, machine_key: str = "",
+                     component_key: str = "") -> Tuple[int, Optional[int]]:
+        """The `(days, hours)` of a row: its group's, replaced field by field by the most specific override
+        that matches it and sets that field (a tie goes to the one listed last)."""
+        group = self.groups[group_key]
+        days, hours = group.days, group.hours
+        matching = sorted((o for o in self.overrides if o.matches(client, machine_key, component_key)),
+                          key=lambda o: o.specificity)       # stable: of equals, the last one listed ends up last
+        for override in matching:
+            if override.days:
+                days = override.days
+            if override.hours:
+                hours = override.hours
+        return days, hours
 
 
 def normalize_name(value) -> str:
@@ -98,11 +178,17 @@ def parse_config(raw) -> FrequencyConfig:
     groups: Dict[str, Group] = {}
     for key, body in (raw.get("groups") or {}).items():
         days = body.get("days") if isinstance(body, dict) else body
-        if isinstance(days, bool) or not isinstance(days, (int, float)) or days <= 0 or int(days) != days:
+        if not _is_interval(days):
             raise FrequencyConfigError(f"el grupo '{key}' necesita un intervalo 'days' entero y positivo")
-        groups[str(key)] = Group(str(key), int(days))
+        hours = body.get("hours") if isinstance(body, dict) else None
+        if hours is not None and not _is_interval(hours):
+            raise FrequencyConfigError(f"el grupo '{key}' necesita un intervalo 'hours' entero y positivo")
+        groups[str(key)] = Group(str(key), int(days), None if hours is None else int(hours))
     if not groups:
         raise FrequencyConfigError("falta al menos un grupo en 'groups'")
+    with_hours = [group.key for group in groups.values() if group.hours]
+    if with_hours and len(with_hours) != len(groups):
+        raise FrequencyConfigError("si un grupo define 'hours', todos los grupos deben definirlo")
 
     thresholds = raw.get("thresholds") or {}
     proxima = float(thresholds.get("proxima_pct", DEFAULT_PROXIMA_PCT))
@@ -118,7 +204,52 @@ def parse_config(raw) -> FrequencyConfig:
             if str(group) not in groups:
                 raise FrequencyConfigError(f"'{machine} / {component}' usa el grupo '{group}', que no existe")
             mapping[(normalize_name(machine), normalize_name(component))] = str(group)
-    return FrequencyConfig(groups=groups, mapping=mapping, proxima_pct=proxima, vencida_pct=vencida)
+
+    hours_data = raw.get("hours_data") or {}
+    stale = hours_data.get("stale_after_hours", DEFAULT_STALE_HOURS) if isinstance(hours_data, dict) else None
+    if not _is_interval(stale):
+        raise FrequencyConfigError("'hours_data.stale_after_hours' debe ser un número entero positivo de horas")
+    return FrequencyConfig(groups=groups, mapping=mapping, proxima_pct=proxima, vencida_pct=vencida,
+                           overrides=_parse_overrides(raw.get("overrides")), stale_hours=int(stale))
+
+
+def _is_interval(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value > 0 and int(value) == value
+
+
+_OVERRIDE_KEYS = {"client", "machineName", "componentNormalized", "days", "hours"}
+
+
+def _parse_overrides(raw) -> Tuple[Override, ...]:
+    """The optional `overrides` list: each entry names who it applies to (`client`, `machineName`,
+    `componentNormalized`: at least one) and the `days` and / or `hours` that replace the group's."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise FrequencyConfigError("'overrides' debe ser una lista")
+    parsed = []
+    for position, entry in enumerate(raw, start=1):
+        label = f"overrides[{position}]"
+        if not isinstance(entry, dict):
+            raise FrequencyConfigError(f"{label} debe ser un mapa")
+        unknown = sorted(set(entry) - _OVERRIDE_KEYS)
+        if unknown:
+            raise FrequencyConfigError(f"{label} tiene claves desconocidas: {unknown}; válidas: {sorted(_OVERRIDE_KEYS)}")
+        if not any(entry.get(key) for key in ("client", "machineName", "componentNormalized")):
+            raise FrequencyConfigError(f"{label} necesita 'client', 'machineName' o 'componentNormalized'")
+        if entry.get("days") is None and entry.get("hours") is None:
+            raise FrequencyConfigError(f"{label} necesita 'days' y/o 'hours'")
+        for key in ("days", "hours"):
+            if entry.get(key) is not None and not _is_interval(entry[key]):
+                raise FrequencyConfigError(f"{label}: '{key}' debe ser un entero positivo")
+        parsed.append(Override(
+            client=normalize_name(entry.get("client")) or None,
+            machine=normalize_name(entry.get("machineName")) or None,
+            component=normalize_name(entry.get("componentNormalized")) or None,
+            days=None if entry.get("days") is None else int(entry["days"]),
+            hours=None if entry.get("hours") is None else int(entry["hours"]),
+        ))
+    return tuple(parsed)
 
 
 def load_config(path: Optional[Path] = None) -> FrequencyConfig:
@@ -168,23 +299,97 @@ def urgency_rank(status: str) -> int:
     return _URGENCY.get(status, len(_URGENCY))
 
 
-ROW_COLUMNS = [
+DAYS_COLUMNS = [
     "unit_id", "machine", "site", "component", "component_normalized", "group", "group_days",
     "last_sample", "days_since", "interval_pct", "due_date", "days_to_due", "avg_hist", "status",
 ]
+# The hours family. `hours_pct` / `hours_status` are the hours basis' own `interval_pct` / `status`
+# (the generic pair above holds the requested basis' figures). `hourmeter_limit` is the "Horómetro Límite".
+HOURS_COLUMNS = [
+    "group_hours", "hours_since", "hours_pct", "hours_to_due", "hourmeter_limit", "avg_hours", "hours_status",
+    "hours_quality", "hours_source", "hourmeter_now", "meter_as_of",
+]
+ROW_COLUMNS = DAYS_COLUMNS + HOURS_COLUMNS
+
+# What the rows read from `sampling_frequency.parquet`: the key, the sample and the hours of each pair.
+_FILE_COLUMNS = ["unitId", "componentName", "componentNameNormalized", "lastSampleDate", "avgDaysBetweenSamples",
+                 "hoursSince", "hoursQuality", "hoursSource", "hourmeterNow", "meterAsOfDate", "avgHoursBetweenSamples"]
 
 
 def _empty_rows() -> pd.DataFrame:
     return pd.DataFrame({column: [] for column in ROW_COLUMNS})
 
 
-def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, today: Optional[date] = None) -> pd.DataFrame:
+def _numeric(frame: pd.DataFrame, column: str) -> pd.Series:
+    """A column as plain floats (`<NA>` -> NaN); NaN for every row when the frame lacks it."""
+    if column not in frame.columns:
+        return pd.Series(float("nan"), index=frame.index, dtype="float64")
+    return pd.to_numeric(frame[column], errors="coerce").astype("float64")
+
+
+def _pairs_from_classified(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per unit + component of the oil data: the last sample and the historical average between samples."""
+    pairs = df.groupby(["unit_id", "component"], sort=False).agg(
+        last_sample=("sample_date", "max"), component_normalized=("component_normalized", "first"),
+        avg_hist=("days_prev", "mean"),
+    ).reset_index()
+    pairs["last_sample"] = pairs["last_sample"].dt.normalize()
+    for column in ("hours_since", "avg_hours", "hourmeter_now"):
+        pairs[column] = float("nan")
+    for column in ("hours_quality", "hours_source", "meter_as_of"):
+        pairs[column] = None
+    return pairs
+
+
+def _pairs_from_file(hours: pd.DataFrame, units: pd.DataFrame) -> pd.DataFrame:
+    """The same table from `sampling_frequency.parquet`. The file spells a unit the way the hour meter does
+    (`BULL_027`); the panel keeps the oil data's own spelling, found through the same normalization."""
+    display: Dict[str, str] = {}
+    for unit_id in units.index:
+        display.setdefault(normalize_unit_code(unit_id), unit_id)
+    frame = hours.dropna(subset=["unitId", "componentName", "lastSampleDate"])
+    unit_ids = frame["unitId"].map(lambda value: display.get(normalize_unit_code(value)))
+    known = unit_ids.notna()          # a unit the oil data does not know is not a unit of this panel
+    frame, unit_ids = frame[known], unit_ids[known]
+    pairs = pd.DataFrame({
+        "unit_id": unit_ids.to_numpy(),
+        "component": frame["componentName"].astype(object).to_numpy(),
+        "component_normalized": (frame["componentNameNormalized"] if "componentNameNormalized" in frame.columns
+                                 else frame["componentName"]).astype(object).to_numpy(),
+        "last_sample": pd.to_datetime(frame["lastSampleDate"], errors="coerce").dt.normalize().to_numpy(),
+        "avg_hist": _numeric(frame, "avgDaysBetweenSamples").to_numpy(),
+        "hours_since": _numeric(frame, "hoursSince").to_numpy(),
+        "avg_hours": _numeric(frame, "avgHoursBetweenSamples").to_numpy(),
+        "hourmeter_now": _numeric(frame, "hourmeterNow").to_numpy(),
+        "hours_quality": frame["hoursQuality"].astype(object).where(frame["hoursQuality"].notna(), None).to_numpy()
+        if "hoursQuality" in frame.columns else None,
+        "hours_source": frame["hoursSource"].astype(object).where(frame["hoursSource"].notna(), None).to_numpy()
+        if "hoursSource" in frame.columns else None,
+        "meter_as_of": pd.to_datetime(frame["meterAsOfDate"], errors="coerce").to_numpy()
+        if "meterAsOfDate" in frame.columns else pd.NaT,
+    })
+    return pairs.dropna(subset=["last_sample"]).reset_index(drop=True)
+
+
+def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, today: Optional[date] = None, *,
+                         client: Optional[str] = None, hours: Optional[pd.DataFrame] = None,
+                         basis: str = DAYS) -> pd.DataFrame:
     """One row per unit + component of the client that the configuration maps to a group.
 
-    `classified` is the client's classified oil frame. Rows are returned in no particular order;
-    see `sort_rows`. Sampled rows carry the last sample, the days since it, the interval consumed,
-    the limit date and the historical average; "Sin muestra" rows carry none of those.
+    `classified` is the client's classified oil frame (it names the units, their machine type and site).
+    `hours` is the client's `sampling_frequency.parquet`: when given, it is where the pairs, their last
+    sample and their averages come from - the same rows whichever the `basis` - and it carries the hours
+    since each sample. Without it the pairs come from `classified` and the hours columns are empty
+    (only the `DAYS` basis can be asked for). `client` selects the overrides that name a client.
+
+    Rows are returned in no particular order; see `sort_rows`. Sampled rows carry the last sample, the
+    days since it, the interval consumed, the limit and the historical average of the requested `basis`
+    (both families are filled, `status` and `interval_pct` are the basis' own); "Sin muestra" rows carry none.
     """
+    if basis not in BASES:
+        raise ValueError(f"basis must be one of {BASES}, got {basis!r}")
+    if basis == HOURS and hours is None:
+        raise ValueError("the hours basis needs the sampling frequency file")
     if classified is None or classified.empty or not config.mapping:
         return _empty_rows()
     today = today or local_today()
@@ -212,28 +417,42 @@ def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, toda
     # The unit's machine type and site never change; the first row speaks for it.
     units = df.drop_duplicates("unit_id").set_index("unit_id")[["machine", "machine_key", "site"]]
 
-    mapped_group = [config.mapping.get(pair) for pair in zip(df["machine_key"], df["component_key"])]
-    df["group"] = mapped_group
-    sampled = df[df["group"].notna()]
-
-    group_days = {key: group.days for key, group in config.groups.items()}
+    pairs = _pairs_from_classified(df) if hours is None else _pairs_from_file(hours, units)
+    pairs["machine_key"] = pairs["unit_id"].map(units["machine_key"])
+    pairs["component_key"] = pairs["component_normalized"].map(normalize_name)
+    pairs["group"] = [config.mapping.get(pair) for pair in zip(pairs["machine_key"], pairs["component_key"])]
+    sampled = pairs[pairs["group"].notna()].copy()
     today_ts = pd.Timestamp(today)
 
-    pairs = sampled.groupby(["unit_id", "component"], sort=False).agg(
-        last_sample=("sample_date", "max"), group=("group", "first"),
-        component_normalized=("component_normalized", "first"), avg_hist=("days_prev", "mean"),
-    ).reset_index()
-    pairs["last_sample"] = pairs["last_sample"].dt.normalize()
-    pairs["group_days"] = pairs["group"].map(group_days)
+    # The interval of each row: its group's, or the most specific override's (in each basis).
+    resolved = [config.interval_for(group, client, machine_key, component_key)
+                for group, machine_key, component_key
+                in zip(sampled["group"], sampled["machine_key"], sampled["component_key"])]
+    sampled["group_days"] = [days for days, _ in resolved]
+    sampled["group_hours"] = [float("nan") if hours_interval is None else float(hours_interval)
+                              for _, hours_interval in resolved]
+
+    # Días: calendar days since the last sample, counted up to today.
     # A sample dated in the future is a data slip: it counts as taken today, not as a negative age.
-    pairs["days_since"] = (today_ts - pairs["last_sample"]).dt.days.clip(lower=0)
-    pairs["interval_pct"] = pairs["days_since"] * 100.0 / pairs["group_days"]
-    pairs["due_date"] = pairs["last_sample"] + pd.to_timedelta(pairs["group_days"], unit="D")
-    pairs["days_to_due"] = pairs["group_days"] - pairs["days_since"]
-    pairs["status"] = pairs["interval_pct"].map(lambda pct: classify_interval(pct, config))
-    pairs["machine"] = pairs["unit_id"].map(units["machine"])
-    pairs["site"] = pairs["unit_id"].map(units["site"])
-    rows: List[dict] = pairs[ROW_COLUMNS].to_dict("records")
+    sampled["days_since"] = (today_ts - sampled["last_sample"]).dt.days.clip(lower=0)
+    sampled["interval_pct"] = sampled["days_since"] * 100.0 / sampled["group_days"]
+    sampled["due_date"] = sampled["last_sample"] + pd.to_timedelta(sampled["group_days"], unit="D")
+    sampled["days_to_due"] = sampled["group_days"] - sampled["days_since"]
+    sampled["status"] = sampled["interval_pct"].map(lambda pct: classify_interval(pct, config))
+
+    # Horas: hours operated since it, from the hour meter. A sampled component without them is "Sin horómetro".
+    sampled["hours_pct"] = sampled["hours_since"] * 100.0 / sampled["group_hours"]
+    sampled["hours_to_due"] = sampled["group_hours"] - sampled["hours_since"]
+    sampled["hourmeter_limit"] = sampled["hourmeter_now"] - sampled["hours_since"] + sampled["group_hours"]
+    sampled["hours_status"] = sampled["hours_pct"].map(
+        lambda pct: SIN_HOROMETRO if pd.isna(pct) else classify_interval(pct, config))
+    if basis == HOURS:
+        sampled["interval_pct"] = sampled["hours_pct"]
+        sampled["status"] = sampled["hours_status"]
+
+    sampled["machine"] = sampled["unit_id"].map(units["machine"])
+    sampled["site"] = sampled["unit_id"].map(units["site"])
+    rows: List[dict] = sampled.reindex(columns=ROW_COLUMNS).to_dict("records")
 
     # "Sin muestra": a mapped component this unit has no row for, provided the client's fleet of that
     # machine type does have it (otherwise the name is just spelled differently in this client).
@@ -245,12 +464,14 @@ def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, toda
         for component_key, group in listed.items():
             if component_key in unit_has.get(unit_id, set()) or component_key not in fleet_has.get(unit["machine_key"], set()):
                 continue
+            days, hours_interval = config.interval_for(group, client, unit["machine_key"], component_key)
             rows.append({
                 "unit_id": unit_id, "machine": unit["machine"], "site": unit["site"],
                 "component": component_key, "component_normalized": component_key,
-                "group": group, "group_days": group_days[group],
+                "group": group, "group_days": days, "group_hours": hours_interval,
                 "last_sample": pd.NaT, "days_since": None, "interval_pct": float("nan"),
                 "due_date": pd.NaT, "days_to_due": None, "avg_hist": None, "status": SIN_MUESTRA,
+                "hours_status": SIN_MUESTRA,
             })
 
     if not rows:
@@ -259,6 +480,10 @@ def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, toda
     result["days_since"] = result["days_since"].astype("Int64")
     result["days_to_due"] = result["days_to_due"].astype("Int64")
     result["avg_hist"] = result["avg_hist"].astype("Float64")
+    for column in ("group_hours", "hours_since", "hours_pct", "hours_to_due", "hourmeter_limit", "avg_hours",
+                   "hourmeter_now"):
+        result[column] = pd.to_numeric(result[column], errors="coerce").astype("Float64")
+    result["meter_as_of"] = pd.to_datetime(result["meter_as_of"], errors="coerce")
     return result
 
 
@@ -311,7 +536,7 @@ def _text_date(value) -> Optional[str]:
     return None if pd.isna(value) else pd.Timestamp(value).strftime("%Y-%m-%d")
 
 
-def summarize_units(rows: pd.DataFrame) -> List[dict]:
+def summarize_units(rows: pd.DataFrame, basis: str = DAYS) -> List[dict]:
     """One summary per unit of `rows`, in the default order (see `sort_units`).
 
     Keys: `unit_id`, `machine`, `site`; `status` (the worst component status, in the order Solicitar
@@ -321,16 +546,28 @@ def summarize_units(rows: pd.DataFrame) -> List[dict]:
     overdue component with the highest Intervalo Consumido or, with none overdue, the one nearest to
     expire; None without a sampled component); `latest_sample` and `latest_days` (the most recent
     Última Muestra of the unit and its age in days).
+
+    In the `HOURS` basis the same summary is measured in hours: a "Sin horómetro" component (sampled, but
+    with no hours) is counted under `sin_horometro` and ranks like "Sin muestra"; it has no figure to
+    measure, so it never is the "Más Atrasado" nor counts for `max_pct`, but its sample is still the unit's
+    latest if it is the most recent. `late_days_to_due` is then `late_hours_to_due`, and the unit also
+    carries `latest_hours` (the hours operated since the most recent sample, of that component),
+    `latest_estimate` (whether that figure is an estimate) and `meter_as_of` (the unit's hour-meter date).
     """
     if rows is None or rows.empty:
         return []
+    hours = basis == HOURS
+    count_keys = HOURS_STATUSES if hours else STATUSES
+    due_column = "hours_to_due" if hours else "days_to_due"
+    late_key = "late_hours_to_due" if hours else "late_days_to_due"
     units: List[dict] = []
     for unit_id, group in rows.groupby("unit_id", sort=False):
         statuses = group["status"].tolist()
-        counts = {status: statuses.count(status) for status in STATUSES}
-        sampled = group[group["status"] != SIN_MUESTRA].assign(
+        counts = {status: statuses.count(status) for status in count_keys}
+        with_sample = group[group["status"] != SIN_MUESTRA]
+        sampled = with_sample[~with_sample["status"].isin(UNMEASURED)].assign(
             _pct=lambda frame: frame["interval_pct"].astype("float64"),
-            _due=lambda frame: frame["days_to_due"].astype("float64"),
+            _due=lambda frame: frame[due_column].astype("float64"),
         )
         unit = {
             "unit_id": unit_id, "machine": group["machine"].iloc[0],
@@ -338,9 +575,11 @@ def summarize_units(rows: pd.DataFrame) -> List[dict]:
             "status": min(statuses, key=urgency_rank), "total": len(statuses),
             "solicitar": counts[SOLICITAR], "sin_muestra": counts[SIN_MUESTRA],
             "proxima": counts[PROXIMA], "al_dia": counts[AL_DIA],
-            "max_pct": None, "late_component": None, "late_days_to_due": None, "late_pct": None,
+            "max_pct": None, "late_component": None, late_key: None, "late_pct": None,
             "latest_sample": None, "latest_days": None,
         }
+        if hours:
+            unit.update(sin_horometro=counts[SIN_HOROMETRO], latest_hours=None, latest_estimate=False, meter_as_of=None)
         if not sampled.empty:
             overdue = sampled[sampled["status"] == SOLICITAR]
             if not overdue.empty:
@@ -350,11 +589,25 @@ def summarize_units(rows: pd.DataFrame) -> List[dict]:
                                            kind="mergesort").iloc[0]
             unit.update(
                 max_pct=float(sampled["_pct"].max()),
-                late_component=late["component"], late_days_to_due=int(late["_due"]), late_pct=float(late["_pct"]),
-                latest_sample=_text_date(sampled["last_sample"].max()), latest_days=int(sampled["days_since"].min()),
+                late_component=late["component"], late_pct=float(late["_pct"]),
             )
+            unit[late_key] = hours_to_whole(late["_due"])
+            if hours:
+                unit["late_estimate"] = is_estimate(late["hours_quality"], late["hours_source"])
+        if not with_sample.empty:
+            unit.update(latest_sample=_text_date(with_sample["last_sample"].max()),
+                        latest_days=int(with_sample["days_since"].min()))
+            if hours:
+                latest = with_sample.sort_values(["last_sample", "component"], ascending=[False, True],
+                                                 kind="mergesort").iloc[0]
+                since = latest["hours_since"]
+                unit.update(
+                    latest_hours=None if pd.isna(since) else float(since),
+                    latest_estimate=is_estimate(latest["hours_quality"], latest["hours_source"]),
+                    meter_as_of=_text_date(group["meter_as_of"].max()) if group["meter_as_of"].notna().any() else None,
+                )
         units.append(unit)
-    return sort_units(units)
+    return sort_units(units, basis=basis)
 
 
 def _default_order(unit: dict) -> tuple:
@@ -368,17 +621,18 @@ UNIT_SORT_KEYS = {
     "unit_id": lambda unit: unit["unit_id"].casefold(),
     "status": lambda unit: urgency_rank(unit["status"]),
     "pending": lambda unit: (unit["solicitar"], unit["total"]),
-    "late": lambda unit: unit["late_days_to_due"],        # most overdue first when ascending
+    "late": lambda unit: unit["late_hours_to_due"] if "late_hours_to_due" in unit else unit["late_days_to_due"],
     "latest": lambda unit: unit["latest_sample"],         # ISO dates sort as text
-}
+}                                                         # ("late": most overdue first when ascending)
 
 
-def sort_units(units: List[dict], column: Optional[str] = None, ascending: bool = True) -> List[dict]:
+def sort_units(units: List[dict], column: Optional[str] = None, ascending: bool = True, basis: str = DAYS) -> List[dict]:
     """The units in the default order (no column given) or sorted by one column.
 
     Default order: most components in Solicitar muestra first, ties by the highest Intervalo Consumido.
     A column sort keeps the default order among equal values, and units with nothing to sort on (no
-    sampled component) go last whichever the direction.
+    sampled component) go last whichever the direction. `basis` is only a reminder of what the units
+    were measured in: the summaries carry it in their own keys (`late_hours_to_due`).
     """
     ordered = sorted(units, key=_default_order)
     key = UNIT_SORT_KEYS.get(column or "")
@@ -390,8 +644,9 @@ def sort_units(units: List[dict], column: Optional[str] = None, ascending: bool 
     return valued + missing
 
 
-def status_counts(rows: pd.DataFrame) -> Dict[str, int]:
-    counts = {status: 0 for status in STATUSES}
+def status_counts(rows: pd.DataFrame, basis: str = DAYS) -> Dict[str, int]:
+    """Rows per status; the Horas basis also counts "Sin horómetro"."""
+    counts = {status: 0 for status in (HOURS_STATUSES if basis == HOURS else STATUSES)}
     if not rows.empty:
         for status, count in rows["status"].value_counts().items():
             counts[status] = int(count)
@@ -404,18 +659,20 @@ class GroupSummary:
     total: int
     overdue: int                   # rows in Solicitar muestra
     components: List[str]          # normalized names, sorted
-    avg_between_samples: Optional[float]
+    avg_between_samples: Optional[float]   # days, or hours in the Horas basis
 
 
-def group_summaries(rows: pd.DataFrame, config: FrequencyConfig) -> List[GroupSummary]:
-    """One summary per configured group, over the given (already filtered) rows."""
+def group_summaries(rows: pd.DataFrame, config: FrequencyConfig, basis: str = DAYS) -> List[GroupSummary]:
+    """One summary per configured group, over the given (already filtered) rows; the historical average is
+    in the basis' own unit (days, or the hours between samples)."""
     summaries = []
-    for group in config.ordered_groups():
+    average_column = "avg_hours" if basis == HOURS else "avg_hist"
+    for group in config.ordered_groups(basis):
         mine = rows[rows["group"] == group.key] if not rows.empty else rows
         if mine.empty:
             summaries.append(GroupSummary(group, 0, 0, [], None))
             continue
-        averages = mine["avg_hist"].dropna().astype("float64")
+        averages = mine[average_column].dropna().astype("float64")
         summaries.append(GroupSummary(
             group=group,
             total=len(mine),
@@ -439,3 +696,33 @@ def format_days(value: Optional[float]) -> str:
     if value is None or (isinstance(value, float) and math.isnan(value)) or pd.isna(value):
         return "—"
     return f"{int(round(float(value)))} d"
+
+
+def round_half_up(value) -> int:
+    """Whole number, halves away from zero's neighbour upwards (Python's `round` goes to the even one: 102.5 -> 102)."""
+    return int(math.floor(float(value) + 0.5))
+
+
+def hours_to_whole(hours) -> int:
+    """The time left, in whole hours: rounded, except that a fraction of an hour that has not run out yet is
+    one hour, not "now" (a component at 99 % must not read "Vence ahora")."""
+    whole = round_half_up(hours)
+    return 1 if whole == 0 and float(hours) > 0 else whole
+
+
+def format_number(value) -> str:
+    """A whole number with a dot as thousands separator, the way the panel's Spanish reads: 5017 -> `5.017`."""
+    return f"{round_half_up(value):,}".replace(",", ".")
+
+
+def format_hours(value: Optional[float]) -> str:
+    """`1.234 h` for a number of hours (whole hours, rounded, thousands separated by a dot), or an em dash."""
+    if value is None or pd.isna(value):
+        return "—"
+    return f"{format_number(value)} h"
+
+
+def is_estimate(quality, source) -> bool:
+    """Whether an hours figure is an estimate (shown with a "≈"): low-quality, or taken from the oil report."""
+    return bool((not pd.isna(quality) and quality == QUALITY_LOW)
+                or (not pd.isna(source) and source == SOURCE_OIL_REPORT))

@@ -11,11 +11,33 @@
 # ----------------------------------------------------------------------------------------------
 
 # Criticality groups. The key is only an identifier used by the mapping below; the interval is what
-# counts. Change `days` to change the interval (the panel labels follow: "Cada 20 días", ...).
+# counts. The panel measures in two ways (the "Días | Horas" toggle) and each group holds both:
+#   days   calendar days since the last sample          (Días mode)
+#   hours  hours the machine operated since it, from    (Horas mode)
+#          the hour meter (src/data/hourmeter_pipeline.py)
+# Change a value to change the interval (the labels follow: "Cada 20 días", "Cada 300 h", ...).
+# If one group has `hours`, all must. The hours are PLACEHOLDERS like the rest of this file (250 / 500 /
+# 1000 h are about 15 / 30 / 60 days at a full 16 h a day; real utilization is ~4 h a day, so expect
+# fewer overdue components in Horas): calibrate them with the "promedio histórico" of the criteria card.
 groups:
-  A: { days: 15 }
-  B: { days: 30 }
-  C: { days: 60 }
+  A: { days: 15, hours: 250 }
+  B: { days: 30, hours: 500 }
+  C: { days: 60, hours: 1000 }
+
+# Optional overrides of a group's interval for the rows they match (the list starts empty). Each entry
+# names who it applies to - any of `client`, `machineName`, `componentNormalized`, at least one - and the
+# `days` and / or `hours` that replace the group's; names are matched ignoring case and accents. The most
+# specific entry wins, field by field: client + machine + component, then machine + component, then
+# component alone (then, going down, machine alone and client alone); of two equally specific ones the
+# last listed wins. Example (a truck's engine every 125 h):
+#   overrides:
+#     - { machineName: camion, componentNormalized: motor diesel, hours: 125 }
+overrides: []
+
+# Hours data (Horas mode): the panel warns when the pipeline's file is older than this many hours or its
+# last run failed ("Datos de horas con más de 48 horas de antigüedad").
+hours_data:
+  stale_after_hours: 48
 
 # Status thresholds on "Intervalo Consumido" = days since the last sample / group days * 100:
 #   below `proxima_pct`            -> Al día

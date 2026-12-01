@@ -11,6 +11,13 @@
  * keyboard (Tab, Enter, Space) for free, and toggling in place keeps the focus on the button.
  * "all" acts on the rows that are in the DOM, which is the current page. The words of the "all" button
  * come from its data attributes; this file holds no text.
+ *
+ * Switching the panel between Días and Horas draws the list again, in the other basis. A button with
+ *   data-oil-keep-expanded="<id of the list container>" data-oil-mode-target="<mode it switches to>"
+ * remembers, when it is pressed, which details are open (by the id of the detail row, which is the
+ * unit's, not a position); once the list shows up again drawn in that mode (the list wraps itself in
+ * data-oil-mode="<mode>") exactly those details are put back open and every other one closed. Any other
+ * open / close the user does in between, or fifteen seconds without the list changing, forget it.
  */
 (function () {
     "use strict";
@@ -53,7 +60,34 @@
         }
     }
 
+    var pendingRestore = null;     // {container, mode, ids, at}: the open details to put back after a mode switch
+
+    function rememberOpen(button) {
+        var container = document.getElementById(button.getAttribute("data-oil-keep-expanded"));
+        if (!container) { return; }
+        pendingRestore = {
+            container: container.id,
+            mode: button.getAttribute("data-oil-mode-target"),
+            ids: togglesIn(container).filter(isOpen).map(function (toggle) { return toggle.getAttribute("aria-controls"); }),
+            at: Date.now()
+        };
+    }
+
+    function restoreOpen() {
+        if (!pendingRestore) { return; }
+        if (Date.now() - pendingRestore.at > 15000) { pendingRestore = null; return; }
+        var container = document.getElementById(pendingRestore.container);
+        var list = container && container.querySelector("[data-oil-mode]");
+        if (!list || list.getAttribute("data-oil-mode") !== pendingRestore.mode) { return; }
+        var open = pendingRestore.ids;
+        togglesIn(container).forEach(function (toggle) {
+            setOpen(toggle, open.indexOf(toggle.getAttribute("aria-controls")) !== -1);
+        });
+        pendingRestore = null;
+    }
+
     function syncEvery() {
+        restoreOpen();
         document.querySelectorAll("[data-oil-expand-all]").forEach(syncAll);
     }
 
@@ -61,8 +95,16 @@
         var target = event.target;
         if (!target || !target.closest) { return; }
 
+        // A mode button that is not the current mode: remember what is open (the click goes on to Dash).
+        var keep = target.closest("[data-oil-keep-expanded]");
+        if (keep && keep.getAttribute("aria-pressed") !== "true") {
+            rememberOpen(keep);
+            return;
+        }
+
         var all = target.closest("[data-oil-expand-all]");
         if (all) {
+            pendingRestore = null;
             var container = containerOf(all);
             if (!container) { return; }
             var toggles = togglesIn(container);
@@ -74,6 +116,7 @@
 
         var toggle = target.closest("[data-oil-expand]");
         if (toggle) {
+            pendingRestore = null;
             setOpen(toggle, !isOpen(toggle));
             syncEvery();
         }
