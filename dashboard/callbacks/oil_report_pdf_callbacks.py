@@ -22,7 +22,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import dash_bootstrap_components as dbc
@@ -48,6 +47,7 @@ from dashboard.components.oil_charts import (
     get_essay_limits_four,
     unit_history,
 )
+from dashboard.components.pdf_common import PdfLogos, resolve_logos
 from dashboard.components.oil_report_pdf import (
     AiMessage,
     ChartLimit,
@@ -71,11 +71,6 @@ from src.i18n.data_text import localized_value
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
-
-# The logo of page 1 (top right) is an asset to be provided: drop it here and the slot appears.
-# Without one the slot is omitted. PNG or JPEG.
-LOGO_DIR = Path(__file__).resolve().parents[1] / "assets" / "pdf"
-LOGO_NAMES = ("oil_report_logo.png", "oil_report_logo.jpg", "oil_report_logo.jpeg")
 
 # History of samples: whichever is SHORTER of the examined sample plus its previous 5, and the samples of
 # the last 6 calendar months (examined date included, boundary inclusive).
@@ -129,14 +124,6 @@ _STATE_BY_TIER = {
 
 class ReportNotFound(Exception):
     """The selected sample does not exist (any more) in the classified reports."""
-
-
-def find_logo() -> Optional[Path]:
-    for name in LOGO_NAMES:
-        path = LOGO_DIR / name
-        if path.is_file():
-            return path
-    return None
 
 
 def _today_iso() -> str:
@@ -577,7 +564,7 @@ def _history(history: pd.DataFrame, sample_day: pd.Timestamp) -> List[HistoryRow
 
 
 def build_oil_report(df: pd.DataFrame, limits, client, familia, equipo, component, sample_date, *,
-                     logo_path: Optional[Path] = None, today: Optional[str] = None) -> OilReportPdf:
+                     logos: Optional[PdfLogos] = None, today: Optional[str] = None) -> OilReportPdf:
     """The PDF model of one sample. `df` is the client's classified reports; `limits` the four-limit
     Stewart structure (None when the client has none). Raises `ReportNotFound` for an unknown sample."""
     sample = _find_sample(df, familia, equipo, component, sample_date)
@@ -641,7 +628,7 @@ def build_oil_report(df: pd.DataFrame, limits, client, familia, equipo, componen
         previous_date=previous["sampleDate"].strftime("%Y-%m-%d") if previous is not None else None,
         history=_history(history, sample_day),
         generated_on=today or _today_iso(),
-        logo_path=logo_path if logo_path is not None else find_logo(),
+        logos=logos if logos is not None else resolve_logos(client),
     )
 
 

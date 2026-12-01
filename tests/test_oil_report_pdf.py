@@ -19,6 +19,7 @@ import pytest
 from dashboard.callbacks import oil_report_pdf_callbacks as pdfcb
 from dashboard.callbacks import reports_callbacks as rc
 from dashboard.components import oil_report_pdf as pdf
+from dashboard.components.pdf_common import NO_LOGOS, PdfLogos, resolve_logos
 from dashboard.components.oil_charts import (
     TIME_SERIES_CHARTS,
     clip_history_to_window,
@@ -80,6 +81,7 @@ def _frame(n=10, *, last_status="Anormal", with_viscosity=True, long_comment=Non
 
 
 def _build(df=None, sample_date=None, limits="default", **kwargs):
+    kwargs.setdefault("logos", NO_LOGOS)            # the real logo files stay out of the layout tests
     df = _frame() if df is None else df
     sample_date = sample_date or str(df["sampleDate"].max())
     limits = _limits() if limits == "default" else limits
@@ -842,29 +844,70 @@ def test_status_is_text_plus_a_shape_in_the_pdf():
     assert len(page.get_drawings()) > 20
 
 
-def test_logo_slot_only_when_an_asset_exists(tmp_path):
-    fitz = pytest.importorskip("pymupdf")
+def _logo_png(path, size=(400, 120), color=(30, 60, 120)):
     from PIL import Image
+
+    Image.new("RGB", size, color).save(path)
+    return path
+
+
+def test_logo_slot_holds_both_logos_client_first_top_right(tmp_path):
+    fitz = pytest.importorskip("pymupdf")
 
     without = fitz.open(stream=_render(_build()), filetype="pdf")
     assert without[0].get_images() == []
-    logo = tmp_path / "logo.png"
-    Image.new("RGB", (400, 120), (30, 60, 120)).save(logo)
-    with_logo = fitz.open(stream=_render(_build(logo_path=logo)), filetype="pdf")
-    assert len(with_logo[0].get_images()) == 1
-    rect = with_logo[0].get_image_rects(with_logo[0].get_images()[0][0])[0]
-    assert rect.x1 > with_logo[0].rect.width * 0.8 and rect.y0 < with_logo[0].rect.height * 0.15      # top right
-    # a path that is not an image never breaks the report: the slot is omitted
+    logos = PdfLogos(client_name="EMIN", client_logo=_logo_png(tmp_path / "emin.png", (400, 120)),
+                     coddi_logo=_logo_png(tmp_path / "coddi.png", (300, 100), (40, 40, 40)))
+    page = fitz.open(stream=_render(_build(logos=logos)), filetype="pdf")[0]
+    assert len(page.get_images()) == 2
+    rects = sorted((page.get_image_rects(image[0])[0] for image in page.get_images()), key=lambda r: r.x0)
+    client, coddi = rects
+    assert client.x1 <= coddi.x0                                                   # client first, Coddi to its right
+    assert coddi.x1 > page.rect.width * 0.8 and max(client.y0, coddi.y0) < page.rect.height * 0.15   # top right
+    for rect in rects:
+        assert rect.height <= 30.01 and rect.width <= 90.01                        # 40 x 120 px
+    assert abs(client.width / client.height - 400 / 120) < 0.01                    # aspect ratio kept
+    assert abs(coddi.width / coddi.height - 300 / 100) < 0.01
+
+
+def test_a_client_without_a_usable_logo_is_named_in_text_and_the_pdf_still_builds(tmp_path):
+    fitz = pytest.importorskip("pymupdf")
     broken = tmp_path / "broken.png"
     broken.write_text("not an image")
-    assert _pages(_render(_build(logo_path=broken)))[0].count("CSL006") >= 1
+    for client_logo in (None, broken, tmp_path / "missing.png"):
+        logos = PdfLogos(client_name="ACME MINERA", client_logo=client_logo,
+                         coddi_logo=_logo_png(tmp_path / "coddi.png", (300, 100)))
+        document = fitz.open(stream=_render(_build(logos=logos)), filetype="pdf")
+        assert len(document[0].get_images()) == 1                                  # only the Coddi logo
+        assert "ACME MINERA" in document[0].get_text()
+    # a broken Coddi logo is omitted, never an error
+    only_name = PdfLogos(client_name="ACME MINERA", client_logo=None, coddi_logo=broken)
+    assert "ACME MINERA" in _pages(_render(_build(logos=only_name)))[0]
 
 
-def test_find_logo_is_none_until_the_asset_is_provided(monkeypatch, tmp_path):
-    monkeypatch.setattr(pdfcb, "LOGO_DIR", tmp_path)
-    assert pdfcb.find_logo() is None
-    (tmp_path / "oil_report_logo.png").write_bytes(b"x")
-    assert pdfcb.find_logo() == tmp_path / "oil_report_logo.png"
+def test_a_white_logo_that_would_vanish_on_paper_is_printed_on_a_dark_chip(tmp_path):
+    fitz = pytest.importorskip("pymupdf")
+    from PIL import Image
+
+    white = tmp_path / "white.png"
+    Image.new("RGBA", (300, 90), (255, 255, 255, 255)).save(white)
+    logos = PdfLogos(client_name="ENEX", client_logo=white, coddi_logo=None)
+    document = fitz.open(stream=_render(_build(logos=logos)), filetype="pdf")
+    page = document[0]
+    assert len(page.get_images()) == 1
+    rect = page.get_image_rects(page.get_images()[0][0])[0]
+    assert rect.height <= 30.01 and rect.width <= 90.01                                    # the chip stays in the slot
+    pixels = page.get_pixmap(clip=rect, dpi=72)
+    top_edge = pixels.pixel(pixels.width // 2, 1)
+    assert sum(top_edge[:3]) < 3 * 120                                                     # dark backing, not white on white
+
+
+def test_the_real_assets_resolve_for_the_clients_that_have_one():
+    resolved = resolve_logos("emin")
+    assert resolved.client_logo is not None and resolved.client_logo.name == "emin.png"
+    assert resolved.coddi_logo is not None and resolved.coddi_logo.is_file()
+    assert resolve_logos("no-such-client").client_logo is None
+    assert resolve_logos("../etc").client_logo is None
 
 
 def test_english_pdf_uses_the_english_labels():
@@ -1057,15 +1100,14 @@ def test_a_long_report_flows_across_pages_with_every_block_whole():
     assert text.count("Hierro & PQ") == 6                                      # every chart card, once each
 
 
-def test_logo_slot_is_top_right_only_when_an_asset_exists_and_nothing_else_changes(tmp_path):
+def test_logos_do_not_change_the_page_count_or_the_rest_of_the_report(tmp_path):
     fitz = pytest.importorskip("pymupdf")
-    from PIL import Image
 
     plain = _pages(_render(_build()))
-    logo = tmp_path / "logo.png"
-    Image.new("RGB", (400, 120), (30, 60, 120)).save(logo)
-    document = fitz.open(stream=_render(_build(logo_path=logo)), filetype="pdf")
-    assert len(document[0].get_images()) == 1
+    logos = PdfLogos(client_name="EMIN", client_logo=_logo_png(tmp_path / "emin.png"),
+                     coddi_logo=_logo_png(tmp_path / "coddi.png", (300, 100)))
+    document = fitz.open(stream=_render(_build(logos=logos)), filetype="pdf")
+    assert len(document[0].get_images()) == 2
     assert len(plain) == len(document)
 
 

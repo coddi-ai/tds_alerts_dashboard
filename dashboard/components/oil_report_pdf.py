@@ -29,7 +29,6 @@ import io
 import math
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape
 
@@ -40,7 +39,6 @@ from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.platypus import (
@@ -48,7 +46,6 @@ from reportlab.platypus import (
     CondPageBreak,
     Flowable,
     Frame,
-    Image,
     NextPageTemplate,
     PageTemplate,
     Paragraph,
@@ -57,6 +54,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from dashboard.components.pdf_common import NO_LOGOS, PdfLogos, build_header
 from shared.severity import STATUS_TIERS, STATUS_TIER_BY_ESTADO
 from src.i18n import current_language, t
 
@@ -71,10 +69,6 @@ MARGIN_TOP_FIRST = 13 * mm
 MARGIN_TOP_LATER = 20 * mm
 CONTENT_W = PAGE_W - 2 * MARGIN_X
 FRAME_H = PAGE_H - MARGIN_TOP_LATER - MARGIN_BOTTOM          # the usable height of a page after the first
-
-# Top-right logo slot of page 1 (maximum box; the image keeps its proportions).
-LOGO_MAX_W = 35 * mm
-LOGO_MAX_H = 12 * mm
 
 INK = colors.HexColor("#111827")
 MUTED = colors.HexColor("#5b6472")
@@ -236,7 +230,7 @@ class OilReportPdf:
     history: List[HistoryRow]                    # newest first, the examined report included
     generated_on: str
     strips: List[ZeroStrip] = field(default_factory=list)
-    logo_path: Optional[Path] = None
+    logos: PdfLogos = NO_LOGOS               # header slot: client logo (or its name) + Coddi logo
 
 
 # ---------------------------------------------------------------------------
@@ -653,41 +647,12 @@ def _section_heading(title: str, note: Optional[str] = None) -> list:
 # ---------------------------------------------------------------------------
 
 
-def _logo(path: Optional[Path]):
-    """The logo scaled into its slot, or None when there is no (readable) asset: the slot is then omitted."""
-    if not path or not Path(path).is_file():
-        return None
-    try:
-        width, height = ImageReader(str(path)).getSize()
-    except Exception:
-        return None
-    if not width or not height:
-        return None
-    scale = min(LOGO_MAX_W / width, LOGO_MAX_H / height)
-    image = Image(str(path), width=width * scale, height=height * scale)
-    image.hAlign = "RIGHT"
-    return image
-
-
 def _identity_block(report: OilReportPdf) -> list:
     ident = report.identity
-    title_block = [
-        _p(t("oil_report_pdf.eyebrow").upper(), "eyebrow"),
-        Spacer(1, 1 * mm),
-        _p(ident.equipo, "title"),
-        Spacer(1, 1.2 * mm),
-        _p(f"{ident.familia} · {ident.componente}", "subtitle"),
-    ]
-    logo = _logo(report.logo_path)
-    if logo is None:
-        head = Table([[title_block]], colWidths=[CONTENT_W])
-    else:
-        head = Table([[title_block, logo]], colWidths=[CONTENT_W - LOGO_MAX_W - 4 * mm, LOGO_MAX_W + 4 * mm])
-    head.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-        ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
-    ]))
+    head = build_header(
+        _p(t("oil_report_pdf.eyebrow").upper(), "eyebrow"), _p(ident.equipo, "title"),
+        _p(f"{ident.familia} · {ident.componente}", "subtitle"), report.logos, CONTENT_W,
+    )
 
     def field_cell(label, value):
         return [_p(label, "label"), Spacer(1, 0.6 * mm), _p(value, "value_big")]
