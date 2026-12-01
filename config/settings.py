@@ -13,7 +13,7 @@ from src.data.catalog import dashboard_data_root
 
 # Dashboard release version, shown as a footnote on the login page.
 # Bump this manually whenever a new version is deployed.
-APP_VERSION = "2.3.9"
+APP_VERSION = "2.4.0"
 
 # Ranking fields a Short View axis can be configured with (`fleet_scatter_axes`);
 # the chart maps each name to its column (predictive_charts.SCATTER_AXIS_FIELDS).
@@ -169,6 +169,12 @@ class Settings(BaseSettings):
         """Configured (x, y) quadrant threshold for the pair, or None when it has no entry."""
         by_component = self.fleet_scatter_thresholds.get(str(client or "").upper(), {})
         return by_component.get(str(component or "").lower())
+
+    # Resumen de Máquinas PDF: a component whose last sample is MORE than this many days old is "stale"
+    # (its status may be out of date). Configurable with FLEET_SUMMARY_STALE_DAYS.
+    fleet_summary_stale_days: int = Field(
+        default=90, ge=1, description="Days since the last sample after which the fleet summary PDF marks a cell stale"
+    )
 
     # Laboratory Compliance - per-client threshold (days) for the compliance window
     lab_compliance_default_threshold_days: float = Field(

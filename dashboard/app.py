@@ -35,6 +35,7 @@ from dashboard.callbacks.limits_callbacks import register_limits_callbacks
 from dashboard.callbacks.machines_callbacks import register_machines_callbacks
 from dashboard.callbacks.reports_callbacks import register_reports_callbacks
 from dashboard.callbacks.oil_report_pdf_callbacks import register_oil_report_pdf_callbacks
+from dashboard.callbacks.fleet_summary_pdf_callbacks import register_fleet_summary_pdf_callbacks
 from dashboard.callbacks.frequency_callbacks import register_frequency_callbacks
 from dashboard.callbacks.component_analysis_callbacks import register_component_analysis_callbacks
 from dashboard.callbacks.mantenciones_general_callbacks import register_mantenciones_general_callbacks
@@ -95,6 +96,9 @@ from dashboard.callbacks.access_control_callbacks import register_access_control
 # Import the reactive sidebar (re-renders nav when the selected client changes)
 from dashboard.callbacks.sidebar_callbacks import register_sidebar_callbacks
 
+# Limited-view notice of the temporary unit filter (config/unit_filter.yaml)
+from dashboard.callbacks.unit_filter_callbacks import register_unit_filter_callbacks
+
 # Troubleshooting agent tab (card callback + signed handoff route to the agent)
 from dashboard.callbacks.troubleshooting_callbacks import register_troubleshooting_callbacks
 from dashboard.troubleshooting_handoff import register_troubleshooting_handoff
@@ -111,6 +115,11 @@ from dashboard.informe_falla_files import register_informe_falla_files
 # errors raise (fail fast); field-level issues are logged, not fatal.
 from config.client_services import validate_startup_config
 validate_startup_config()
+
+# The temporary unit filter (config/unit_filter.yaml): read once at start-up so a broken file stops the app here,
+# not at the first request. Logs which clients are narrowed to which units. A missing file just means "no filter".
+from src.data import unit_filter
+unit_filter.validate_startup_config()
 
 
 def normalize_prefix(prefix: str | None) -> str:
@@ -241,6 +250,7 @@ register_limits_callbacks(app)
 register_machines_callbacks(app)
 register_reports_callbacks(app)
 register_oil_report_pdf_callbacks(app)
+register_fleet_summary_pdf_callbacks(app)
 register_frequency_callbacks(app)
 register_component_analysis_callbacks(app)
 register_mantenciones_general_callbacks(app)
@@ -260,6 +270,7 @@ register_access_control_callbacks(app)
 # One page_view event per page/tab opening of a signed-in user, buffered and written in batches.
 register_page_view_capture(app)
 register_sidebar_callbacks(app)
+register_unit_filter_callbacks(app)
 register_troubleshooting_callbacks(app)
 # Flask route {PATH_PREFIX}handoff/troubleshooting: signs the agent token on click.
 register_troubleshooting_handoff(app)
@@ -358,6 +369,14 @@ if __name__ == '__main__':
     # turns it off.
     from src.data.partition_scheduler import catch_up_fleet_status
     catch_up_fleet_status()
+
+    # Hour-meter pipeline (script A): builds data/auxiliar/golden/{client}/{hourmeter_daily,sampling_frequency}.parquet
+    # that the Panel de Frecuencia's "Horas" mode reads. Starts here for the same reason as the line above: the mirror
+    # would delete its outputs, so the first run (at start) must come after it. Then every scheduleMinutes and once after
+    # midnight (config/hourmeter.yaml), in a subprocess so a request never waits for it.
+    # HOURMETER_SCHEDULER_ENABLED=false turns it off. See src/data/hourmeter_scheduler.py.
+    from src.data.hourmeter_scheduler import start_hourmeter_scheduler
+    start_hourmeter_scheduler()
     
     # Run server
     logger.info("Starting Multi-Technical-Alerts Dashboard...")
