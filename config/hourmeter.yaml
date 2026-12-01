@@ -1,0 +1,84 @@
+# Hour-meter pipeline ("script A"): turns the manufacturers' hour-meter files into the tables the
+# Panel de Frecuencia reads in "Horas" mode.
+#
+#   data/auxiliar/hourmeters/{client}/{MANUFACTURER}.parquet    (read, one file per manufacturer)
+#   data/oil/golden/{client}/classified.parquet                  (read)
+#   data/auxiliar/golden/{client}/hourmeter_daily.parquet        (written)
+#   data/auxiliar/golden/{client}/sampling_frequency.parquet     (written)
+#   data/auxiliar/golden/{client}/hourmeter_run.json             (written: the last run's status)
+#
+# Everything the job does is controlled from here: a new manufacturer file, a different column
+# name or another threshold needs NO code change. The job re-reads this file on every run, and a
+# change in it counts as a change of the inputs (the next run rebuilds even if the data did not
+# change), so an edit takes effect on the next run.
+#
+# One block per client under `clients:`. A client is processed only if it is listed here AND has a
+# folder in data/auxiliar/hourmeters/ (any other client is skipped silently). Every key of
+# `defaults` can be overridden in a client block.
+
+defaults:
+  # ---- What to read --------------------------------------------------------------------------
+  # Value of the measure column that is the ENGINE hour meter. Every other measure is ignored
+  # (HorasTrabajo leaves out idle time and runs ~26 % below the engine meter; HorasOperacion is not
+  # needed). Compared ignoring case and surrounding spaces.
+  measure: Horometro
+
+  # Column aliases, matched ignoring case; the first one present wins. unitCode, date, measure and
+  # value are required (a file without one is skipped and the run is "partial"); timestamp (orders
+  # the readings inside a day) and vin (the asset key) are optional.
+  columns:
+    unitCode: [CodigoInterno, unitId, UnitId]
+    date: [Fecha]
+    measure: [Medicion]
+    value: [Valor, Value]
+    timestamp: [FechaHora]
+    vin: [Vin]
+
+  # ---- Unit codes ----------------------------------------------------------------------------
+  # `BULL-040` -> `BULL_040`: the manufacturers write the code with a hyphen, the oil data with an
+  # underscore. Codes are trimmed, upper-cased and each `replace` key becomes its value.
+  unitNormalization:
+    upper: true
+    replace: { "-": "_", " ": "_" }
+  # Optional CSV `from,to` in the client's hour-meter folder for the codes that still differ from
+  # the oil unitId after the normalization above (both columns are normalized the same way).
+  aliasFile: unit_aliases.csv
+
+  # ---- Cleaning (Stage 1) --------------------------------------------------------------------
+  # A reading at or below this value is a telemetry glitch (JohnDeere sends 0.0 between two good
+  # readings of 1,390 h) and is dropped, not read as a reset. `null` keeps every reading.
+  minValidHours: 0
+  # A reading lower than the last accepted one by at most this many hours is noise: the previous
+  # value is kept (flag `retroceso`). Lower by more: a meter replacement or reset (flag `reset`, a
+  # new epoch; hours are not comparable across epochs).
+  noiseToleranceHours: 24
+  # A reading higher than the last one by more than maxHoursPerDay x elapsed days + jumpToleranceHours
+  # is kept but flagged `salto`.
+  jumpToleranceHours: 24
+  maxHoursPerDay: 24
+
+  # ---- Sampling frequency (Stage 2) ----------------------------------------------------------
+  # Interpolating the meter at a sample date between two readings more than this many days apart
+  # gives a low-quality estimate.
+  maxInterpolationGapDays: 15
+  # A unit whose last reading is older than this many days (against the run date) has low-quality
+  # hours for all its components.
+  meterStaleDays: 7
+
+  # ---- Schedule (the job inside app.py) -------------------------------------------------------
+  # The job runs at app start, every `scheduleMinutes` and once after midnight (`midnightTime`,
+  # in `timezone`), because daysSince and staleness depend on the date.
+  scheduleMinutes: 60
+  midnightTime: "00:05"
+  # Time zone of `asOfDate` (the date the job runs on) and of the midnight run.
+  timezone: America/Santiago
+
+  # ---- Per manufacturer ----------------------------------------------------------------------
+  # Overrides of `measure` and `columns` for ONE manufacturer file (key = file name without
+  # extension, ignoring case). Empty: every file uses the values above. Example:
+  #   manufacturers:
+  #     VOLVO: { measure: EngineHours, columns: { value: [Value] } }
+  manufacturers: {}
+
+clients:
+  emin: {}
