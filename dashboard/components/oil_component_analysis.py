@@ -23,20 +23,21 @@ from dash import html
 import dash_bootstrap_components as dbc
 
 from config.settings import get_settings
+from dashboard.components import component_palette as palette
 from dashboard.components.labels import display_component_name, essay_label, status_label
 from dashboard.components.oil_table import DESC, PAGE_SIZE, new_revision, page_slice, pager, sortable_th
 from dashboard.components.oil_ui import (
-    estado_badge,
+    canonical_estado,
     is_preview_tab,
     kpi_tile,
     page_header,
     preview_pill,
-    severity_style,
 )
 from src.data import component_analysis as ca
 from src.data.loaders import load_oil_classified
 from src.data.sampling_frequency import normalize_name
 from src.i18n import t, t_or, vocab
+from src.status_scale import get_status
 from src.utils.dash_ids import id_text
 from src.utils.logger import get_logger
 
@@ -56,12 +57,48 @@ FIRST_DIRS = {"unit": "asc", "anomaly": "asc", "*": DESC}
 
 MISSING = "—"
 
-# Fixed by the requirement: the stacked bars of the anomaly card (by estado) and the essay card (by level).
-ESTADO_FILL = {ca.ANORMAL: "#dc2626", ca.ALERTA: "#f59e0b"}
-LEVEL_FILL = {ca.CONDENATORIO: "#dc2626", ca.MARGINAL: "#f59e0b"}
-# "Antigüedad de la Última Muestra": a blue ramp (dark to light) for the current buckets, amber for the stale one.
-_BLUES = ("#1e40af", "#2563eb", "#3b82f6", "#60a5fa", "#93c5fd", "#bfdbfe")
-STALE_FILL = "#f59e0b"
+# The colors of this tab come from `component_palette` (one source for the screen and the PDF). Condition
+# (Anormal / Condenatorio red, Alerta / Marginal amber, Normal green) is reserved for status and test level;
+# the age bar has its own recent-to-stale progression.
+ESTADO_FILL = {ca.ANORMAL: palette.ANORMAL, ca.ALERTA: palette.ALERTA}
+LEVEL_FILL = {ca.CONDENATORIO: palette.ANORMAL, ca.MARGINAL: palette.ALERTA}
+STALE_FILL = palette.STALE
+STALE_BACKGROUND = (f"repeating-linear-gradient(135deg, {palette.STALE} 0 4px, {palette.STALE_HATCH} 4px 6px)")
+
+
+def tone_of(estado: Optional[str]) -> dict:
+    """The {bg, text, fill, border} tone of a KPI tile / chip for an estado (Anormal, Alerta, Normal)."""
+    token = palette.CONDITION[estado]
+    return {"bg": token["tint"], "text": token["ink"], "fill": token["solid"], "border": token["border"]}
+
+
+STALE_TONE = {"bg": palette.STALE_TINT, "text": palette.STALE_INK, "fill": palette.STALE, "border": palette.STALE}
+
+
+def level_style(level: str) -> dict:
+    """Inline style of a level pill ("Cond." / "Marg."): the condition tint, ink and border."""
+    token = palette.LEVEL[level]
+    return {"background": token["tint"], "color": token["ink"], "borderColor": token["border"]}
+
+
+def estado_pill(estado) -> html.Span:
+    """The estado as a pill with its shape (diamond / triangle / circle) and word: Anormal solid red with
+    white text, Alerta amber tint, Normal green tint (the tab's condition tokens)."""
+    canonical = canonical_estado(estado)
+    if canonical is None:
+        return html.Span(status_label(estado) or MISSING, className="kpi-chip oil-neutral-chip")
+    token = palette.CONDITION[canonical]
+    if canonical == ca.ANORMAL:
+        style = {"background": token["solid"], "color": palette.LIGHT_INK, "borderColor": token["solid"]}
+    else:
+        style = {"background": token["tint"], "color": token["ink"], "borderColor": token["ink"] if canonical == ca.NORMAL else token["border"]}
+    return html.Span(
+        [html.Span(className="status-chip__shape", **{"aria-hidden": "true"}),
+         html.Span(status_label(canonical), className="status-chip__text")],
+        className=f"status-chip status-chip--{get_status(canonical).css}",
+        style={**style, "fontWeight": 700}, **{"data-status": canonical},
+    )
+
 
 _TREND_TEXT = {ca.WORSENING: "component_analysis.tendencia_empeorando",
                ca.IMPROVING: "component_analysis.tendencia_mejorando",
@@ -211,6 +248,11 @@ def pct_text(count: int, total: int) -> str:
     return "<1" if count and pct < 0.5 else str(int(pct + 0.5))
 
 
+def share(count: int, total: int) -> float:
+    """`count` as a percentage of `total` (0 when there is no total)."""
+    return _share(count, total)
+
+
 def _share(count: int, total: int) -> float:
     return count * 100.0 / total if total else 0.0
 
@@ -227,21 +269,21 @@ def render_kpis(source: dict, today=None) -> dbc.Row:
     of_total = lambda n: t("component_analysis.kpi_porcentaje", pct=pct_text(n, total), articulo_plural=w.the_plural)
 
     tiles = [
-        dict(label=w.plural_cap, value=total, tier=None, chip=t("component_analysis.kpi_con_muestra"),
+        dict(label=w.plural_cap, value=total, tone=None, chip=t("component_analysis.kpi_con_muestra"),
              pct=100.0 if total else 0.0, caption=t("component_analysis.kpi_en_la_flota"), icon="fa-cubes"),
-        dict(label=status_label(ca.ANORMAL), value=counts[ca.ANORMAL], tier="alto", chip=status_label(ca.ANORMAL),
+        dict(label=status_label(ca.ANORMAL), value=counts[ca.ANORMAL], tone=tone_of(ca.ANORMAL), chip=status_label(ca.ANORMAL),
              pct=_share(counts[ca.ANORMAL], total), caption=of_total(counts[ca.ANORMAL]), icon="fa-exclamation-circle"),
-        dict(label=status_label(ca.ALERTA), value=counts[ca.ALERTA], tier="atencion", chip=status_label(ca.ALERTA),
+        dict(label=status_label(ca.ALERTA), value=counts[ca.ALERTA], tone=tone_of(ca.ALERTA), chip=status_label(ca.ALERTA),
              pct=_share(counts[ca.ALERTA], total), caption=of_total(counts[ca.ALERTA]), icon="fa-exclamation-triangle"),
-        dict(label=status_label(ca.NORMAL), value=counts[ca.NORMAL], tier="bajo", chip=status_label(ca.NORMAL),
+        dict(label=status_label(ca.NORMAL), value=counts[ca.NORMAL], tone=tone_of(ca.NORMAL), chip=status_label(ca.NORMAL),
              pct=_share(counts[ca.NORMAL], total), caption=of_total(counts[ca.NORMAL]), icon="fa-check-circle"),
-        dict(label=t("component_analysis.kpi_desactualizado"), value=stale, tier=None,
+        dict(label=t("component_analysis.kpi_desactualizado"), value=stale, tone=STALE_TONE,
              chip=t("component_analysis.kpi_revisar"), pct=_share(stale, total), icon="fa-clock",
              caption=t("component_analysis.kpi_desactualizado_caption", dias=config.stale_days)),
     ]
     cols = [
         dbc.Col(
-            kpi_tile(tile["label"], str(int(tile["value"])), icon=tile["icon"], tier=tile["tier"], chip=tile["chip"],
+            kpi_tile(tile["label"], str(int(tile["value"])), icon=tile["icon"], tone=tile["tone"], chip=tile["chip"],
                      gauge_pct=tile["pct"], caption=tile["caption"]),
             xs=12, sm=6, lg=True, className="mb-3",
         )
@@ -254,13 +296,18 @@ def render_kpis(source: dict, today=None) -> dbc.Row:
 # Cards
 # ---------------------------------------------------------------------------------------------
 
-def _legend(entries) -> html.Ul:
-    """Color key: a swatch and its word per entry."""
-    return html.Ul(
-        [html.Li([html.Span(className="oil-legend__swatch", style={"background": fill}, **{"aria-hidden": "true"}),
-                  html.Span(text)], className="oil-legend__item") for text, fill in entries],
-        className="oil-legend",
-    )
+def _legend(entries, stale_text: Optional[str] = None) -> html.Ul:
+    """Color key: a swatch and its word per entry. The entry whose text is `stale_text` is the stale age
+    range: its swatch is hatched like the bar's segment and a clock follows it, so the key says it without color."""
+    items = []
+    for text, fill in entries:
+        stale = stale_text is not None and text == stale_text
+        swatch = html.Span(
+            className="oil-legend__swatch", **{"aria-hidden": "true"},
+            style={"background": STALE_BACKGROUND if stale else fill})
+        clock = html.I(className="fas fa-clock oil-legend__clock", **{"aria-hidden": "true"}) if stale else None
+        items.append(html.Li([swatch, clock, html.Span(text)], className="oil-legend__item"))
+    return html.Ul(items, className="oil-legend")
 
 
 def _card(title: str, subtitle: Optional[str], body: list) -> dbc.Card:
@@ -269,16 +316,6 @@ def _card(title: str, subtitle: Optional[str], body: list) -> dbc.Card:
         html.P(subtitle, className="oil-caption mb-3") if subtitle else None,
         *body,
     ]), className="shadow-sm mb-4 h-100")
-
-
-def _ramp(n: int) -> List[str]:
-    """`n` blues from dark to light."""
-    if n <= 0:
-        return []
-    if n == 1:
-        return [_BLUES[1]]
-    step = (len(_BLUES) - 2) / (n - 1)
-    return [_BLUES[min(len(_BLUES) - 1, int(round(i * step)))] for i in range(n)]
 
 
 def age_label(bucket: dict, config: ca.AnalysisConfig) -> str:
@@ -297,23 +334,39 @@ def render_age_card(source: dict, today=None) -> dbc.Card:
     w = _words_of(source)
     total = len(rows)
     buckets = ca.age_buckets(rows, config, today)
-    fills = [*_ramp(len(buckets) - 1), STALE_FILL]
+    fills = palette.age_fills(len(buckets))
     segments, legend = [], []
     for bucket, fill in zip(buckets, fills):
         label = age_label(bucket, config)
+        stale = bucket["hi"] is None
         segments.append(html.Span(className="oil-agebar__seg", style={
-            "width": f"{_share(bucket['count'], total):.2f}%", "background": fill}))
+            "width": f"{_share(bucket['count'], total):.2f}%", "background": STALE_BACKGROUND if stale else fill}))
         legend.append((t("component_analysis.edad_leyenda", etiqueta=label, n=bucket["count"],
                          pct=pct_text(bucket["count"], total)), fill))
+    stale_text = legend[-1][0] if legend else None
     # The legend carries every figure as text, so the bar itself is decoration for assistive technology.
     return _card(
         t("component_analysis.edad_titulo"),
         t("component_analysis.edad_subtitulo", singular=w.singular),
         [html.Div(segments, className="oil-agebar", **{"aria-hidden": "true"}),
-         _legend(legend),
+         _legend(legend, stale_text),
          html.P(t("component_analysis.edad_nota", dias=config.stale_days, del_singular=w.of_singular),
                 className="oil-footnote mb-0")],
     )
+
+
+def anomaly_figures(entry: dict) -> str:
+    """"{total} · {n} anormal(es) · {n} alerta" of one row of the anomaly ranking (shared with the PDF)."""
+    abnormal = (t("component_analysis.n_anormal_uno", n=entry["anormal"]) if entry["anormal"] == 1
+                else t("component_analysis.n_anormales", n=entry["anormal"]))
+    return t("component_analysis.anomalia_figuras", total=entry["total"], anormal=abnormal,
+             alerta=t("component_analysis.n_alerta", n=entry["alerta"]))
+
+
+def essay_figures(entry: dict) -> str:
+    """"{n} muestras · {n} cond. · {n} marg." of one row of the essay ranking (shared with the PDF)."""
+    key = "component_analysis.ensayo_figuras_uno" if entry["n"] == 1 else "component_analysis.ensayo_figuras"
+    return t(key, n=entry["n"], cond=entry["cond"], marg=entry["marg"])
 
 
 def _hbar(name, figures: str, parts, top: int, chip=None) -> html.Li:
@@ -338,11 +391,7 @@ def render_anomaly_card(source: dict) -> dbc.Card:
         top = max(e["total"] for e in entries)
         items = []
         for e in entries:
-            abnormal = (t("component_analysis.n_anormal_uno", n=e["anormal"]) if e["anormal"] == 1
-                        else t("component_analysis.n_anormales", n=e["anormal"]))
-            figures = t("component_analysis.anomalia_figuras", total=e["total"], anormal=abnormal,
-                        alerta=t("component_analysis.n_alerta", n=e["alerta"]))
-            items.append(_hbar(vocab(e["type"]), figures,
+            items.append(_hbar(vocab(e["type"]), anomaly_figures(e),
                                [(e["anormal"], ESTADO_FILL[ca.ANORMAL]), (e["alerta"], ESTADO_FILL[ca.ALERTA])], top))
         body = [html.Ul(items, className="oil-hbars"),
                 _legend([(status_label(ca.ANORMAL), ESTADO_FILL[ca.ANORMAL]),
@@ -361,10 +410,9 @@ def render_essay_card(source: dict, include_all: bool = False) -> dbc.Card:
         top = max(e["n"] for e in entries)
         items = []
         for e in entries:
-            key = "component_analysis.ensayo_figuras_uno" if e["n"] == 1 else "component_analysis.ensayo_figuras"
             group = group_label(e["group"])
             items.append(_hbar(
-                essay_label(e["essay"]), t(key, n=e["n"], cond=e["cond"], marg=e["marg"]),
+                essay_label(e["essay"]), essay_figures(e),
                 [(e["cond"], LEVEL_FILL[ca.CONDENATORIO]), (e["marg"], LEVEL_FILL[ca.MARGINAL])], top,
                 chip=html.Span(group, className="kpi-chip oil-neutral-chip ms-2") if group else None))
         body = [html.Ul(items, className="oil-hbars"),
@@ -416,7 +464,7 @@ def _level_cell(row: dict, essay: str):
         return _dash_cell(t("component_analysis.ensayo_dentro_de_limite"))
     condenatorio = level == ca.CONDENATORIO
     word = t("component_analysis.nivel_condenatorio" if condenatorio else "component_analysis.nivel_marginal")
-    tone = severity_style("alto" if condenatorio else "atencion")
+    tone = level_style(ca.CONDENATORIO if condenatorio else ca.MARGINAL)
     return html.Td(html.Button(
         t("component_analysis.nivel_cond_abrev" if condenatorio else "component_analysis.nivel_marg_abrev"),
         id=_opener(row["unit_id"], row["component"], essay), className="oil-level-pill", type="button", n_clicks=0,
@@ -455,7 +503,7 @@ def _matrix_row(row: dict, essays: List[str]) -> html.Tr:
                         title=t("component_analysis.abrir_reporte", unidad=unit, componente=display_component_name(component))),
             html.Div(display_component_name(component), className="oil-subline", title=display_component_name(component)),
         ], scope="row", className="oil-col-left oil-frozen oil-frozen--unit"),
-        html.Td(estado_badge(row["estado"], solid=True), className="oil-estado-cell oil-frozen oil-frozen--estado"),
+        html.Td(estado_pill(row["estado"]), className="oil-estado-cell oil-frozen oil-frozen--estado"),
         anomaly,
         html.Td(two_lines(t(n_key, n=row["n_essays"]),
                           t("component_analysis.ensayos_niveles", cond=row["n_cond"], marg=row["n_marg"])),

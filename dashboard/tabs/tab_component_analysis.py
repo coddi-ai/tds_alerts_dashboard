@@ -20,12 +20,13 @@ from dashboard.components.oil_component_analysis import (
     TABLE_ID,
     criticality_text,
     default_component,
+    level_style,
     matrix_title,
     render_header,
     words,
 )
 from dashboard.components.oil_table import stores
-from dashboard.components.oil_ui import filter_field, severity_style
+from dashboard.components.oil_ui import filter_field, pdf_download_control
 from src.data import component_analysis as ca
 from src.i18n import t
 
@@ -85,10 +86,10 @@ def _matrix_card(selected: str) -> dbc.Card:
     level_legend = html.Div([
         html.Span(t("component_analysis.leyenda_nivel"), className="oil-legend__title"),
         html.Span(t("component_analysis.nivel_cond_abrev"), className="oil-level-pill oil-level-pill--legend",
-                  style=severity_style("alto")),
+                  style=level_style(ca.CONDENATORIO)),
         html.Span(t("component_analysis.nivel_condenatorio")),
         html.Span(t("component_analysis.nivel_marg_abrev"), className="oil-level-pill oil-level-pill--legend",
-                  style=severity_style("atencion")),
+                  style=level_style(ca.MARGINAL)),
         html.Span(t("component_analysis.nivel_marginal")),
         html.Span(t("component_analysis.ensayos_leyenda_nota"), className="oil-caption"),
     ], className="oil-level-legend")
@@ -113,7 +114,14 @@ def create_component_analysis_tab() -> dbc.Container:
     selected = default_component()
     return dbc.Container([
         selector(selected),
-        html.Div(render_header({"component": selected}), id=HEADER_ID),
+        # The title block (rendered by a callback) and, beside it, the PDF download: enabled only while a Flota is
+        # selected and the tab has data (component_analysis_pdf_callbacks).
+        dbc.Row([
+            dbc.Col(html.Div(render_header({"component": selected}), id=HEADER_ID), xs=12, md=True),
+            dbc.Col(pdf_download_control("ca-pdf", t("component_analysis.descargar_pdf"),
+                                        t("component_analysis.generando_pdf")),
+                    xs=12, md="auto", className="pt-md-4"),
+        ], className="align-items-start"),
         html.Hr(),
 
         # The only filter: Flota (Tipo de Equipo). Nothing is displayed until one is selected.
@@ -134,4 +142,4 @@ def create_component_analysis_tab() -> dbc.Container:
         dcc.Store(id=COMPONENT_ID, data=selected),
         dcc.Store(id=SOURCE_ID),
         *stores(TABLE),
-    ], fluid=True)
+    ], fluid=True, className="oil-ca")

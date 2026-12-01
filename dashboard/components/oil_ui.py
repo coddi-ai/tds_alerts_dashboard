@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Iterable, Optional, Sequence, Tuple
 
 import dash_bootstrap_components as dbc
-from dash import html
+from dash import dcc, html
 
 from dashboard.components.labels import status_label
 from shared.severity import (
@@ -103,9 +103,10 @@ def severity_style(tier_key: Optional[str]) -> dict:
     return {"background": tone["bg"], "color": tone["text"], "borderColor": tone["border"]}
 
 
-def severity_chip(tier_key: Optional[str], label: str, **attrs) -> html.Span:
-    """Small pill with the tier's tint and a word. `tier_key=None` is the neutral pill."""
-    tone = SEVERITY_TIERS[tier_key] if tier_key else NEUTRAL
+def severity_chip(tier_key: Optional[str], label: str, *, tone: Optional[dict] = None, **attrs) -> html.Span:
+    """Small pill with the tier's tint and a word. `tier_key=None` is the neutral pill. A tab with its own
+    palette (Análisis por Componente) passes `tone` ({bg, text, fill}) instead of a tier."""
+    tone = tone or (SEVERITY_TIERS[tier_key] if tier_key else NEUTRAL)
     return html.Span(
         label,
         className="kpi-chip",
@@ -120,10 +121,10 @@ def estado_severity_tier(estado) -> Optional[str]:
     return SEVERITY_TIER_BY_ESTADO.get(canonical) if canonical else None
 
 
-def gauge(pct: float, tier_key: Optional[str], label: str) -> html.Div:
+def gauge(pct: float, tier_key: Optional[str], label: str, *, tone: Optional[dict] = None) -> html.Div:
     """Thin gauge showing `pct` (0-100, capped). `label` names it for assistive technology."""
     shown = max(0.0, min(100.0, float(pct)))
-    tone = SEVERITY_TIERS[tier_key] if tier_key else NEUTRAL
+    tone = tone or (SEVERITY_TIERS[tier_key] if tier_key else NEUTRAL)
     return html.Div(
         html.Div(className="kpi-gauge-fill", style={"width": f"{shown:.1f}%", "background": tone["fill"]}),
         className="kpi-gauge-track",
@@ -143,10 +144,12 @@ def kpi_tile(
     caption=None,
     label_id: Optional[str] = None,
     value_id: Optional[str] = None,
+    tone: Optional[dict] = None,
 ) -> dbc.Card:
     """KPI tile (§3). The color lives in the icon badge, the chip and the gauge, never in a colored
-    edge (§2). `tier=None` is the neutral tile; `h-100` keeps a row of tiles level."""
-    tone = SEVERITY_TIERS[tier] if tier else NEUTRAL
+    edge (§2). `tier=None` is the neutral tile; `h-100` keeps a row of tiles level. `tone` ({bg, text,
+    fill}) replaces the tier's colors for a tab that has its own palette (Análisis por Componente)."""
+    tone = tone or (SEVERITY_TIERS[tier] if tier else NEUTRAL)
     badge = (
         html.Span(
             html.I(className=f"fas {icon}", **{"aria-hidden": "true"}),
@@ -162,12 +165,12 @@ def kpi_tile(
     # The chip sits on the value's row: a long chip ("Solicitar muestra") never squeezes the label.
     value_row = html.Div(
         [html.Div(value, className="kpi-value", **({"id": value_id} if value_id else {})),
-         severity_chip(tier, chip) if chip else None],
+         severity_chip(tier, chip, tone=tone) if chip else None],
         className="oil-kpi-valuerow",
     )
     body = [head, value_row]
     if gauge_pct is not None:
-        body.append(gauge(gauge_pct, tier, label))
+        body.append(gauge(gauge_pct, tier, label, tone=tone))
     if caption is not None:
         body.append(html.Div(caption, className="kpi-caption"))
     return dbc.Card(dbc.CardBody(body), className="shadow-sm h-100")
@@ -222,6 +225,26 @@ def page_header(title: str, subtitle: Optional[str] = None, caption=None, *, tag
         ],
         className="mb-3",
     )
+
+
+def pdf_download_control(prefix: str, label: str, loading_label: str) -> html.Div:
+    """The "Descargar PDF" control of a tab: the button (disabled until the tab has data), its loading text, the
+    place an error message is shown and the `dcc.Download` the file is sent through. The ids are
+    `{prefix}-button`, `-loading`, `-feedback` and `-download`; the tab's PDF callbacks own their state."""
+    return html.Div([
+        html.Div([
+            dbc.Button(
+                [html.I(className="fas fa-file-pdf me-2", **{"aria-hidden": "true"}), label],
+                id=f"{prefix}-button", color="primary", outline=True, size="sm", disabled=True, n_clicks=0,
+            ),
+            html.Span(
+                [html.Span(className="spinner-border spinner-border-sm me-2", **{"aria-hidden": "true"}), loading_label],
+                id=f"{prefix}-loading", role="status", className="small text-muted", style={"display": "none"},
+            ),
+        ], className="d-flex align-items-center justify-content-md-end gap-3"),
+        html.Div(id=f"{prefix}-feedback", className="mt-2"),
+        dcc.Download(id=f"{prefix}-download"),
+    ], className="oil-pdf-control")
 
 
 def filter_field(label: str, control, control_id: str, *, md: int = 4, lg: Optional[int] = None) -> dbc.Col:

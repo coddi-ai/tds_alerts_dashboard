@@ -15,18 +15,24 @@ from src.i18n import t
 from dash import dcc, html
 import dash_bootstrap_components as dbc
 
-from dashboard.components.oil_ui import kpi_tile, page_header
+from dashboard.components.oil_ui import kpi_tile, page_header, pdf_download_control
 
 
 def create_lab_compliance_tab() -> dbc.Container:
     """Create the Laboratory Compliance tab layout."""
     return dbc.Container([
         # "Total de muestras" is metadata, not a decision value: a caption under the title (§5).
-        page_header(
-            t("tab_lab_compliance.cumplimiento_de_laboratorio"),
-            caption=html.Span([html.Span(id='lab-kpi-total-samples', children="—"), " ",
-                               t("tab_lab_compliance.muestras_en_el_rango_seleccionado")]),
-        ),
+        dbc.Row([
+            dbc.Col(page_header(
+                t("tab_lab_compliance.cumplimiento_de_laboratorio"),
+                caption=html.Span([html.Span(id='lab-kpi-total-samples', children="—"), " ",
+                                   t("tab_lab_compliance.muestras_en_el_rango_seleccionado")]),
+            ), xs=12, md=True),
+            # PDF of what the tab shows (lab_compliance_pdf_callbacks): enabled only while the tab has data.
+            dbc.Col(pdf_download_control("lab-pdf", t("tab_lab_compliance.descargar_pdf"),
+                                         t("tab_lab_compliance.generando_pdf")),
+                    xs=12, md="auto", className="pt-md-4"),
+        ], className="align-items-start"),
         html.Hr(),
 
         # Date Range Filter

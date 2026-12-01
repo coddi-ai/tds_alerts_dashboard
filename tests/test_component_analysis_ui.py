@@ -298,17 +298,22 @@ def test_tile_counts_match_the_latest_estado_and_add_up_to_the_first_tile(mod, s
     assert tiles["Estado desactualizado"]["caption"] == "con última muestra de más de 90 días"
 
 
-def test_tile_colors_come_from_the_severity_tiers(mod, source):
-    from shared.severity import SEVERITY_TIERS
+def test_tile_colors_come_from_the_tab_palette(mod, source):
+    from dashboard.components import component_palette as palette
 
     tiles = _tiles(mod, source)
-    for label, tier in (("Anormal", "alto"), ("Alerta", "atencion"), ("Normal", "bajo")):
+    for label, estado in (("Anormal", "Anormal"), ("Alerta", "Alerta"), ("Normal", "Normal")):
+        token = palette.CONDITION[estado]
         chip = with_class(tiles[label]["card"], "kpi-chip")[0]
-        assert chip.style["background"] == SEVERITY_TIERS[tier]["bg"] and chip.style["color"] == SEVERITY_TIERS[tier]["text"]
+        assert chip.style["background"] == token["tint"] and chip.style["color"] == token["ink"]
         fill = with_class(tiles[label]["card"], "kpi-gauge-fill")[0]
-        assert fill.style["background"] == SEVERITY_TIERS[tier]["fill"]
-    for label in ("Diferenciales", "Estado desactualizado"):             # neutral: no severity threshold
-        assert with_class(tiles[label]["card"], "kpi-chip")[0].style["background"] == "#f1f5f9"
+        assert fill.style["background"] == token["solid"]
+    # the "Estado desactualizado" tile wears the stale range's colors, and no condition color
+    stale = tiles["Estado desactualizado"]["card"]
+    assert with_class(stale, "kpi-chip")[0].style["color"] == palette.STALE_INK
+    assert with_class(stale, "kpi-gauge-fill")[0].style["background"] == palette.STALE
+    assert palette.STALE not in {palette.ANORMAL, palette.ALERTA, palette.NORMAL}
+    assert with_class(tiles["Diferenciales"]["card"], "kpi-chip")[0].style["background"] == "#f1f5f9"   # neutral
 
 
 def test_estado_desactualizado_counts_older_than_90_days_and_equals_the_last_age_bucket(mod, source):
@@ -330,8 +335,13 @@ def test_the_age_card_is_one_stacked_bar_with_four_buckets_a_legend_and_the_note
     assert len(segments) == 4
     widths = [float(s.style["width"].rstrip("%")) for s in segments]
     assert abs(sum(widths) - 100.0) < 0.1
+    from dashboard.components import component_palette as palette
+
     fills = [s.style["background"] for s in segments]
-    assert fills[-1] == "#f59e0b" and len(set(fills[:3])) == 3 and all(f.startswith("#") for f in fills)
+    assert fills[:3] == palette.age_fills(4)[:3] and len(set(fills)) == 4                # recent -> stale progression
+    assert "repeating-linear-gradient" in fills[-1] and palette.STALE in fills[-1]       # the stale range is hatched
+    assert not {"#f59e0b", palette.ALERTA} & set(fills)                                  # no Alerta amber in the age bar
+    assert len(with_class(card, "oil-legend__clock")) == 1                               # and its legend entry has the clock
     legend = [text_of(li) for li in of_type(with_class(card, "oil-legend")[0], "Li")]
     assert [l.split(":")[0] for l in legend] == ["30 días o menos", "31 a 60 días", "61 a 90 días", "Más de 90 días"]
     assert all(re.search(r": \d+ \(\d+ %\)$", l) for l in legend)
@@ -359,7 +369,7 @@ def test_anomaly_card_has_one_bar_per_type_with_its_figures_and_both_colors(mod,
     assert len(bars) == 2 and sum(int(re.search(r"(\d+) ·", l).group(1)) for l in labels) == 4 + 32
     assert all(re.search(r"\d+ · \d+ anormales? · \d+ alerta", l) for l in labels)
     fills = {s.style["background"] for s in with_class(card, "oil-hbar__seg")}
-    assert fills <= {"#dc2626", "#f59e0b"}
+    assert fills <= {"#B42318", "#E0A21B"}
     legend = text_of(with_class(card, "oil-legend")[0])
     assert "Anormal" in legend and "Alerta" in legend
     tracks = with_class(card, "oil-hbar__track")
@@ -378,7 +388,7 @@ def test_essay_card_shows_group_chip_levels_and_ignores_essays_that_do_not_class
                       "Sodio Contaminante 35 muestras · 0 cond. · 35 marg."]       # equal counts: more condenatorio first
     assert {text_of(c) for c in with_class(card, "kpi-chip")} == {"Desgaste", "Contaminante"}
     fills = {s.style["background"] for s in with_class(card, "oil-hbar__seg")}
-    assert fills <= {"#dc2626", "#f59e0b"}
+    assert fills <= {"#B42318", "#E0A21B"}
     legend = text_of(card)
     assert "Condenatorio" in legend and "Marginal" in legend and "(condenatorio incluye valores críticos)" in legend
 
@@ -478,7 +488,7 @@ def test_essay_cells_are_pills_that_open_the_report_and_a_dash_is_neither_clicka
     assert button.id == {"type": "ca-open", "unit": "U03", "component": "diferencial trasero", "cell": "Hierro"}
     assert from_id_text(button.id["component"]) == "diferencial trasero"
     assert "Hierro" in button.to_plotly_json()["props"]["aria-label"] and "U03" in button.to_plotly_json()["props"]["aria-label"]
-    assert button.style["background"] in ("#fee2e2", "#fef3c7")           # severity tints (alto / atencion)
+    assert button.style["background"] in ("#FDE7E4", "#FFF4D6")           # the tab's condition tints (red / amber)
     normal = row_by_unit(matrix(mod, source, show="todos", page=1), "U36")      # Normal: nothing out of limit
     dash = cells(normal)[columns.index("Hierro")]
     assert text_of(dash) == "—" and not of_type(dash, "Button") and not of_type(dash, "A")
@@ -492,12 +502,14 @@ def test_the_unit_is_a_link_to_the_report_of_its_row(mod, source):
     assert "oil-unit-btn" in opener.className
 
 
-def test_estado_pills_are_solid_for_alerta_and_anormal_and_light_for_normal(mod, source):
+def test_estado_pills_use_the_condition_tokens_solid_red_amber_tint_green_tint(mod, source):
+    from dashboard.components import component_palette as palette
+
     pills = {text_of(p): p.style for p in with_class(matrix(mod, source, show="todos"), "status-chip")
              + with_class(matrix(mod, source, show="todos", page=1), "status-chip")}
-    assert (pills["Anormal"]["background"], pills["Anormal"]["color"]) == ("#b91c1c", "#ffffff")
-    assert (pills["Alerta"]["background"], pills["Alerta"]["color"]) == ("#c2410c", "#ffffff")
-    assert pills["Normal"]["background"] == "#dcfce7"
+    assert (pills["Anormal"]["background"], pills["Anormal"]["color"]) == (palette.ANORMAL, "#FFFFFF")
+    assert (pills["Alerta"]["background"], pills["Alerta"]["color"]) == (palette.ALERTA_TINT, palette.ALERTA_INK)
+    assert (pills["Normal"]["background"], pills["Normal"]["color"]) == (palette.NORMAL_TINT, palette.NORMAL)
 
 
 def test_page_two_opens_its_own_row_also_after_sorting_and_after_changing_mostrar(mod, source):

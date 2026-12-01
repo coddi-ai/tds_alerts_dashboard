@@ -331,3 +331,37 @@ def lab_kpis_by_unit(
         .sort_values(ascending=False)
         .head(top)
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# The two charts of the Cumplimiento de Laboratorio tab, as data.
+#
+# The tab draws them with Plotly and the PDF with ReportLab; both take the series from here, so the
+# weeks, the averages, the units and their order cannot differ between the screen and the paper.
+# ---------------------------------------------------------------------------------------------
+
+# "Demora promedio por unidad" lists the units with the most delay, up to this many.
+UNIT_CHART_LIMIT = 20
+
+
+def weekly_averages(frame: pd.DataFrame, use_split: bool) -> pd.DataFrame:
+    """Average turnaround per week of publication (`reportDate`), oldest week first.
+
+    `frame` is a period-filtered, normalized frame. A week is the calendar week ending on Sunday (pandas
+    `to_period("W")`), labelled by its Monday (`week`); weeks with no report are not rows. With the
+    transit / lab split the columns are `week, transit, lab`; without it `week, diagnostic`."""
+    week = frame[REPORT_DATE].dt.to_period("W").apply(lambda period: period.start_time)
+    grouped = frame.assign(week=week).groupby("week")
+    if use_split:
+        return grouped.agg(transit=("transit_time", "mean"), lab=("lab_time", "mean")).reset_index()
+    return grouped.agg(diagnostic=("diagnostic_time", "mean")).reset_index()
+
+
+def unit_averages(frame: pd.DataFrame, use_split: bool, limit: int = UNIT_CHART_LIMIT) -> tuple[pd.Series, int]:
+    """`(series, total units)`: the `limit` units with the largest average delay, biggest first, indexed by
+    `unitId`, and how many units had a value at all (so a caption can say the list is cut).
+
+    The delay is the transit time with the split and the diagnostic time without it."""
+    column = "transit_time" if use_split else "diagnostic_time"
+    averages = frame.groupby("unitId")[column].mean().dropna().sort_values(ascending=False, kind="mergesort")
+    return averages.head(limit), int(len(averages))

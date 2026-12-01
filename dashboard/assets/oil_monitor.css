@@ -473,6 +473,7 @@
 .oil-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--oil-ink); }
 .oil-legend__item { display: inline-flex; align-items: center; gap: 6px; }
 .oil-legend__swatch { flex: none; width: 12px; height: 12px; border-radius: 3px; }
+.oil-legend__clock { color: #9a330a; font-size: 12px; margin-right: -2px; }                /* the stale range's clock (palette STALE_INK) */
 
 /* "Antigüedad de la Última Muestra": every component in one bar, split by days since its last sample */
 .oil-agebar { display: flex; height: 18px; border-radius: 999px; background: #e5e7eb; overflow: hidden; }
@@ -487,10 +488,10 @@
    a smaller note under it, and a line is never wrapped. The trend cells color their first line (the word) and keep the note muted. */
 .oil-table .oil-two-line { white-space: pre; font-size: 11px; line-height: 1.35; color: var(--oil-muted); }
 .oil-two-line::first-line { font-size: 12px; font-weight: 400; color: var(--oil-ink); }
-.oil-table .oil-two-line--stale { font-weight: 700; color: #92400e; }                     /* 7.7:1 on white */
+.oil-table .oil-two-line--stale { font-weight: 700; color: #9a330a; }                     /* palette STALE_INK, 7.4:1 on white: the stale age is not an Alerta amber */
 .oil-two-line--stale::first-line { font-weight: 400; color: var(--oil-ink); }
-.oil-trend--worsening::first-line { font-weight: 700; color: #b91c1c; }                  /* 6.5:1 on white */
-.oil-trend--improving::first-line { font-weight: 700; color: #15803d; }                  /* 5.0:1 on white */
+.oil-trend--worsening::first-line { font-weight: 700; color: #b42318; }                  /* palette ANORMAL, 6.6:1 on white */
+.oil-trend--improving::first-line { font-weight: 700; color: #1b7f3b; }                  /* palette NORMAL, 5.1:1 on white */
 .oil-trend--unchanged::first-line { font-weight: 600; color: var(--oil-muted); }
 .oil-trend--none { font-weight: 600; color: var(--oil-muted); }
 
