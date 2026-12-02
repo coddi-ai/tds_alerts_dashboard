@@ -47,3 +47,27 @@ clients:
       - CA45
       - CA32
     notice: "Está visualizando un subconjunto de su flota. Contáctenos para más información."
+
+# =============================================================================
+# EXCLUDED UNITS (standing request of the client, independent of the filter above)
+# =============================================================================
+# A unit listed here is hidden from EVERY viewer of the dashboard, admins included:
+# every tab, selector, count, chart, report, export and direct link, for all dates
+# and all components. Applied once, where the dashboard reads the data
+# (src/data/unit_filter.py), so tabs added later are covered too.
+#
+# Nothing is deleted: pipeline outputs, Gold files and S3 copies keep the unit's
+# data, and code that is not a dashboard viewer (partitioners, schedulers, the
+# fleet-status build) still sees it. The alert e-mail is not affected by this
+# list (to be confirmed with the client).
+#
+# `enabled: false` above does NOT switch this section off. To remove an exclusion
+# delete the unit (or the client) from the list; the file is re-read when it
+# changes, no code change and no restart.
+#
+# Matching is by unit and by client: `BHD007` here matches the data's `BHD007`
+# (case, separators and zero padding ignored: `bhd-007` is the same unit) of the
+# ENEX client only; another client with a unit of that name is unaffected.
+excluded_units:
+  enex:
+    - BHD007

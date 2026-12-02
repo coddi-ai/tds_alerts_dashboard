@@ -369,3 +369,224 @@ def test_the_shipped_configuration_is_valid():
     assert [g.days for g in config.ordered_groups()] == [15, 30, 60]
     assert (config.proxima_pct, config.vencida_pct) == (80, 100)
     assert config.mapping
+
+
+# ---- a client's own rules: default group, component mapping, unit overrides ---------------------
+
+def _client_config(overrides=None, **clients):
+    return _config(
+        mapping={"camion": {"motor": "A", "transmision": "B", "mando final": "C"}, "pala": {"motor": "A"}},
+        clients=clients or {"acme": {"default_group": "B", "components": {"motor": "A", "transmision": "A"}}},
+        overrides=overrides or [])
+
+
+def _group(config, client, component, *, machine="camion", unit="U1", normalized=None):
+    return config.group_for(client, sf.normalize_name(machine), sf.normalize_name(normalized or component),
+                            unit, sf.normalize_name(component))
+
+
+def test_a_client_default_group_covers_every_component_without_a_rule():
+    config = _client_config()
+    assert _group(config, "acme", "reductor") == "B"                      # not mapped anywhere: the default
+    assert _group(config, "acme", "mando final", machine="pala") == "B"   # the default beats the global mapping...
+    assert _group(config, "other", "mando final") == "C"                  # ...for that client only
+    assert _group(config, "other", "reductor") is None                    # another client: not listed, not shown
+
+
+def test_a_client_mapping_is_independent_of_the_machine_type_and_beats_the_global_mapping():
+    config = _client_config()
+    for machine in ("camion", "pala", "dozer", "anything"):
+        assert _group(config, "acme", "motor", machine=machine) == "A"
+    assert _group(config, "acme", "transmision") == "A"                  # global mapping says B
+    assert _group(config, "other", "transmision") == "B"
+    assert _group(config, "ACME", "motor") == "A"                         # the client is matched ignoring case
+
+
+def test_a_client_mapping_matches_the_exact_component_name_only():
+    config = _client_config()
+    assert _group(config, "acme", "Transmisión ") == "A"                  # case, accents and spaces never separate names
+    for longer in ("transmision swing trasera", "transmision propel derecha", "transmision crowd", "motor de giro"):
+        assert _group(config, "acme", longer) == "B", longer             # no prefix or pattern matching
+
+
+def test_a_client_mapping_reads_the_components_own_name_not_the_coarser_normalized_one():
+    # ENEX's Gold folds every "transmision ..." into "transmision": only the component's own name tells them apart.
+    config = _client_config()
+    swing = config.group_for("acme", "camion", "transmision", "U1", "transmision swing trasera")
+    plain = config.group_for("acme", "camion", "transmision", "U1", "transmision")
+    assert (swing, plain) == ("B", "A")
+
+
+def test_the_precedence_from_the_unit_down_to_the_global_mapping():
+    config = _client_config(overrides=[
+        {"componentNormalized": "reductor", "group": "C"},
+        {"machineName": "camion", "componentNormalized": "reductor", "group": "A"},
+        {"client": "acme", "machineName": "camion", "componentNormalized": "reductor", "group": "B"},
+        {"client": "acme", "unitId": "U9", "componentNormalized": "reductor", "group": "C"},
+    ])
+    assert _group(config, "acme", "reductor", unit="U9") == "C"                          # client + unit + component
+    assert _group(config, "acme", "reductor", unit="U1") == "B"                          # client + machine + component
+    assert _group(config, "other", "reductor", unit="U1") == "A"                         # machine + component
+    assert _group(config, "other", "reductor", machine="pala") == "C"                    # component alone
+    assert _group(config, "other", "pesado", machine="pala") is None                     # nothing: not shown
+    # the client mapping sits between machine + component and component alone; the unit wins over it
+    config = _client_config(overrides=[
+        {"componentNormalized": "motor", "group": "C"},
+        {"machineName": "camion", "componentNormalized": "transmision", "group": "C"},
+        {"client": "acme", "unitId": "U9", "componentNormalized": "motor", "group": "B"},
+    ])
+    assert _group(config, "acme", "motor") == "A"                    # client mapping beats component alone (C)
+    assert _group(config, "acme", "transmision") == "C"              # machine + component beats the client mapping (A)
+    assert _group(config, "acme", "motor", unit="U9") == "B"         # the unit beats the client mapping
+    assert _group(config, "other", "motor", machine="pala") == "C"   # and the component override beats the global A
+
+
+def test_unit_ids_are_matched_in_their_normalized_form():
+    config = _client_config(overrides=[{"client": "acme", "unitId": "hlt-055", "componentNormalized": "motor", "group": "C"}])
+    for spelling in ("HLT_055", "hlt-055", " HLT 055 "):
+        assert config.group_for("acme", "camion", "motor", sf.normalize_unit_code(spelling) or "", "motor") == "C"
+    assert config.group_for("acme", "camion", "motor", "HLT_056", "motor") == "A"
+
+
+def test_a_group_override_can_carry_an_interval_too_and_a_unit_override_can_replace_one():
+    config = _client_config(overrides=[
+        {"client": "acme", "unitId": "U9", "componentNormalized": "motor", "group": "C", "hours": 700},
+        {"client": "acme", "unitId": "U8", "componentNormalized": "motor", "days": 10},
+    ])
+    assert config.interval_for("C", "acme", "camion", "motor", "U9") == (60, 700)
+    assert config.interval_for("A", "acme", "camion", "motor", "U8") == (10, None)
+    assert config.interval_for("A", "acme", "camion", "motor", "U1") == (15, None)
+
+
+@pytest.mark.parametrize("raw", [
+    {"clients": "acme"},
+    {"clients": {"acme": "B"}},
+    {"clients": {"acme": {"default_group": "Z"}}},
+    {"clients": {"acme": {"components": {"motor": "Z"}}}},
+    {"clients": {"acme": {"components": ["motor"]}}},
+    {"clients": {"acme": {"default": "B"}}},
+    {"overrides": [{"unitId": "U1", "componentNormalized": "motor", "group": "Z"}]},
+    {"overrides": [{"unitId": "U1", "group": "A"}]},                       # a group needs a component
+    {"overrides": [{"unitId": "U1", "componentNormalized": "motor"}]},     # and something to change
+])
+def test_a_malformed_client_rule_or_group_override_is_reported(raw):
+    with pytest.raises(sf.FrequencyConfigError):
+        _config(**raw)
+
+
+def _frame(*samples):
+    frame = pd.DataFrame(list(samples))
+    frame["daysSincePrevious"] = frame["daysSincePrevious"].astype("Int64")
+    return frame
+
+
+def test_a_client_default_lists_components_the_global_mapping_does_not_and_other_clients_do_not_get_them():
+    config = _client_config()
+    frame = _frame(_sample("U1", "reductor", _days_ago(10), machine="bomba"))
+    assert _rows([_sample("U1", "reductor", _days_ago(10), machine="bomba")], config).empty    # no client given: not shown
+    shown = sf.build_frequency_rows(frame, config, TODAY, client="acme")
+    assert list(shown["group"]) == ["B"] and list(shown["group_days"]) == [30]
+    assert sf.build_frequency_rows(frame, config, TODAY, client="other").empty
+
+
+def test_a_client_with_only_a_default_group_still_builds_rows_without_a_global_mapping():
+    config = _config(mapping={}, clients={"acme": {"default_group": "B"}})
+    rows = sf.build_frequency_rows(_frame(_sample("U1", "x", _days_ago(40), machine="bomba")), config, TODAY, client="acme")
+    assert list(rows["status"]) == [sf.SOLICITAR] and list(rows["group_days"]) == [30]
+
+
+def test_a_missing_component_a_client_maps_gets_the_clients_group_in_sin_muestra():
+    config = _client_config()
+    rows = sf.build_frequency_rows(
+        _frame(_sample("U1", "motor", _days_ago(5)), _sample("U1", "transmision", _days_ago(5)),
+               _sample("U2", "motor", _days_ago(5))), config, TODAY, client="acme")
+    missing = rows[rows["status"] == sf.SIN_MUESTRA].iloc[0]
+    assert (missing["unit_id"], missing["component"], missing["group"], missing["group_days"]) == ("U2", "transmision", "A", 15)
+
+
+# ---- ENEX, as shipped ------------------------------------------------------------------------------
+
+def _enex(rows):
+    """ENEX-like oil rows: (unit, machine, componentName, Gold's componentNameNormalized)."""
+    frame = _frame(*[_sample(unit, name, _days_ago(10), machine=machine, normalized=normalized)
+                     for unit, machine, name, normalized in rows])
+    return sf.build_frequency_rows(frame, sf.load_config(), TODAY, client="enex")
+
+
+def test_enex_components_resolve_to_the_groups_of_its_schedule():
+    rows = _enex([
+        ("D1", "dozer", "motor diesel", "motor diesel"), ("T1", "dump truck", "motor diesel", "motor diesel"),
+        ("D1", "dozer", "motor diesel delantero", "motor diesel delantero"),
+        ("D1", "dozer", "motor diesel trasero", "motor diesel trasero"),
+        ("D1", "dozer", "TRANSMISIÓN", "transmision"), ("D1", "dozer", "CONVERTIDOR", "convertidor"),
+        ("D1", "dozer", "SISTEMA HIDRÁULICO", "hidraulico"),
+        ("D1", "dozer", "MANDO FINAL DERECHO", "mando final"), ("D1", "dozer", "MANDO FINAL IZQUIERDO", "mando final"),
+        ("D1", "dozer", "DIFERENCIAL", "diferencial"),
+        ("D1", "dozer", "TRANSMISIÓN SWING TRASERA", "transmision"),       # Gold folds it into "transmision"
+        ("D1", "dozer", "TRANSMISION PROPEL DERECHA", "transmision"), ("D1", "dozer", "TRANSMISION CROWD", "transmision"),
+        ("24_CON_001", "conveyor - other", "REDUCTOR", "reductor"),          # a plant component
+        ("P1", "pump - other", "BOMBA NUEVA", "bomba nueva"),                # not in any list: the client default
+    ])
+    got = {(r["unit_id"], r["component"]): (r["group"], r["group_days"], r["group_hours"]) for _, r in rows.iterrows()}
+    for key in [("D1", "motor diesel"), ("T1", "motor diesel"), ("D1", "motor diesel delantero"),
+                ("D1", "motor diesel trasero"), ("D1", "TRANSMISIÓN"), ("D1", "CONVERTIDOR"), ("D1", "SISTEMA HIDRÁULICO")]:
+        assert got[key] == ("A", 15, 250), key
+    for key in [("D1", "MANDO FINAL DERECHO"), ("D1", "MANDO FINAL IZQUIERDO"), ("D1", "DIFERENCIAL"),
+                ("D1", "TRANSMISIÓN SWING TRASERA"), ("D1", "TRANSMISION PROPEL DERECHA"), ("D1", "TRANSMISION CROWD"),
+                ("24_CON_001", "REDUCTOR"), ("P1", "BOMBA NUEVA")]:
+        assert got[key] == ("B", 30, 500), key
+    assert set(rows["group"]) == {"A", "B"}                                   # the 60-day group is not used
+
+
+def test_the_hydraulic_system_of_hlt055_and_wdz007_is_30_days_and_the_others_250_hours():
+    rows = _enex([("HLT055", "dump truck", "SISTEMA HIDRÁULICO", "hidraulico"),
+                  ("WDZ007", "dozer", "SISTEMA HIDRÁULICO", "hidraulico"),
+                  ("HLT056", "dump truck", "SISTEMA HIDRÁULICO", "hidraulico"),
+                  ("WDZ008", "dozer", "SISTEMA HIDRÁULICO", "hidraulico"),
+                  ("HLT055", "dump truck", "MOTOR DIESEL", "motor diesel")])
+    by = {(r["unit_id"], r["component"]): r["group"] for _, r in rows.iterrows()}
+    assert by[("HLT055", "SISTEMA HIDRÁULICO")] == by[("WDZ007", "SISTEMA HIDRÁULICO")] == "B"
+    assert by[("HLT056", "SISTEMA HIDRÁULICO")] == by[("WDZ008", "SISTEMA HIDRÁULICO")] == "A"
+    assert by[("HLT055", "MOTOR DIESEL")] == "A"                              # only the hydraulic system is the exception
+    hlt = rows[(rows["unit_id"] == "HLT055") & (rows["component"] == "SISTEMA HIDRÁULICO")].iloc[0]
+    assert (hlt["group_days"], hlt["group_hours"]) == (30, 500)
+
+
+def test_emin_keeps_its_intervals():
+    rows = sf.build_frequency_rows(_frame(
+        _sample("E1", "motor", _days_ago(10), machine="camion"),
+        _sample("E1", "transmision", _days_ago(10), machine="camion"),
+        _sample("E1", "mando final", _days_ago(10), machine="camion"),
+        _sample("E1", "reductor", _days_ago(10), machine="camion")), sf.load_config(), TODAY, client="emin")
+    assert {r["component"]: (r["group"], r["group_days"]) for _, r in rows.iterrows()} == {
+        "motor": ("A", 15), "transmision": ("B", 30), "mando final": ("C", 60)}      # reductor: still not listed
+
+
+def test_editing_the_client_rules_in_the_file_changes_the_result_without_code(tmp_path):
+    import os
+
+    path = tmp_path / "freq.yaml"
+    path.write_text("groups:\n  A: {days: 15}\n  B: {days: 30}\nmapping: {}\n"
+                    "clients:\n  acme:\n    default_group: B\n", encoding="utf-8")
+    frame = _frame(_sample("U1", "reductor", _days_ago(20), machine="bomba"))
+    first = sf.build_frequency_rows(frame, sf.load_config(path), TODAY, client="acme")
+    assert list(first["status"]) == [sf.AL_DIA]                                # 20 of 30 days
+
+    path.write_text("groups:\n  A: {days: 15}\n  B: {days: 30}\nmapping: {}\n"
+                    "clients:\n  acme:\n    default_group: B\n    components:\n      reductor: A\n", encoding="utf-8")
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    second = sf.build_frequency_rows(frame, sf.load_config(path), TODAY, client="acme")
+    assert list(second["status"]) == [sf.SOLICITAR] and list(second["group_days"]) == [15]
+
+
+def test_the_shipped_enex_rules_are_the_ones_of_the_schedule():
+    config = sf.load_config()
+    rules = config.rules_for("ENEX")
+    assert rules.default_group == "B"
+    assert rules.components == {name: "A" for name in (
+        "motor diesel", "motor diesel delantero", "motor diesel trasero", "transmision", "convertidor",
+        "sistema hidraulico")}
+    assert sorted((o.unit, o.component, o.group) for o in config.overrides) == [
+        ("HLT055", "hidraulico", "B"), ("WDZ007", "hidraulico", "B")]
+    assert config.rules_for("emin") == sf.ClientRules()

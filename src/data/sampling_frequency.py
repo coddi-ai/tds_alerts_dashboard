@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -91,26 +91,53 @@ class Group:
 
 @dataclass(frozen=True)
 class Override:
-    """An interval that replaces the group's for the rows it matches. Each of `client`, `machine` and
-    `component` that is set must match (names compared like the mapping's: ignoring case and accents);
-    `days` and / or `hours` are the values it replaces."""
+    """An entry that replaces what the group (or the mapping) says for the rows it matches. Each of `client`,
+    `unit`, `machine` and `component` that is set must match (names compared like the mapping's: ignoring case
+    and accents; `unit` is a normalized unit code, see `normalize_unit_code`). It can:
+
+    * set the criticality `group` of the rows (it then always names a `component`), and / or
+    * replace the group's `days` and / or `hours`."""
 
     client: Optional[str] = None
     machine: Optional[str] = None
     component: Optional[str] = None
     days: Optional[int] = None
     hours: Optional[int] = None
+    unit: Optional[str] = None
+    group: Optional[str] = None
 
     @property
     def specificity(self) -> int:
-        """Client + machine + component beats machine + component, which beats component alone (and so on):
-        a bigger number is more specific. Component outweighs machine, machine outweighs client."""
-        return (1 if self.client else 0) + (2 if self.machine else 0) + (4 if self.component else 0)
+        """Client + unit + component beats client + machine + component, which beats machine + component, which
+        beats component alone (and so on): a bigger number is more specific. Unit outweighs component, component
+        outweighs machine, machine outweighs client."""
+        return ((1 if self.client else 0) + (2 if self.machine else 0) + (4 if self.component else 0)
+                + (8 if self.unit else 0))
 
-    def matches(self, client: Optional[str], machine_key: str, component_key: str) -> bool:
+    def matches(self, client: Optional[str], machine_key: str, component_key: str, unit_key: str = "") -> bool:
         return ((not self.client or normalize_name(client) == self.client)
+                and (not self.unit or unit_key == self.unit)
                 and (not self.machine or machine_key == self.machine)
                 and (not self.component or component_key == self.component))
+
+
+# What a client-level mapping weighs against the overrides above: it is "client + component".
+CLIENT_MAPPING_SPECIFICITY = 1 + 4
+
+
+@dataclass(frozen=True)
+class ClientRules:
+    """How one client's components are assigned to a group, whatever their machine type.
+
+    `components` maps the component's own name (`componentName`, normalized like every name here: case,
+    accents and repeated spaces ignored, nothing else: exact match only) to a group key; `default_group`
+    is the group of every component of the client that no other rule names."""
+
+    default_group: Optional[str] = None
+    components: Dict[str, str] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.default_group or self.components)
 
 
 @dataclass(frozen=True)
@@ -121,6 +148,40 @@ class FrequencyConfig:
     vencida_pct: float = DEFAULT_VENCIDA_PCT
     overrides: Tuple[Override, ...] = ()
     stale_hours: int = DEFAULT_STALE_HOURS   # hours data older than this (hours) is flagged as stale
+    clients: Dict[str, ClientRules] = field(default_factory=dict)   # normalized client -> its own rules
+
+    def rules_for(self, client: Optional[str]) -> ClientRules:
+        return self.clients.get(normalize_name(client), ClientRules())
+
+    def can_assign(self, client: Optional[str]) -> bool:
+        """Whether anything at all can give this client's components a group."""
+        return bool(self.mapping or self.rules_for(client) or any(o.group for o in self.overrides))
+
+    def group_for(self, client: Optional[str], machine_key: str, component_key: str, unit_key: str = "",
+                  name_key: Optional[str] = None) -> Optional[str]:
+        """The criticality group of one unit's component, or None when no rule gives it one (it is then not
+        listed in the panel). From the most specific rule to the least:
+
+        1. an override that sets a group and names the client + unit + component, 2. client + machine type +
+        component, 3. machine type + component, 4. the client's own mapping of the component (client +
+        component; an override with that specificity wins a tie), 5. an override on the component alone,
+        6. the client's default group, 7. the global `mapping` (machine type + component).
+
+        `component_key` is the normalized `componentNameNormalized` (what overrides and the global mapping use);
+        `name_key` is the normalized `componentName` (what the client mapping uses; it falls back to the former)."""
+        name_key = component_key if name_key is None else name_key
+        rules = self.rules_for(client)
+        best: Optional[Tuple[int, str]] = None
+        for override in self.overrides:
+            if override.group and override.matches(client, machine_key, component_key, unit_key):
+                if best is None or override.specificity >= best[0]:        # of equals, the last one listed wins
+                    best = (override.specificity, override.group)
+        mapped = rules.components.get(name_key)
+        if mapped and (best is None or best[0] < CLIENT_MAPPING_SPECIFICITY):
+            return mapped
+        if best is not None:
+            return best[1]
+        return rules.default_group or self.mapping.get((machine_key, component_key))
 
     def ordered_groups(self, basis: str = DAYS) -> List[Group]:
         """Groups from the shortest interval to the longest (ties by key), in the basis' own interval."""
@@ -140,12 +201,12 @@ class FrequencyConfig:
         return by_machine
 
     def interval_for(self, group_key: str, client: Optional[str] = None, machine_key: str = "",
-                     component_key: str = "") -> Tuple[int, Optional[int]]:
+                     component_key: str = "", unit_key: str = "") -> Tuple[int, Optional[int]]:
         """The `(days, hours)` of a row: its group's, replaced field by field by the most specific override
         that matches it and sets that field (a tie goes to the one listed last)."""
         group = self.groups[group_key]
         days, hours = group.days, group.hours
-        matching = sorted((o for o in self.overrides if o.matches(client, machine_key, component_key)),
+        matching = sorted((o for o in self.overrides if o.matches(client, machine_key, component_key, unit_key)),
                           key=lambda o: o.specificity)       # stable: of equals, the last one listed ends up last
         for override in matching:
             if override.days:
@@ -210,19 +271,50 @@ def parse_config(raw) -> FrequencyConfig:
     if not _is_interval(stale):
         raise FrequencyConfigError("'hours_data.stale_after_hours' debe ser un número entero positivo de horas")
     return FrequencyConfig(groups=groups, mapping=mapping, proxima_pct=proxima, vencida_pct=vencida,
-                           overrides=_parse_overrides(raw.get("overrides")), stale_hours=int(stale))
+                           overrides=_parse_overrides(raw.get("overrides"), groups), stale_hours=int(stale),
+                           clients=_parse_clients(raw.get("clients"), groups))
 
 
 def _is_interval(value) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and value > 0 and int(value) == value
 
 
-_OVERRIDE_KEYS = {"client", "machineName", "componentNormalized", "days", "hours"}
+def _parse_clients(raw, groups: Dict[str, Group]) -> Dict[str, ClientRules]:
+    """The optional `clients` block: per client, its `default_group` and its own `components` -> group mapping."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise FrequencyConfigError("'clients' debe asignar a cada cliente sus reglas")
+    parsed: Dict[str, ClientRules] = {}
+    for client, body in raw.items():
+        label = f"clients.{client}"
+        if not isinstance(body, dict):
+            raise FrequencyConfigError(f"{label} debe ser un mapa con 'default_group' y/o 'components'")
+        unknown = sorted(set(body) - {"default_group", "components"})
+        if unknown:
+            raise FrequencyConfigError(f"{label} tiene claves desconocidas: {unknown}; válidas: ['components', 'default_group']")
+        default = body.get("default_group")
+        if default is not None and str(default) not in groups:
+            raise FrequencyConfigError(f"{label}.default_group usa el grupo '{default}', que no existe")
+        components = body.get("components") or {}
+        if not isinstance(components, dict):
+            raise FrequencyConfigError(f"{label}.components debe asignar componentes a grupos")
+        mapped: Dict[str, str] = {}
+        for component, group in components.items():
+            if str(group) not in groups:
+                raise FrequencyConfigError(f"{label}.components '{component}' usa el grupo '{group}', que no existe")
+            mapped[normalize_name(component)] = str(group)
+        parsed[normalize_name(client)] = ClientRules(None if default is None else str(default), mapped)
+    return parsed
 
 
-def _parse_overrides(raw) -> Tuple[Override, ...]:
-    """The optional `overrides` list: each entry names who it applies to (`client`, `machineName`,
-    `componentNormalized`: at least one) and the `days` and / or `hours` that replace the group's."""
+_OVERRIDE_KEYS = {"client", "unitId", "machineName", "componentNormalized", "group", "days", "hours"}
+
+
+def _parse_overrides(raw, groups: Optional[Dict[str, Group]] = None) -> Tuple[Override, ...]:
+    """The optional `overrides` list: each entry names who it applies to (`client`, `unitId`, `machineName`,
+    `componentNormalized`: at least one) and what it changes: the criticality `group` (which needs a
+    `componentNormalized`) and / or the `days` and / or `hours` that replace the group's."""
     if raw is None:
         return ()
     if not isinstance(raw, list):
@@ -235,10 +327,15 @@ def _parse_overrides(raw) -> Tuple[Override, ...]:
         unknown = sorted(set(entry) - _OVERRIDE_KEYS)
         if unknown:
             raise FrequencyConfigError(f"{label} tiene claves desconocidas: {unknown}; válidas: {sorted(_OVERRIDE_KEYS)}")
-        if not any(entry.get(key) for key in ("client", "machineName", "componentNormalized")):
-            raise FrequencyConfigError(f"{label} necesita 'client', 'machineName' o 'componentNormalized'")
-        if entry.get("days") is None and entry.get("hours") is None:
-            raise FrequencyConfigError(f"{label} necesita 'days' y/o 'hours'")
+        if not any(entry.get(key) for key in ("client", "unitId", "machineName", "componentNormalized")):
+            raise FrequencyConfigError(f"{label} necesita 'client', 'unitId', 'machineName' o 'componentNormalized'")
+        if entry.get("group") is None and entry.get("days") is None and entry.get("hours") is None:
+            raise FrequencyConfigError(f"{label} necesita 'group', 'days' y/o 'hours'")
+        if entry.get("group") is not None:
+            if groups is not None and str(entry["group"]) not in groups:
+                raise FrequencyConfigError(f"{label} usa el grupo '{entry['group']}', que no existe")
+            if not entry.get("componentNormalized"):
+                raise FrequencyConfigError(f"{label}: un 'group' necesita 'componentNormalized'")
         for key in ("days", "hours"):
             if entry.get(key) is not None and not _is_interval(entry[key]):
                 raise FrequencyConfigError(f"{label}: '{key}' debe ser un entero positivo")
@@ -248,6 +345,8 @@ def _parse_overrides(raw) -> Tuple[Override, ...]:
             component=normalize_name(entry.get("componentNormalized")) or None,
             days=None if entry.get("days") is None else int(entry["days"]),
             hours=None if entry.get("hours") is None else int(entry["hours"]),
+            unit=normalize_unit_code(entry.get("unitId")),
+            group=None if entry.get("group") is None else str(entry["group"]),
         ))
     return tuple(parsed)
 
@@ -390,7 +489,7 @@ def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, toda
         raise ValueError(f"basis must be one of {BASES}, got {basis!r}")
     if basis == HOURS and hours is None:
         raise ValueError("the hours basis needs the sampling frequency file")
-    if classified is None or classified.empty or not config.mapping:
+    if classified is None or classified.empty or not config.can_assign(client):
         return _empty_rows()
     today = today or local_today()
     needed = {"unitId", "machineName", "componentName", "sampleDate"}
@@ -420,14 +519,19 @@ def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, toda
     pairs = _pairs_from_classified(df) if hours is None else _pairs_from_file(hours, units)
     pairs["machine_key"] = pairs["unit_id"].map(units["machine_key"])
     pairs["component_key"] = pairs["component_normalized"].map(normalize_name)
-    pairs["group"] = [config.mapping.get(pair) for pair in zip(pairs["machine_key"], pairs["component_key"])]
+    pairs["name_key"] = pairs["component"].map(normalize_name)          # the component's own name, for a client's mapping
+    pairs["unit_key"] = pairs["unit_id"].map(lambda value: normalize_unit_code(value) or "")
+    # The group of each pair: the client's and the unit's own rules first, the global mapping last (`group_for`).
+    pairs["group"] = [config.group_for(client, machine_key, component_key, unit_key, name_key)
+                      for machine_key, component_key, unit_key, name_key
+                      in zip(pairs["machine_key"], pairs["component_key"], pairs["unit_key"], pairs["name_key"])]
     sampled = pairs[pairs["group"].notna()].copy()
     today_ts = pd.Timestamp(today)
 
     # The interval of each row: its group's, or the most specific override's (in each basis).
-    resolved = [config.interval_for(group, client, machine_key, component_key)
-                for group, machine_key, component_key
-                in zip(sampled["group"], sampled["machine_key"], sampled["component_key"])]
+    resolved = [config.interval_for(group, client, machine_key, component_key, unit_key)
+                for group, machine_key, component_key, unit_key
+                in zip(sampled["group"], sampled["machine_key"], sampled["component_key"], sampled["unit_key"])]
     sampled["group_days"] = [days for days, _ in resolved]
     sampled["group_hours"] = [float("nan") if hours_interval is None else float(hours_interval)
                               for _, hours_interval in resolved]
@@ -461,10 +565,13 @@ def build_frequency_rows(classified: pd.DataFrame, config: FrequencyConfig, toda
     expected = config.components_by_machine()
     for unit_id, unit in units.iterrows():
         listed = expected.get(unit["machine_key"], {})
-        for component_key, group in listed.items():
+        unit_key = normalize_unit_code(unit_id) or ""
+        for component_key, mapped_group in listed.items():
             if component_key in unit_has.get(unit_id, set()) or component_key not in fleet_has.get(unit["machine_key"], set()):
                 continue
-            days, hours_interval = config.interval_for(group, client, unit["machine_key"], component_key)
+            # It has no name of its own: the normalized one stands in (like the `component` of the row below).
+            group = config.group_for(client, unit["machine_key"], component_key, unit_key) or mapped_group
+            days, hours_interval = config.interval_for(group, client, unit["machine_key"], component_key, unit_key)
             rows.append({
                 "unit_id": unit_id, "machine": unit["machine"], "site": unit["site"],
                 "component": component_key, "component_normalized": component_key,

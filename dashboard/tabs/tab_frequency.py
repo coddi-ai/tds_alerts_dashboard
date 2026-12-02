@@ -124,38 +124,36 @@ def create_frequency_tab() -> dbc.Container:
                     xs=12, md=6, lg=2, className="mb-2 ms-auto"),
         ], className="mb-3 p-3 bg-light rounded align-items-end"),
 
-        # Everything the filters drive sits under one spinner. It also watches the data store: the slow step is
-        # the data callback (freq-data), which finishes before the KPIs and the table are drawn, so a spinner
-        # on the table alone left the page looking frozen until that step was over.
+        # 1) the KPI tiles and the criteria card (they are redrawn from the data once it is there)
         dcc.Loading(
-            [
-            # KPI tiles (follow the filters)
-            html.Div(id="freq-kpis", className="mb-2"),
-
-            # Criterios de Criticidad
-            html.Div(id="freq-groups"),
-
-            # Estado de Muestreo por Unidad
-            dbc.Card([
-                dbc.CardHeader(dbc.Row([
-                    dbc.Col([
-                        html.H5(t("frequency.estado_de_muestreo"), className="fw-bold d-inline mb-0"),
-                        html.Span(id="freq-count-chip", className="ms-2"),
-                    ], md=5),
-                    dbc.Col(html.Span(id="freq-sort-note", className="oil-caption"), md=4),
-                    dbc.Col(_expand_all_button(), md=3, className="text-md-end"),
-                ], align="center")),
-                dbc.CardBody([
-                    html.Div(id=UNITS_ID),
-                    html.P(t("frequency.nota_al_pie"), id="freq-footnote", className="oil-footnote mb-0"),
-                ]),
-            ], className="shadow-sm mb-4"),
-            ],
-            type="circle", delay_show=250, parent_style={"minHeight": "260px"},
-            target_components={f"{TABLE}-data": "data", "freq-kpis": "children", "freq-groups": "children",
-                               UNITS_ID: "children"},
+            [html.Div(id="freq-kpis", className="mb-2"),           # KPI tiles (follow the filters)
+             html.Div(id="freq-groups")],                          # Criterios de Criticidad
+            type="circle", delay_show=250, parent_style={"minHeight": "160px"},
+            target_components={"freq-kpis": "children", "freq-groups": "children"},
         ),
 
+        # 2) Estado de Muestreo por Unidad: the wheel sits inside this card, over the list. The slow step is the
+        # data callback (freq-data), which finishes before the list is drawn, so the spinner must watch that store.
+        # Dash only follows components INSIDE a Loading: the stores sit in it (they draw nothing), which is what
+        # makes the wheel appear while the data is computed; with the store outside it never showed.
+        dbc.Card([
+            dbc.CardHeader(dbc.Row([
+                dbc.Col([
+                    html.H5(t("frequency.estado_de_muestreo"), className="fw-bold d-inline mb-0"),
+                    html.Span(id="freq-count-chip", className="ms-2"),
+                ], md=5),
+                dbc.Col(html.Span(id="freq-sort-note", className="oil-caption"), md=4),
+                dbc.Col(_expand_all_button(), md=3, className="text-md-end"),
+            ], align="center")),
+            dbc.CardBody([
+                dcc.Loading(
+                    [html.Div(id=UNITS_ID), *stores("freq")],
+                    type="circle", delay_show=250, parent_style={"minHeight": "260px"},
+                    target_components={f"{TABLE}-data": "data", UNITS_ID: "children"},
+                ),
+                html.P(t("frequency.nota_al_pie"), id="freq-footnote", className="oil-footnote mb-0"),
+            ]),
+        ], className="shadow-sm mb-4"),
+
         dcc.Store(id=MODE_STORE, data=sf.DAYS),
-        *stores("freq"),
     ], fluid=True)

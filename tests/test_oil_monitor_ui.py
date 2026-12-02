@@ -868,13 +868,25 @@ def test_component_tiles_leave_out_the_components_without_a_sample(frequency):
     assert captions == ["de 12 unidades"] + ["de 46 componentes"] * 3
 
 
-def test_criteria_card_lists_every_group(frequency):
+def test_criteria_card_lists_every_group_the_client_has_components_in(frequency, monkeypatch):
+    # this client only has motor (15 days) and transmisión (30 days): no component is assigned to the 60-day group
     data = frequency.build_frequency_data("cda", None, "camion", today=TODAY)
     rendered = text_of(frequency.render_criteria_card(data))
-    for expected in ("Criterios de Criticidad", "Cada 15 días", "Cada 30 días", "Cada 60 días", "de 40 vencidas",
+    for expected in ("Criterios de Criticidad", "Cada 15 días", "Cada 30 días", "de 40 vencidas",
                      "promedio histórico", "Motor", "Intervalo por componente; ajustable con el promedio histórico real "
                      "entre muestras."):
         assert expected in rendered
+    assert "Cada 60 días" not in rendered and [g["days"] for g in data["groups"]] == [15, 30]
+
+    # a mando final (60 days) in the client brings the group back
+    classified = pd.concat([_frequency_classified(), pd.DataFrame([_sample_row("U00", "mando final", 20)])],
+                           ignore_index=True)
+    monkeypatch.setattr(frequency, "load_oil_classified", lambda client: classified.copy())
+    data = frequency.build_frequency_data("cda", None, "camion", today=TODAY)
+    assert "Cada 60 días" in text_of(frequency.render_criteria_card(data))
+    # ...and a filter never hides a group the client has: only the motors, the 30 and 60-day blocks stay (empty)
+    only_motor = frequency.build_frequency_data("cda", None, "camion", component="motor", today=TODAY)
+    assert [g["days"] for g in only_motor["groups"]] == [15, 30, 60]
 
 
 def test_the_panel_layout_has_the_five_labelled_filters_the_expand_all_button_and_a_footnote():

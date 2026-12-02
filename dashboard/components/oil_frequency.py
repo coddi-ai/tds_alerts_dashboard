@@ -221,7 +221,10 @@ def build_frequency_data(client, site=None, fleet=None, component=None, group=No
             classified, config, today, client=client, hours=hours.frame if hours is not None else None, basis=basis)
         rows = sf.sort_rows(sf.filter_rows(all_rows, site, fleet, component, group, status))
         units = sf.summarize_units(rows, basis)
-        summaries = sf.group_summaries(rows, config, basis)
+        # A criticality group none of the client's components belongs to is not shown (ENEX has no 60-day group).
+        # "Assigned" is judged over all the client's components, not the filtered ones, so a filter never hides a group.
+        assigned = set(all_rows["group"].dropna())
+        summaries = [s for s in sf.group_summaries(rows, config, basis) if s.group.key in assigned or not assigned]
         return {
             "rev": new_revision(), "message": None if len(rows) else "frequency.sin_filas", "as_of": as_of,
             "mode": basis, "hours": overview, "keep_view": bool(keep_view), "today": today.isoformat(),

@@ -70,7 +70,7 @@ def test_different_units_never_share_a_key():
 
 def test_the_shipped_config_is_the_approved_list_and_the_approved_notice():
     parsed = unit_filter._parse(yaml.safe_load(REPO_CONFIG.read_text(encoding="utf-8")), "shipped")
-    assert set(parsed) == {"capstone"}
+    assert set(parsed) == {"capstone", "enex"}  # enex: exclusion only, see tests/test_unit_exclusion.py
     capstone = parsed["capstone"]
     assert list(capstone.units) == CAPSTONE_APPROVED  # CA90, CA82, CA88, CA50, CA53, CA81, CA83, CA86, CA45, CA32
     assert capstone.notice == CAPSTONE_NOTICE == "Está visualizando un subconjunto de su flota. Contáctenos para más información."

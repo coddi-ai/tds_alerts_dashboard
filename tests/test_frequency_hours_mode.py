@@ -511,10 +511,12 @@ def _config(overrides=None):
     })
 
 
-def test_each_group_holds_both_intervals_and_the_override_list_starts_empty():
+def test_each_group_holds_both_intervals_and_no_shipped_override_replaces_an_interval():
     config = sf.load_config()
     assert [(g.days, g.hours) for g in config.ordered_groups()] == [(15, 250), (30, 500), (60, 1000)]
-    assert config.overrides == () and config.has_hours and config.stale_hours == 48
+    # the shipped overrides only pick a group (ENEX's two hydraulic systems); none changes an interval
+    assert all(o.group and o.days is None and o.hours is None for o in config.overrides)
+    assert config.has_hours and config.stale_hours == 48
     assert [(g.key, g.hours) for g in config.ordered_groups("hours")] == [("A", 250), ("B", 500), ("C", 1000)]
 
 
@@ -581,7 +583,7 @@ def test_the_shipped_configuration_has_the_three_groups_in_both_units_and_valid_
     config = sf.load_config()
     assert config.groups["A"].hours == 250 and config.groups["B"].hours == 500 and config.groups["C"].hours == 1000
     raw = (ROOT / "config" / "sampling_frequency.yaml").read_text(encoding="utf-8")
-    assert "overrides: []" in raw and "stale_after_hours: 48" in raw
+    assert "stale_after_hours: 48" in raw
 
 
 # ---------------------------------------------------------------------------------------------

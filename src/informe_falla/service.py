@@ -423,7 +423,10 @@ def _marcar_avance(job_id: str) -> Avance:
 
 def _correr(job_id: str, request: dict, sistema_label: Optional[str]) -> None:
     try:
-        resultado = generar_informe(request, sistema_label=sistema_label, avance=_marcar_avance(job_id))
+        # Un hilo sin peticion no es "quien mira": se declara que el trabajo es del dashboard para que las
+        # unidades excluidas del cliente tampoco entren en las cifras de flota del informe.
+        with unit_filter.as_dashboard_job():
+            resultado = generar_informe(request, sistema_label=sistema_label, avance=_marcar_avance(job_id))
     except InformeError as exc:
         logger.warning(f"Informe preliminar {request['client']}/{request['unit']}: {exc.motivo} ({exc})")
         resultado = {"status": STATUS_ERROR, "reason": exc.motivo, "details": exc.datos}
