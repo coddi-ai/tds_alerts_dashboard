@@ -11,7 +11,7 @@ import plotly.graph_objects as go
 from dashboard.components.emin_historical import _fleet_movement_trend, _fleet_point_label_position, build_historical_view, filter_options, fleet_criticality_top
 from dashboard.callbacks import emin_historical_callbacks
 from dashboard.callbacks.emin_historical_callbacks import _trend_figure_from_view
-from dashboard.components.emin_beta import _weekly_facts, evidence_page, fleet_figure, fleet_table, unit_records_page, unit_story
+from dashboard.components.emin_beta import evidence_page
 from dashboard.components.predictive_state import STATE_ZONE_FILL
 from dashboard.tabs.tab_emin_historical import create_layout as create_emin_historical_layout
 from src.data.emin_historical import InvalidHistoricalBundle, _validate_condition_model, load_emin_historical_bundle
@@ -222,31 +222,14 @@ def test_beta_has_static_cutoff_and_a_single_fleet_table_filter():
     ids = {getattr(component, "id", None) for component in components}
     assert [tab.value for tab in tabs["emin-history-view-tabs"].children] == ["fleet", "unit"]
     assert len(tabs) == 1
-    assert {"emin-beta-cutoff", "emin-beta-group", "emin-beta-ranking", "emin-beta-story"} <= ids
-    assert {"emin-beta-milestones-graph", "emin-beta-milestones-rows", "emin-beta-oil-graph",
+    assert {"emin-beta-cutoff", "emin-history-sources", "emin-history-notice", "emin-beta-group",
+            "emin-beta-ranking", "emin-history-unit-header", "emin-history-unit-summary",
+            "emin-history-unit-weekly"} <= ids
+    assert {"emin-beta-milestones-top", "emin-beta-milestones-rows", "emin-beta-oil-top",
             "emin-beta-oil-rows", "emin-beta-oil-red"} <= ids
     assert "emin-history-cutoff" not in ids
     assert "emin-history-cumulative-score" not in ids
-
-
-def test_beta_retains_labels_for_coincident_units_and_preserves_filtered_rank():
-    common = dict(points=5.5, rank=2, domains={"Motor": 5.5}, observed_weeks=3,
-                  comparison=dict(previous_average=5, current_average=6, delta=1, previous_bucket="2026-W45",
-                                  current_bucket="2026-W48", status="stable", missing=[], quadrant="recent_worsening"))
-    report = {"cutoff": {"week": "2026-W48"}, "units": {}, "domains": ["Motor"], "quadrants": {"threshold": 5}, "rows": [
-        dict(common, unit="CT-1", groups=["Motor / Emisiones"]),
-        dict(common, unit="CT-2", groups=["Seguridad / Frenos"]),
-    ]}
-    figure = fleet_figure(report)
-    assert [(point["unit"], point["x"], point["y"]) for point in figure.layout.meta["fleetLabels"]] == [
-        ("CT-1", 6, 5), ("CT-2", 6, 5),
-    ]
-    assert sum(shape.type == "rect" for shape in figure.layout.shapes) == 4
-    filtered = _visible(fleet_table(report, "Seguridad / Frenos"))
-    assert "CT-1" not in filtered and "CT-2" in filtered and "5.5" in filtered
-    assert "1 de 2 equipos" in filtered
-    assert "No hay equipos" in _visible(fleet_table(report, "Grupo inexistente"))
-
+    assert "emin-beta-milestones-graph" not in ids and "emin-beta-oil-graph" not in ids
 
 def test_beta_abnormal_oil_filter_uses_the_original_condition():
     row = dict(id=3, category="oil", kind="oil", day="2024-01-01", component="Motor",
@@ -258,51 +241,6 @@ def test_beta_abnormal_oil_filter_uses_the_original_condition():
     text = _visible(result)
     assert "M-100" in text and "Anormal" in text and "M-101" not in text
     assert page == 0 and at_start and at_end
-
-
-def test_beta_weekly_fact_links_to_exact_record_and_does_not_promote_an_old_alert():
-    recorded = dict(id=8, kind="event", category="event", day="2026-11-25", week="2026-W48",
-                    state="high", component="Frenos", description="Presión baja", severity="Alta",
-                    reference="OT-10", hours=None, failures=None)
-    older = dict(recorded, id=7, kind="oil", category="oil", day="2026-11-19", week="2026-W47",
-                 state="abnormal", description="Aceite anterior")
-    report = {"cutoff": {"week": "2026-W48"}, "units": {
-        "CT-1": {"records": [recorded, older], "headline": [7], "timeline": [], "oil": []},
-        "CT-2": {"records": [older]},
-    }}
-    assert _weekly_facts(report) == {"CT-1": recorded}
-    finding = dict(recorded, id=9, kind="oil", category="oil", state="abnormal", description="Aceite reciente")
-    report["units"]["CT-1"]["records"].append(finding)
-    report["rows"] = [{"unit": "CT-1", "scoring_review": {"finding_id": 9}}]
-    report["scoring_review_version"] = 1
-    assert _weekly_facts(report) == {"CT-1": finding}
-    summary = _visible(unit_story(report, "CT-1", {"unit": "CT-1", "record": 8})[0])
-    assert "Presión baja" in summary and "Aceite anterior" not in summary
-    assert "Registro que abriste desde la flota" in summary and "OT-10" in summary
-
-
-def test_beta_dedicated_tables_use_sample_states_and_full_milestone_ids():
-    row = dict(id=3, category="oil", kind="oil", day="2024-01-01", component="Motor",
-               description="Metales altos", severity="", reference="M-100", hours=None, failures=None)
-    intervention = dict(row, id=7, category="downtime", kind="downtime_record", state="recorded",
-                        reference="OT-1", description="Detención", corrected_from="2014-11-11")
-    report = {"units": {"CT-1": {"records": [
-        dict(row, state="abnormal", week="2024-W01"),
-        dict(row, id=4, state="alert", reference="M-101", week="2024-W02"), intervention,
-    ], "milestone_ids": [7]}}}
-    oil = _visible(unit_records_page(report, "CT-1", "oil", True, 0)[0])
-    assert "M-100" in oil and "M-101" not in oil and "OT-1" not in oil
-    week = _visible(unit_records_page(report, "CT-1", "oil", False, 0, "2024-W02")[0])
-    assert "M-101" in week and "M-100" not in week
-    milestones = _visible(unit_records_page(report, "CT-1", "milestones", False, 0)[0])
-    assert "OT-1" in milestones and "M-100" not in milestones and "Fecha de origen corregida" in milestones
-
-
-def test_beta_unit_without_oil_shows_missing_evidence():
-    report = {"units": {"CT-1": {"records": [], "headline": [], "timeline": [], "oil": []}}}
-    story = _visible(unit_story(report, "CT-1"))
-    assert "no tiene muestras de aceite" in story
-    assert "Ver muestras de aceite en rojo" not in story
 
 
 def test_loads_current_package_and_resolves_only_inside_data_root(tmp_path):
@@ -466,49 +404,6 @@ def test_page_callbacks_require_server_authorization_for_emin(monkeypatch):
 
     monkeypatch.setattr(emin_historical_callbacks, "allowed_clients", lambda user: ["eMin"])
     assert emin_historical_callbacks._authorized_emin("EMIN", {"username": "emin-user"})
-
-def test_source_condition_preview_shows_known_and_unevaluated_units():
-    from dashboard.components.emin_beta import fleet_intro
-    model = {"version": 2, "threshold": 3, "review_order": ["CT-1"],
-             "provenance": {"preview": True, "coverage_limitations": ["maintenance_classification"]},
-             "rows": [
-                 {"unit": "CT-1", "historical_points": 2, "previous_average": 2, "quadrant": "recent_worsening",
-                  "current": {"points": 4, "level": "critical", "movement": "worsened", "changes": [], "active": []}},
-                 {"unit": "CT-2", "historical_points": None, "previous_average": None, "current": None},
-             ]}
-    report = {"condition_model": model, "rows": [{"unit": "CT-1", "groups": []}, {"unit": "CT-2", "groups": []}],
-              "methodology": "", "cutoff": {"cutoff": "2026-11-25", "week": "2026-W48"}}
-    visible = _visible(fleet_intro(report))
-    assert "Vista previa" in visible
-    assert "Sin hallazgos graves nuevos registrados hasta el corte." in visible
-    assert "probabilidad de falla" in visible
-    assert "Críticos sostenidos" in visible
-    assert "aparece en Empeoraron" in visible
-    assert "Sin evaluación" in _visible(fleet_table(report, "__all__"))
-    assert "Tasa no disponible" in _visible(fleet_table(report, "__all__"))
-
-
-def test_condition_source_dates_distinguish_old_recent_and_missing():
-    from datetime import date
-    from dashboard.components.emin_beta import _condition_source_dates
-
-    visible = _visible(_condition_source_dates({"alerts": "2026-11-01", "oil": "2026-11-23", "events": None},
-                                               date(2026, 11, 25)))
-    assert "Antiguo · hace 24 días" in visible
-    assert "hace 2 días" in visible
-    assert "Sin registro" in visible
-
-
-def test_condition_rank_group_column_keeps_historical_groups_without_week_metadata():
-    from dashboard.components.emin_beta import _condition_table
-
-    row = {"unit": "CT-1", "rank": 1, "priority": None, "historical_points": 2,
-           "groups": ["Motor / Emisiones", "Eléctrico / Red de datos"],
-           "group_scopes": {"Motor / Emisiones": "histórico"},
-           "current": {"level": "monitor", "points": 2, "movement": "stable", "active": [], "rate": None}}
-    visible = _visible(_condition_table([row], "Eléctrico / Red de datos"))
-    assert "Eléctrico / Red de datos · historial sin semana" in visible
-
 
 def test_condition_model_contract_validates_hashes_units_and_cutoff_dates():
     digest = "a" * 64

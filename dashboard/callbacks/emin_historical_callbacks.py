@@ -1,11 +1,15 @@
-"""Authorized EMIN Beta callbacks. Metrics and evidence classifications come from the package."""
+"""Authorized EMIN callbacks. Metrics and evidence classifications come from the package."""
 
 from dash import ClientsideFunction, Input, Output, State, callback, ctx
 import dash_bootstrap_components as dbc
 
 from dashboard.auth import allowed_clients
-from dashboard.components.emin_beta import (
-    _t, date_caption, evidence_page, fleet_intro, fleet_table, unit_record_weeks, unit_records_page, unit_story,
+from dashboard.components.emin_beta import evidence_page
+from dashboard.components.emin_fleet import fleet_position, fleet_ranking, fleet_summary
+from dashboard.components.emin_ui import data_notice, day_label, limitations_of, sources_pill
+from dashboard.components.emin_unit import (
+    evidence_support, evidence_top, oil_support, oil_top, unit_banner, unit_model_row, unit_summary, unit_week_options,
+    unit_weekly,
 )
 from src.data.emin_historical import InvalidHistoricalBundle, load_emin_historical_bundle
 from src.i18n import t
@@ -41,6 +45,12 @@ def _message(label):
     return dbc.Alert(label, color="light", class_name="mb-3")
 
 
+def cutoff_caption(report):
+    cutoff = report["cutoff"]
+    return t("emin_view.cutoff", day=day_label(cutoff["cutoff"]), start=day_label(report["start"]),
+             week=cutoff["week"])
+
+
 def register_emin_historical_callbacks(app):
     app.clientside_callback(
         ClientsideFunction(namespace="eminHistory", function_name="switchView"),
@@ -72,12 +82,33 @@ def register_emin_historical_callbacks(app):
             return None, None, _message(t("emin_history.package_invalid")), *empty_controls
         report = _scoped_report(bundle)
         if not report:
-            return None, None, _message(_t("pending")), *empty_controls
-        groups = [{"label": _t("all_groups"), "value": "__all__"},
+            return None, None, _message(t("emin_beta.pending")), *empty_controls
+        groups = [{"label": t("emin_beta.all_groups"), "value": "__all__"},
                   *[{"label": group, "value": group} for group in report["groups"]]]
         units = [{"label": unit, "value": unit} for unit in sorted(report["units"], key=str.casefold)]
-        return (date_caption(report), {"run": bundle.run}, fleet_intro(report),
+        return (cutoff_caption(report), {"run": bundle.run}, [fleet_summary(report), fleet_position(report)],
                 groups, "__all__", units, report["rows"][0]["unit"] if report["rows"] else None)
+
+    @callback(
+        Output("emin-history-sources", "children"),
+        Output("emin-history-notice", "children"),
+        Input("emin-beta-package", "data"),
+        Input("emin-history-view-tabs", "value"),
+        Input("emin-history-unit", "value"),
+        State("client-selector", "value"),
+        State("user-info-store", "data"),
+    )
+    def update_chrome(package, tab, unit, client, user_data):
+        """The Fuentes de Datos pill and the data notice follow the open tab (and, on Historial, the unit)."""
+        report = _get_report(client, user_data, package)
+        model = report.get("condition_model") if report else None
+        if not model:
+            return None, None
+        row = unit_model_row(report, unit) if tab == "unit" else None
+        dates = row["source_dates"] if row else model.get("source_dates")
+        limits = limitations_of(report)
+        return (sources_pill(dates, limits, report["cutoff"]["cutoff"]),
+                data_notice("unit" if tab == "unit" else "fleet", limits))
 
     @callback(
         Output("emin-beta-ranking", "children"),
@@ -88,27 +119,31 @@ def register_emin_historical_callbacks(app):
     )
     def update_ranking(group, package, client, user_data):
         report = _get_report(client, user_data, package)
-        return fleet_table(report, group) if report else _message(_t("pending"))
+        return fleet_ranking(report, group) if report else _message(t("emin_beta.pending"))
 
     @callback(
-        Output("emin-beta-story", "children"),
-        Output("emin-beta-milestones-graph", "children"),
-        Output("emin-beta-oil-graph", "children"),
+        Output("emin-history-unit-header", "children"),
+        Output("emin-history-unit-summary", "children"),
+        Output("emin-history-unit-weekly", "children"),
+        Output("emin-beta-milestones-top", "children"),
+        Output("emin-beta-oil-top", "children"),
         Input("emin-history-unit", "value"),
         Input("emin-history-view-tabs", "value"),
         Input("emin-beta-package", "data"),
-        Input("emin-beta-focused-record", "data"),
         State("client-selector", "value"),
         State("user-info-store", "data"),
     )
-    def update_story(unit, tab, package, focus, client, user_data):
+    def update_unit(unit, tab, package, client, user_data):
         if tab != "unit":
-            return None, None, None
+            return (None,) * 5
         report = _get_report(client, user_data, package)
-        return unit_story(report, unit, focus) if report else (_message(_t("pending")), None, None)
+        if not report:
+            return _message(t("emin_beta.pending")), None, None, None, None
+        return (unit_banner(report, unit), unit_summary(report, unit), unit_weekly(report, unit),
+                evidence_top(report, unit), oil_top(report, unit))
 
     for table in ("milestones", "oil"):
-        _register_unit_records_table(table)
+        _register_support_table(table)
 
     @callback(
         Output("emin-beta-records", "children"),
@@ -131,13 +166,14 @@ def register_emin_historical_callbacks(app):
             return None, 0, True, True
         report = _get_report(client, user_data, package)
         if not report:
-            return _message(_t("pending")), 0, True, True
+            return _message(t("emin_beta.pending")), 0, True, True
         direction = {"emin-beta-record-previous": -1, "emin-beta-record-next": 1}.get(ctx.triggered_id)
         requested = (page or 0) + direction if direction else 0
         return evidence_page(report, unit, category, query, requested)
 
 
-def _register_unit_records_table(table):
+def _register_support_table(table):
+    """One "Registros de apoyo" table (fallas/cambios/detenciones or aceite) with its week select and pager."""
     prefix = f"emin-beta-{table}"
     filters = [Input("emin-beta-oil-red", "value")] if table == "oil" else []
 
@@ -151,12 +187,12 @@ def _register_unit_records_table(table):
         Output(f"{prefix}-week-select", "options"),
         Output(f"{prefix}-week-select", "value"),
         Output(f"{prefix}-week-select", "disabled"),
+        Output(f"{prefix}-summary", "children"),
         Input("emin-history-unit", "value"),
         Input("emin-history-view-tabs", "value"),
         Input("emin-beta-package", "data"),
         Input(f"{prefix}-previous", "n_clicks"),
         Input(f"{prefix}-next", "n_clicks"),
-        Input(f"{prefix}-chart", "clickData", allow_optional=True),
         Input(f"{prefix}-week-select", "value"),
         *filters,
         State(f"{prefix}-week", "data"),
@@ -164,32 +200,32 @@ def _register_unit_records_table(table):
         State("client-selector", "value"),
         State("user-info-store", "data"),
     )
-    def update_table(unit, tab, package, previous, following, click, selected_week, *values):
+    def update_table(unit, tab, package, previous, following, selected_week, *values):
+        idle = (None, 0, True, True, None, None, [], "__all__", True, None)
         if tab != "unit":
-            return None, 0, True, True, None, None, [], "__all__", True
+            return idle
         selection, page, client, user_data = values[-4:]
         report = _get_report(client, user_data, package)
         if not report:
-            return None, 0, True, True, None, None, [], "__all__", True
+            return idle
         direction = {f"{prefix}-previous": -1, f"{prefix}-next": 1}.get(ctx.triggered_id)
         requested = (page or 0) + direction if direction else 0
         week = selection.get("week") if isinstance(selection, dict) and selection.get("unit") == unit else None
         if ctx.triggered_id in {"emin-history-unit", "emin-beta-package"}:
             week = None
         elif ctx.triggered_id == f"{prefix}-week-select":
-            week = selected_week
-        elif ctx.triggered_id == f"{prefix}-chart" and isinstance(click, dict):
-            points = click.get("points")
-            point = points[0].get("customdata") if isinstance(points, list) and points and isinstance(points[0], dict) else None
-            if isinstance(point, list) and point and point[-1] == unit and isinstance(point[0], str):
-                week = point[0]
-        weeks = unit_record_weeks(report, unit, table)
+            week = None if selected_week in (None, "__all__") else selected_week
+        weeks = unit_week_options(report, unit)
         if week not in {entry[0] for entry in weeks}:
             week = None
-        options = [{"label": _t("clear_chart_week"), "value": "__all__"}]
-        options.extend({"label": _t("table_week_option", week=iso, monday=monday), "value": iso}
+        options = [{"label": t("emin_beta.clear_chart_week"), "value": "__all__"}]
+        options.extend({"label": t("emin_beta.table_week_option", week=iso, monday=monday), "value": iso}
                        for iso, monday in weeks)
-        result = unit_records_page(report, unit, table, bool(values[0]) if filters else False, requested, week)
-        return (*result, {"unit": unit, "week": week} if week else None,
-                _t("selected_chart_week", week=week) if week else _t("choose_chart_week") if weeks else None,
-                options, week or "__all__", not weeks)
+        if table == "oil":
+            result = oil_support(report, unit, bool(values[0]), week, requested)
+        else:
+            result = evidence_support(report, unit, week, requested)
+        rows, page_number, at_start, at_end, summary = result
+        return (rows, page_number, at_start, at_end, {"unit": unit, "week": week} if week else None,
+                t("emin_beta.selected_chart_week", week=week) if week else t("emin_view.choose_week") if weeks else None,
+                options, week or "__all__", not weeks, summary and f" · {summary}")

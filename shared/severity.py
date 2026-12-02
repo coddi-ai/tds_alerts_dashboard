@@ -47,3 +47,35 @@ STATUS_TIER_BY_ESTADO = {"Normal": "normal", "Alerta": "anormal", "Anormal": "cr
 
 # The tinted component cells keep three tints, taken from the severity tiers.
 SEVERITY_TIER_BY_ESTADO = {"Normal": "bajo", "Alerta": "atencion", "Anormal": "alto"}
+
+
+# ── EMIN condition levels (Análisis Histórico de Flota) ──────────────────────────────────────────
+# The producer publishes a level per unit (clear / monitor / alert / critical). The four levels map
+# onto the shared tiers so a level has one colour and one word everywhere it appears. "clear"
+# (Sin hallazgos) is a known zero, not a severity: it takes the neutral tone, not a green one.
+# The Puntos de Riesgo bands (1-10 / 11-28 / 29+) are parameters of `classify_condition_level`,
+# passed in from the published model, never written into a view.
+NEUTRAL_TIER = {"bg": "#f1f5f9", "text": "#334155", "border": "#cbd5e1", "fill": "#94a3b8", "label": "Neutral"}
+
+CONDITION_LEVELS = ("critical", "alert", "monitor", "clear")  # worst first, the display order
+CONDITION_LEVEL_TIER = {"critical": "alto", "alert": "atencion", "monitor": "bajo", "clear": None}
+# The unit banner has three tiers: only Alerta and Crítico raise it above the quiet one.
+CONDITION_LEVEL_STATUS_TIER = {"critical": "critico", "alert": "anormal", "monitor": "normal", "clear": "normal"}
+
+
+def condition_level_tone(level):
+    """The chip/fill colours of a condition level; the neutral tone for 'clear' and for no level."""
+    tier = CONDITION_LEVEL_TIER.get(level)
+    return SEVERITY_TIERS[tier] if tier else NEUTRAL_TIER
+
+
+def classify_condition_level(points, alert_min, critical_min):
+    """Level of a Puntos de Riesgo value. `alert_min` / `critical_min` come from the published model
+    (11 and 29 in the pilot); ``None`` points mean the unit was not evaluated."""
+    if points is None:
+        return None
+    if points >= critical_min:
+        return "critical"
+    if points >= alert_min:
+        return "alert"
+    return "monitor" if points > 0 else "clear"

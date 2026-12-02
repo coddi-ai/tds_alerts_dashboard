@@ -40,7 +40,9 @@ class DataSource:
     `detail` the file or note behind it; both go to the hover text, the chip always shows the
     state's own word.
     `days_since_update` is shown as "Última actualización" and never changes the status;
-    ``None`` (not known) shows "—"."""
+    ``None`` (not known) shows "—".
+    `last_record` is the date of the source's last record, already formatted; when set it is shown
+    on its own line ("Último registro: ...") for pages that publish record dates."""
 
     key: str
     label: str
@@ -48,6 +50,7 @@ class DataSource:
     reason: Optional[str] = None
     detail: Optional[str] = None
     days_since_update: Optional[int] = None
+    last_record: Optional[str] = None
 
 
 def _status_of(source: DataSource) -> str:
@@ -94,6 +97,10 @@ def _entry(source: DataSource) -> html.Li:
                 t("data_sources_popover.last_update", value=_freshness_value(source.days_since_update)),
                 className="ds-source__updated",
             ),
+            html.Div(
+                t("data_sources_popover.last_record", value=source.last_record),
+                className="ds-source__updated",
+            ) if source.last_record else None,
         ],
         className="ds-source",
         **props,
