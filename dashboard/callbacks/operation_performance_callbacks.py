@@ -4,7 +4,7 @@ client -> weeks (latest selected) -> fleets -> the page (the week's figures and 
 Evidencia por unidad). Three selections tie the views together:
 
 - the unit under analysis (`opp-unit`, the one selector at the top left of the unit's view): chosen
-  there, or by clicking a unit on the fleet view's scatter or heat map, which also opens the unit's
+  there, or by clicking a unit on the fleet view's scatter or table, which also opens the unit's
   view. It redraws the unit's card, weeks, curve, ramp list and map, outlines it in the ramp boxes,
   and moves the fleet's ramp selection to the ramp where it loses most;
 - the fleet's ramp (`opp-ramp-select`, in the fleet view): chosen in its dropdown or by clicking the
@@ -172,20 +172,27 @@ def _clicked_unit(click, index: int = 0) -> Optional[str]:
         return None
     if isinstance(custom, (list, tuple)):
         return custom[index] if len(custom) > index else None
-    return custom     # a heat map cell carries the unit alone
+    return custom     # a figure whose customdata is the unit alone
 
 
 @callback(
     Output("opp-unit", "value"),
     Output("opp-view-tabs", "value"),
     Input("opp-fleet-graph", "clickData"),
+    Input({"type": "opp-fleet-unit", "unit": ALL}, "n_clicks"),
     State("opp-unit", "options"),
     prevent_initial_call=True,
 )
-def select_unit(click, options):
-    """A unit clicked on the fleet card (a cell of the heat map: its customdata; a bubble of the scatter:
-    customdata[0]) becomes the unit under analysis and its evidence opens."""
-    unit = _clicked_unit(click)
+def select_unit(click, _unit_clicks, options):
+    """A unit clicked on the fleet card (a bubble of the scatter: customdata[0]; a unit of the table: the
+    unit in its button's id) becomes the unit under analysis and its evidence opens."""
+    trigger = ctx.triggered_id
+    if isinstance(trigger, dict) and trigger.get("type") == "opp-fleet-unit":
+        if not (ctx.triggered and ctx.triggered[0].get("value")):     # the table redrawn, not a click
+            raise PreventUpdate
+        unit = trigger.get("unit")
+    else:
+        unit = _clicked_unit(click)
     if not unit or unit not in {o["value"] for o in options or []}:
         raise PreventUpdate
     return unit, "unidad"
@@ -362,43 +369,81 @@ def update_ramp(rampa_id, metric, unit, client, folder, fleet):
 
 
 # ------------------------------------------------------------------------------------------------
-# Fleet view: who goes to the bottom of the pit (heat map) or load against IV (scatter)
+# Fleet view: load against IV (scatter) or who goes to the bottom of the pit (table)
 # ------------------------------------------------------------------------------------------------
 
 HIDDEN = {"display": "none"}
-# The selectors each way of reading the fleet uses: (heat map columns, scatter x).
-FLEET_CONTROLS = {"mapa_calor": (True, False), "dispersion": (False, True)}
+# What each way of reading the fleet shows: (scatter x selector, "Más variables", graph, table).
+FLEET_PARTS = {"dispersion": (True, False, True, False), "tabla": (False, True, False, True)}
 
 
 @callback(
     Output("opp-fleet-graph", "figure"),
     Output("opp-fleet-how", "children"),
-    Output("opp-heatmap-extra-wrap", "style"),
     Output("opp-scatter-x-wrap", "style"),
+    Output("opp-fleet-more-wrap", "style"),
+    Output("opp-fleet-graph-wrap", "style"),
+    Output("opp-fleet-table", "style"),
     Input("opp-fleet-view", "value"),
-    Input("opp-heatmap-extra", "value"),
     Input("opp-scatter-x", "value"),
     *PAGE_STATE,
 )
-def update_fleet(view, extra, x, client, folder, fleet):
+def update_fleet(view, x, client, folder, fleet):
+    """The scatter is drawn here; the table comes with the page (and is redrawn by sort_fleet_table)."""
     data = week_data(client, folder, fleet)
     if data is None:
         raise PreventUpdate
     view = view if view in tab.FLEET_VIEWS else tab.FLEET_VIEWS[0]
     measured = data.measured_payload
-    stress = op.unit_stress(data.pasadas, data.camiones)
     if view == "dispersion":
+        stress = op.unit_stress(data.pasadas, data.camiones)
         xs = tab.scatter_x_options(data)
         x = x if x in xs else xs[0]
         figure = charts.stress_scatter_figure(stress, x, tab.SCATTER_Y, measured)
         how = t("opp.panel.scatter.how")
     else:
-        allowed = tab.heatmap_extra_options(stress, measured)
-        columns = tab.heatmap_default_columns(stress, measured) + [c for c in (extra or []) if c in allowed]
-        figure = charts.fleet_heatmap_figure(stress, columns, measured)
-        how = t("opp.panel.heatmap.how" if measured else "opp.panel.heatmap.how_nominal")
-    styles = [None if shown else HIDDEN for shown in FLEET_CONTROLS[view]]
+        figure = no_update
+        how = t("opp.panel.table.how" if measured else "opp.panel.table.how_nominal")
+    styles = [None if shown else HIDDEN for shown in FLEET_PARTS[view]]
     return (figure, how, *styles)
+
+
+@callback(
+    Output("opp-fleet-table", "children"),
+    Output("opp-fleet-sort", "data"),
+    Input({"type": "opp-fleet-sort", "col": ALL}, "n_clicks"),
+    State("opp-fleet-sort", "data"),
+    *PAGE_STATE,
+    prevent_initial_call=True,
+)
+def sort_fleet_table(_clicks, sort, client, folder, fleet):
+    """A header of the fleet table: sort by it (again: the other way round)."""
+    trigger = ctx.triggered_id
+    # Re-rendered headers arrive with a zero click count: not a click.
+    if not isinstance(trigger, dict) or not (ctx.triggered and ctx.triggered[0].get("value")):
+        raise PreventUpdate
+    data = week_data(client, folder, fleet)
+    if data is None:
+        raise PreventUpdate
+    sort = views.next_fleet_sort(sort, trigger.get("col"))
+    stress = op.unit_stress(data.pasadas, data.camiones)
+    table = views.fleet_table(stress, tab.fleet_table_columns(stress, data.measured_payload),
+                              tab.fleet_table_extra(stress, data.measured_payload), data.measured_payload, sort)
+    return table, sort
+
+
+@callback(
+    Output("opp-fleet-table", "className"),
+    Output("opp-fleet-more-label", "children"),
+    Output("opp-fleet-more", "aria-expanded"),
+    Input("opp-fleet-more", "n_clicks"),
+)
+def toggle_fleet_columns(clicks):
+    """"Más variables": the table's other figures appear behind the pinned ones (and hide again)."""
+    expanded = bool(clicks) and clicks % 2 == 1
+    return ("opp-ftable opp-ftable--expanded" if expanded else "opp-ftable",
+            t("opp.fleet.table.less" if expanded else "opp.fleet.table.more"),
+            "true" if expanded else "false")
 
 
 def _map_caption(segments) -> str:

@@ -585,14 +585,16 @@ def test_page_layout_has_its_filters_and_source_slot():
 
 
 FLEET_IDS = {
-    "opp-fleet-view", "opp-fleet-graph", "opp-fleet-how", "opp-heatmap-extra", "opp-heatmap-extra-wrap",
+    "opp-fleet-view", "opp-fleet-graph", "opp-fleet-graph-wrap", "opp-fleet-how", "opp-fleet-table",
+    "opp-fleet-sort", "opp-fleet-more", "opp-fleet-more-wrap", "opp-fleet-more-label",
     "opp-scatter-x", "opp-scatter-x-wrap", "opp-map", "opp-map-base", "opp-map-caption", "opp-ramp-select", "opp-ramp-metric", "opp-ramp-graph",
     "opp-ramp-caption",
 }
 # Off the page in this version (their figures stay in operation_performance_charts.py).
 HIDDEN_IDS = {"opp-ranking-graph", "opp-go-unit", "opp-decision-table", "opp-decision-filter", "opp-stress-graph",
               "opp-stress-view", "opp-curve-units", "opp-history-metric", "opp-unit-map-base", "opp-scatter-graph",
-              "opp-heatmap-graph", "opp-scatter-y", "opp-scatter-y-wrap"}
+              "opp-heatmap-graph", "opp-scatter-y", "opp-scatter-y-wrap", "opp-heatmap-extra",
+              "opp-heatmap-extra-wrap"}
 UNIT_IDS = {
     "opp-unit", "opp-unit-focus", "opp-curve-graph", "opp-curve-caption", "opp-history-graph",
     "opp-history-caption", "opp-unit-map", "opp-unit-map-color", "opp-unit-map-caption", "opp-unit-ramps",
@@ -708,14 +710,20 @@ def test_unit_callbacks(data_root):
 
     folder = "Week47Year2026"
     options = [{"value": u} for u in ("T1", "T2", "T3", "T4", "T5")]
-    # A unit clicked on the fleet card (a scatter bubble: customdata[0]; a heat map cell: its customdata)
-    # becomes the unit under analysis, and its evidence opens.
-    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, options) == ("T2", "unidad")
-    assert cb.select_unit({"points": [{"customdata": "T4"}]}, options) == ("T4", "unidad")
+    # A unit clicked on the fleet card (a scatter bubble: customdata[0]; a unit of the table: its
+    # button's id) becomes the unit under analysis, and its evidence opens.
+    _trigger("opp-fleet-graph.clickData", {})
+    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, [], options) == ("T2", "unidad")
+    assert cb.select_unit({"points": [{"customdata": "T4"}]}, [], options) == ("T4", "unidad")
     with pytest.raises(PreventUpdate):
-        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, options)
+        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, [], options)
     with pytest.raises(PreventUpdate):
-        cb.select_unit(None, options)
+        cb.select_unit(None, [], options)
+    _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 1)
+    assert cb.select_unit(None, [1], options) == ("T5", "unidad")
+    _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 0)
+    with pytest.raises(PreventUpdate):                                # the table redrawn is not a click
+        cb.select_unit(None, [0], options)
     assert cb.remember_view("unidad") == "unidad"
     assert cb.update_unit_focus("T2", CLIENT, folder, "all") is not None
     figure, caption = cb.update_curve("T4", CLIENT, folder, "all")
@@ -823,12 +831,17 @@ def test_unit_stretches(data_root, week47):
 
 
 
-@pytest.mark.parametrize("view, shown", [("mapa_calor", (True, False)), ("dispersion", (False, True))])
-def test_fleet_card_shows_the_selectors_its_view_uses(data_root, view, shown):
+@pytest.mark.parametrize("view, shown", [("dispersion", (True, False, True, False)),
+                                         ("tabla", (False, True, False, True))])
+def test_fleet_card_shows_what_its_view_uses(data_root, view, shown):
+    """(scatter x selector, "Más variables", graph, table) shown for each view."""
+    from dash import no_update
+
     from dashboard.callbacks import operation_performance_callbacks as cb
 
-    figure, how, *styles = cb.update_fleet(view, [], "km_rampa", CLIENT, "Week47Year2026", "all")
-    assert figure.data and how
+    figure, how, *styles = cb.update_fleet(view, "km_rampa", CLIENT, "Week47Year2026", "all")
+    assert how
+    assert (figure is no_update) == (view == "tabla")
     assert [style is None for style in styles] == list(shown)
 
 
@@ -837,22 +850,17 @@ def test_fleet_card_figures(data_root):
     from dashboard.components import operation_performance_charts as charts
 
     folder = "Week47Year2026"
-    figure = cb.update_fleet("dispersion", [], "km_rampa", CLIENT, folder, "all")[0]
+    figure = cb.update_fleet("dispersion", "km_rampa", CLIENT, folder, "all")[0]
     assert figure.layout.xaxis.title.text == charts.stress_label("km_rampa")
     # The vertical axis is always the IV against the curve, with the curve's 1,00 marked.
     assert figure.layout.yaxis.title.text == charts.stress_label("iv_p50")
     assert any(shape.y0 == 1.0 and shape.y1 == 1.0 for shape in figure.layout.shapes)
     # The fixture weighs every cycle, so the payload is offered; an unknown axis falls back to it.
-    figure = cb.update_fleet("dispersion", [], "nope", CLIENT, folder, "all")[0]
+    figure = cb.update_fleet("dispersion", "nope", CLIENT, folder, "all")[0]
     assert figure.layout.xaxis.title.text == charts.stress_label("carga_t")
-    # The columns read left to right: decision, load, IV, then the added ones (unknown ones dropped).
-    figure = cb.update_fleet("mapa_calor", ["viajes", "not-a-column"], None, CLIENT, folder, "all")[0]
-    assert list(figure.layout.xaxis.ticktext) == [
-        charts.t("opp.heatmap.decision"), charts._header(charts.stress_label("carga_t")),
-        charts._header(charts.stress_label("iv_rel_p50")), charts._header(charts.stress_label("viajes"))]
 
 
-def test_scatter_and_heatmap_without_payload_use_the_distance(week47):
+def test_scatter_and_table_without_payload_use_the_distance(week47):
     from dashboard.tabs import tab_operation_performance as tab
 
     nominal = op.filter_fleet(week47, None)
@@ -860,11 +868,11 @@ def test_scatter_and_heatmap_without_payload_use_the_distance(week47):
     assert not nominal.measured_payload
     assert tab.scatter_x_options(nominal) == ["km_rampa"]
     stress = op.unit_stress(nominal.pasadas, nominal.camiones)
-    assert tab.heatmap_default_columns(stress, False) == ["km_rampa", "iv_rel_p50"]
-    assert "km_rampa" not in tab.heatmap_extra_options(stress, False)
+    assert tab.fleet_table_columns(stress, False) == ["km_rampa", "iv_rel_p50"]
+    assert "km_rampa" not in tab.fleet_table_extra(stress, False)
     # Capstone's apparent mass (an estimate) is never the default load column.
     with_mass = stress.assign(carga_t=330.0)
-    assert tab.heatmap_default_columns(with_mass, False) == ["km_rampa", "iv_rel_p50"]
+    assert tab.fleet_table_columns(with_mass, False) == ["km_rampa", "iv_rel_p50"]
 
 
 def test_fleet_heatmap_puts_the_best_unit_on_top(week47):
@@ -891,7 +899,7 @@ def test_the_fleet_card_opens_on_the_scatter(week47):
 
     page = tab.build_page(week47, all_fleets=True)
     view = next(n for n in _walk(page) if getattr(n, "id", None) == "opp-fleet-view")
-    assert view.value == "dispersion" and [o["value"] for o in view.options] == ["dispersion", "mapa_calor"]
+    assert view.value == "dispersion" and [o["value"] for o in view.options] == ["dispersion", "tabla"]
     x = next(n for n in _walk(page) if getattr(n, "id", None) == "opp-scatter-x")
     assert type(x).__name__ == "Dropdown"
 
@@ -1080,9 +1088,9 @@ def test_service_is_registered_under_monitoring():
     assert service in KNOWN_SERVICE_IDS
     monitoring = next(s for s in reg.SERVICE_SECTIONS if s["section"] == "monitoring")
     assert monitoring["services"][-1] == service
-    assert reg.NAV_PATHS[service] == "/monitoring/operacion-rendimiento"
-    assert reg.resolve_service_id_for_pathname("monitoring/operacion-rendimiento") == service
-    assert reg.nav_id_for_pathname("/monitoring/operacion-rendimiento") == service
+    assert reg.NAV_PATHS[service] == "/monitoring/operation-and-performance"
+    assert reg.resolve_service_id_for_pathname("monitoring/operation-and-performance") == service
+    assert reg.nav_id_for_pathname("/monitoring/operation-and-performance") == service
     assert reg.SERVICE_LABELS[service] == "Operación y rendimiento"
 
 
@@ -1151,3 +1159,71 @@ def test_real_weeks_render_the_page(client, monkeypatch):
         bins = op.performance_by_load(fleet_data.pasadas, "carga_t", "iv_p50", unit)
         assert len(bins) == op.LOAD_BINS
         charts.load_performance_figure(bins, "carga_t", "iv_p50", unit, data.measured_payload).to_json()
+
+
+def _cells(row):
+    return [c for c in row.children]
+
+
+def test_fleet_table_pins_the_main_figures_and_hides_the_rest(week47):
+    """Like the oil monitor's matrix: unit, decision, load and relative IV pinned on the left; the other
+    figures behind "Más variables" (hidden by the wrapper's class), the best relative IV on top."""
+    from dashboard.components import operation_performance_views as views
+    from dashboard.tabs import tab_operation_performance as tab
+    from shared.severity import SEVERITY_TIERS
+
+    stress = op.unit_stress(week47.pasadas, week47.camiones)
+    fixed, extra = tab.fleet_table_columns(stress), tab.fleet_table_extra(stress)
+    assert fixed == ["carga_t", "iv_rel_p50"]
+    assert extra[:2] == ["iv_p50", "s_perdidos_viaje"] and "viajes" in extra and not set(fixed) & set(extra)
+    assert extra[-1] == "flota"                                   # two fleets in the fixture
+
+    table = views.fleet_table(stress, fixed, extra, True)
+    head = next(n for n in _walk(table) if type(n).__name__ == "Thead").children
+    classes = [th.className for th in head.children]
+    assert all("opp-ftable__sticky--" in c for c in classes[:4])
+    assert all("opp-ftable__extra" in c for c in classes[4:]) and len(classes) == 4 + len(extra)
+    sorts = [n.id["col"] for n in _walk(head) if isinstance(getattr(n, "id", None), dict)]
+    assert sorts == ["unidad", "decision", *fixed, *extra]
+    rows = next(n for n in _walk(table) if type(n).__name__ == "Tbody").children
+    units = [next(n for n in _walk(r) if isinstance(getattr(n, "id", None), dict)).id for r in rows]
+    assert units[0] == {"type": "opp-fleet-unit", "unit": "T1"} and units[-1]["unit"] == "T3"
+    assert len(rows) == len(stress) and all(len(_cells(r)) == 4 + len(extra) for r in rows)
+    # T3's relative IV (0,94) in the red of Revisar.
+    t3 = _cells(rows[-1])[3]
+    assert t3.children.style["color"] == SEVERITY_TIERS["alto"]["text"]
+
+
+def test_fleet_table_sorts_by_any_column(week47):
+    from dashboard.components import operation_performance_views as views
+
+    stress = op.unit_stress(week47.pasadas, week47.camiones)
+    assert views.next_fleet_sort(None, "viajes") == {"col": "viajes", "dir": "desc"}
+    assert views.next_fleet_sort({"col": "viajes", "dir": "desc"}, "viajes") == {"col": "viajes", "dir": "asc"}
+    assert views.next_fleet_sort({"col": "viajes", "dir": "desc"}, "unidad") == {"col": "unidad", "dir": "asc"}
+    by_trips = views.sort_fleet_rows(stress, {"col": "viajes", "dir": "desc"})
+    trips = by_trips["viajes"].dropna().tolist()
+    assert trips == sorted(trips, reverse=True)
+    by_decision = views.sort_fleet_rows(stress, {"col": "decision", "dir": "asc"})
+    order = [op.DECISIONS.index(d) for d in by_decision["decision"]]
+    assert order == sorted(order)
+    # An unknown column falls back to the best relative IV first.
+    fallback = views.sort_fleet_rows(stress, {"col": "nope", "dir": "asc"})
+    assert fallback["unidad"].iloc[0] == "T1"
+
+
+def test_fleet_table_callbacks(data_root):
+    from dash.exceptions import PreventUpdate
+
+    from dashboard.callbacks import operation_performance_callbacks as cb
+
+    _trigger('{"col":"viajes","type":"opp-fleet-sort"}.n_clicks', 1)
+    table, sort = cb.sort_fleet_table([1], None, CLIENT, "Week47Year2026", "all")
+    assert sort == {"col": "viajes", "dir": "desc"} and table is not None
+    _trigger('{"col":"viajes","type":"opp-fleet-sort"}.n_clicks', 0)
+    with pytest.raises(PreventUpdate):                            # headers redrawn, not a click
+        cb.sort_fleet_table([0], sort, CLIENT, "Week47Year2026", "all")
+    assert cb.toggle_fleet_columns(0)[0] == "opp-ftable"
+    expanded = cb.toggle_fleet_columns(1)
+    assert expanded[0] == "opp-ftable opp-ftable--expanded" and expanded[2] == "true"
+    assert cb.toggle_fleet_columns(2)[0] == "opp-ftable"

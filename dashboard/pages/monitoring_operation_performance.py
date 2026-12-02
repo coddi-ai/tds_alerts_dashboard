@@ -9,7 +9,7 @@ def layout(**kwargs):
 
 dash.register_page(
     __name__,
-    path="/monitoring/operacion-rendimiento",
+    path="/monitoring/operation-and-performance",
     title=page_title("page.title.monitoring_operation_performance"),
     layout=layout,
 )

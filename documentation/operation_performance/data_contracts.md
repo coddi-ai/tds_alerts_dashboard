@@ -1,6 +1,6 @@
 # Operación y rendimiento (OP-PE) · contrato de datos del dashboard
 
-Pestaña **Monitoreo > Operación y rendimiento** (`/monitoring/operacion-rendimiento`, servicio
+Pestaña **Monitoreo > Operación y rendimiento** (`/monitoring/operation-and-performance`, servicio
 `monitoring-operation-performance`). Compara cada camión de extracción contra **su curva del
 fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **conforme** y quién se
 **revisa**, y por qué. En pantalla el IV se llama **índice de velocidad**.
@@ -11,10 +11,14 @@ fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **
   color contra las semanas anteriores); una tarjeta a todo el ancho con un selector de vista: el
   **scatter carga vs IV contra la curva** (vista principal; eje horizontal en un desplegable: payload
   medio o distancia en rampa; eje vertical siempre el IV contra la curva, con 1,00 marcado) o el
-  **mapa de calor ¿Quién va a fondo de mina?** (una fila por unidad, mejor IV relativo arriba:
-  decisión, carga —payload medido; distancia en rampa sin payload— e IV relativo, que es el que
-  decide; el resto de las variables se agregan con un selector; sin zoom). Un clic en una unidad la
-  elige y abre su evidencia. Debajo, el
+  **tabla ¿Quién va a fondo de mina?** (como "Estado por Componente y Máquina" del monitor de aceite:
+  una fila por unidad, mejor IV relativo arriba, ordenable por cualquier columna; unidad, decisión,
+  carga —payload medido; distancia en rampa sin payload— e IV relativo, que es el que decide, quedan
+  fijas a la izquierda; el botón **Más variables** agrega el resto —IV contra la curva, pérdida por
+  viaje, variables de operación, índice de estrés y flota— y la tabla se desplaza a lo largo y a lo
+  ancho con el encabezado y las columnas fijas a la vista. IVs y pérdida por viaje en el tono de su
+  nivel (`kpi_level`); las demás contra la mediana de su flota: naranja ≥ +15 %, azul ≤ −15 %). Un
+  clic en una unidad la elige y abre su evidencia. Debajo, el
   **mapa de exigencia y desempeño** (trazado GPS real sobre imagen satelital: banda por
   pendiente de cada tramo + color por IV de la flota en la rampa) junto a la potencia en la rampa
   elegida (en el desplegable, en cualquiera de los mapas o en la ficha de la unidad).
@@ -122,7 +126,7 @@ un día aparece en dos semanas se queda la más nueva.
 - **Por unidad** (`unit_operation`, tabla de fondo de mina y ficha): viajes, km y horas subiendo
   cargado, carga de motor mediana en la población base (`carga_motor_pct_media`) y pérdida por viaje
   (s). Carga alta con IV bajo apunta al motor/propulsión; carga baja con IV bajo, a operación o derrateo.
-- **Estrés operacional** (`unit_stress`: scatter y mapa de calor de la pestaña Flota; las figuras de
+- **Estrés operacional** (`unit_stress`: scatter y tabla de la pestaña Flota; las figuras de
   desempeño según la carga y de ranking de una variable quedan fuera de la página). Por unidad, solo las
   señales que el cliente tiene: viajes, km en rampa (toda pasada), carga (payload medio por viaje en
   CDA; **`masa_aparente_t`** mediana de las subidas cargadas en Capstone, una estimación del pipeline

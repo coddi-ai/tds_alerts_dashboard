@@ -15,9 +15,12 @@ import numpy as np
 import pandas as pd
 from dash import dash_table, dcc, html
 
+from dashboard.components.oil_table import ASC, DESC, sortable_th
 from dashboard.components.oil_ui import NEUTRAL, kpi_tile, severity_chip
-from dashboard.components.operation_performance_charts import DEMAND_BANDS, MAX_CURVE_UNITS, demand_band, fmt
-from shared.severity import SEVERITY_TIERS
+from dashboard.components.operation_performance_charts import (
+    DEMAND_BANDS, MAX_CURVE_UNITS, STRESS_DECIMALS, demand_band, fmt, stress_label,
+)
+from shared.severity import SEVERITY_TIERS, STATUS_TIERS
 from src.data import operation_performance as op
 from src.i18n import t
 
@@ -444,4 +447,155 @@ def method_accordion(measured_payload: bool) -> dbc.Accordion:
     return dbc.Accordion(
         dbc.AccordionItem(html.Ul(items, className="opp-list mb-0"), title=t("opp.method.title"), item_id="method"),
         start_collapsed=True, className="mb-4 opp-method",
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# Fleet table: who goes to the bottom of the pit (like the oil monitor's "Estado por Componente y Máquina")
+# ------------------------------------------------------------------------------------------------
+
+FLEET_TABLE = "opp-fleet"            # prefix of the table's pattern ids (opp-fleet-sort, opp-fleet-unit)
+# Best relative IV first, like the decision; a header click sorts by its column.
+FLEET_TABLE_SORT = {"col": "iv_rel_p50", "dir": DESC}
+# Figures read against the fleet median: a tint from this far off it (15 %), orange above, blue below.
+VS_FLEET_BAND = 0.15
+MORE_TONE = {"bg": "#ffedd5", "text": "#9a3412", "border": "#fdba74"}
+LESS_TONE = {"bg": "#dbeafe", "text": "#1e40af", "border": "#93c5fd"}
+# Figures with a range of their own: a severity tint (op.kpi_level), not a comparison with the fleet.
+LEVELED = ("iv_rel_p50", "iv_p50", "s_perdidos_viaje")
+TEXT_COLUMNS = ("unidad", "decision", "flota")
+
+
+def next_fleet_sort(sort: Optional[dict], col: str) -> dict:
+    """A header click: the same column flips its direction; a new one starts A-Z for the unit, the
+    decision (Conforme first) and the fleet, and highest first for a figure."""
+    sort = sort or {}
+    if sort.get("col") == col:
+        return {"col": col, "dir": ASC if sort.get("dir") == DESC else DESC}
+    return {"col": col, "dir": ASC if col in TEXT_COLUMNS else DESC}
+
+
+def sort_fleet_rows(stress: pd.DataFrame, sort: Optional[dict]) -> pd.DataFrame:
+    """The units in the requested order; a unit without the value goes last either way, ties by unit."""
+    sort = sort or FLEET_TABLE_SORT
+    col, ascending = sort.get("col"), sort.get("dir") == ASC
+    if col not in stress.columns:
+        col, ascending = FLEET_TABLE_SORT["col"], False
+    if col == "decision":
+        key = stress["decision"].map({d: i for i, d in enumerate(op.DECISIONS)})
+    elif col in TEXT_COLUMNS:
+        key = stress[col].astype(str).str.casefold()
+    else:
+        key = pd.to_numeric(stress[col], errors="coerce")
+    df = stress.assign(_key=key, _unit=stress["unidad"].astype(str))
+    present = df[df["_key"].notna()].sort_values(["_key", "_unit"], ascending=[ascending, True], kind="stable")
+    missing = df[df["_key"].isna()].sort_values("_unit")
+    return pd.concat([present, missing]).drop(columns=["_key", "_unit"]).reset_index(drop=True)
+
+
+def _cell_classes(sticky: Optional[int]) -> str:
+    if sticky:
+        return f"oil-col-center opp-ftable__sticky opp-ftable__sticky--{sticky}"
+    return "oil-col-center opp-ftable__extra"
+
+
+# The decision cell is painted whole, like "Estado Máquina" in the oil matrix: Conforme quiet white,
+# Seguimiento the orange tier, Revisar the deep red one; "Sin datos suficientes" neutral.
+DECISION_SURFACE = {op.CONFORME: "normal", op.SEGUIMIENTO: "anormal", op.REVISAR: "critico"}
+
+
+def _decision_cell(decision) -> html.Td:
+    surface = DECISION_SURFACE.get(decision)
+    if surface is None:
+        cell = {"background": NEUTRAL["bg"], "color": NEUTRAL["text"]}
+        badge = {"background": "#ffffff", "color": NEUTRAL["text"]}
+    else:
+        tier = STATUS_TIERS[surface]
+        cell = {"background": tier["bg"], "color": tier["text"]}
+        badge = {"background": tier["badge_bg"], "color": tier["badge_text"]}
+    return html.Td(html.Span(decision or "—", className="kpi-chip opp-ftable__decision", style=badge),
+                   className=_cell_classes(2) + " opp-ftable__decision-cell", style=cell)
+
+
+def _fleet_cell(metric: str, row, medians: dict, sticky: Optional[int]) -> html.Td:
+    """One figure of a unit: IVs and the loss per trip in the tint of their level (green / amber / red);
+    the operation figures against the fleet median (orange more, blue less, plain about the same)."""
+    value = pd.to_numeric(row.get(metric), errors="coerce")
+    if pd.isna(value):
+        return html.Td(html.Span("—", className="oil-cell-empty"), className=_cell_classes(sticky))
+    text = fmt(value, STRESS_DECIMALS.get(metric, 2))
+    tone, title = None, None
+    median = medians.get((row.get("flota"), metric))
+    if metric in LEVELED:
+        reference = median if metric == "s_perdidos_viaje" else None
+        level = op.kpi_level(metric, value, reference)
+        tone = SEVERITY_TIERS[level] if level else None
+    elif metric == "indice_estres" or (median is not None and median > 0):
+        ratio = value if metric == "indice_estres" else value / median
+        title = f"{fmt(ratio, 2)}× {t('opp.stress.vs_fleet_median')}"
+        if ratio >= 1 + VS_FLEET_BAND:
+            tone = MORE_TONE
+        elif ratio <= 1 - VS_FLEET_BAND:
+            tone = LESS_TONE
+    style = {"background": tone["bg"], "color": tone["text"], "borderColor": tone["border"]} if tone else None
+    tone_class = " opp-ftable__value--toned" if tone else ""
+    return html.Td(html.Span(text, className="opp-ftable__value" + tone_class, style=style, title=title),
+                   className=_cell_classes(sticky))
+
+
+def fleet_table(stress: Optional[pd.DataFrame], fixed: list, extra: list, measured_payload: bool,
+                sort: Optional[dict] = None) -> html.Div:
+    """One row per unit: the unit (a click opens its evidence), its decision and the `fixed` figures
+    (load and relative IV) stay pinned on the left; the `extra` ones (shown with "Más variables")
+    scroll sideways behind them. The header stays on top while the rows scroll. Any column sorts."""
+    if stress is None or stress.empty:
+        return html.P(t("opp.empty.no_stress"), className="text-muted text-center py-4")
+    sort = sort or FLEET_TABLE_SORT
+    view = {"sort": sort}
+    df = sort_fleet_rows(stress, sort)
+    pinned = [m for m in fixed if m in df.columns]
+    shown_extra = [m for m in extra if m in df.columns]
+    medians = {}
+    for metric in [*pinned, *shown_extra]:
+        if metric == "flota":
+            continue
+        for fleet, value in pd.to_numeric(df[metric], errors="coerce").groupby(df["flota"]).median().items():
+            medians[(fleet, metric)] = value
+
+    def th(col, label, sticky=None):
+        cell = sortable_th(FLEET_TABLE, col, label, view, align="left" if col == "unidad" else "center")
+        place = f"opp-ftable__sticky opp-ftable__sticky--{sticky}" if sticky else "opp-ftable__extra"
+        cell.className = f"{cell.className} {place}"
+        return cell
+
+    def label(metric):
+        return t("opp.fleet.table.fleet") if metric == "flota" else stress_label(metric, measured_payload)
+
+    header = html.Tr([
+        th("unidad", t("opp.fleet.table.unit"), 1),
+        th("decision", t("opp.heatmap.decision"), 2),
+        *[th(m, label(m), 3 + i) for i, m in enumerate(pinned)],
+        *[th(m, label(m)) for m in shown_extra],
+    ])
+    body = []
+    for _, row in df.iterrows():
+        unit = row["unidad"]
+        cells = [
+            html.Th(html.Button(unit, id={"type": f"{FLEET_TABLE}-unit", "unit": unit}, className="oil-unit-btn",
+                                type="button", n_clicks=0, title=t("opp.fleet.table.open_unit", unit=unit)),
+                    scope="row", className="oil-col-left opp-ftable__sticky opp-ftable__sticky--1"),
+            _decision_cell(row["decision"]),
+            *[_fleet_cell(m, row, medians, 3 + i) for i, m in enumerate(pinned)],
+        ]
+        for metric in shown_extra:
+            if metric == "flota":
+                cells.append(html.Td(row["flota"], className=_cell_classes(None)))
+            else:
+                cells.append(_fleet_cell(metric, row, medians, None))
+        body.append(html.Tr(cells))
+    return html.Div(
+        html.Table([html.Thead(header), html.Tbody(body)],
+                   className=f"oil-table opp-ftable__table opp-ftable__table--pinned-{2 + len(pinned)}",
+                   **{"aria-label": t("opp.panel.heatmap.title")}),
+        className="opp-ftable__scroll", style={"maxHeight": f"{SCROLL_HEIGHT}px"},
     )

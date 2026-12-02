@@ -216,3 +216,42 @@
     flex: 1 1 240px;
     margin: 0;
 }
+
+/* ---- Fleet table: who goes to the bottom of the pit ------------------------------------------- */
+/* Built on the oil monitor's .oil-table (dark sticky header, sort buttons). Unit, decision, load and
+   IV stay pinned on the left; "Más variables" shows the rest, which scroll sideways behind them. */
+.opp-ftable__scroll { overflow: auto; border: 1px solid #e2e8f0; border-radius: 6px; }
+.opp-ftable__scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.opp-ftable__scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+.opp-ftable:not(.opp-ftable--expanded) .opp-ftable__extra { display: none; }
+.opp-ftable--expanded .opp-ftable__table { width: max-content; min-width: 100%; }
+.opp-ftable__table th.opp-ftable__extra { min-width: 120px; max-width: 160px; }
+
+.opp-ftable__sticky { position: sticky; z-index: 1; background: #fff; }
+.opp-ftable__table thead th.opp-ftable__sticky { z-index: 3; background: #343a40; }
+.opp-ftable__table thead th { z-index: 2; }
+.opp-ftable__sticky--1 { left: 0;     width: 96px;  min-width: 96px; }
+.opp-ftable__sticky--2 { left: 96px;  width: 132px; min-width: 132px; }
+.opp-ftable__sticky--3 { left: 228px; width: 128px; min-width: 128px; }
+.opp-ftable__sticky--4 { left: 356px; width: 128px; min-width: 128px; }
+/* A shadow under the last pinned column while the others scroll behind it. */
+.opp-ftable--expanded .opp-ftable__table--pinned-4 .opp-ftable__sticky--4,
+.opp-ftable--expanded .opp-ftable__table--pinned-3 .opp-ftable__sticky--3 {
+    box-shadow: inset -1px 0 0 #cbd5e1, 6px 0 6px -6px rgba(15, 23, 42, .35);
+}
+
+/* Like the oil matrix's component cells: the tint fills the whole cell. */
+.opp-ftable__value {
+    display: block;
+    width: 100%;
+    padding: 5px 10px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+.opp-ftable__value[title] { cursor: help; }
+/* The decision paints its whole cell (like "Estado Máquina"); the row hover must not wash it out. */
+.oil-table tbody tr:hover > .opp-ftable__decision-cell { filter: brightness(.97); }
+.opp-ftable__decision { font-weight: 700; }
+.opp-control--button { align-self: flex-end; }

@@ -28,8 +28,9 @@ canal correspondiente.
     de velocidad. Filtros de semana y flota y dos pestañas. **Flota**: indicadores operacionales de
     la semana (minutos perdidos, índice de velocidad de la flota, horas de motor a carga alta,
     distancia subida cargado; cada uno con color según cómo se compara con las semanas anteriores),
-    una tarjeta con selector entre el mapa de calor "¿Quién va a fondo de mina?" (decisión, carga e
-    índice por unidad) y el gráfico de carga contra índice de velocidad (al hacer clic en una unidad
+    una tarjeta con selector entre la tabla "¿Quién va a fondo de mina?" (unidad, decisión, carga e
+    índice fijos a la izquierda; el botón "Más variables" muestra el resto; se ordena con un clic en
+    el encabezado) y el gráfico de carga contra índice de velocidad (al hacer clic en una unidad
     se abre su evidencia), y el mapa satelital de exigencia y
     desempeño por rampa junto a la potencia por rampa. **Evidencia por unidad** (un selector de unidad
     arriba a la izquierda): ficha de la unidad (decisión, índices, viajes, carga de motor), semanas
