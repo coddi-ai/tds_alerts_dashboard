@@ -73,6 +73,7 @@ data/operation-performance/<cliente>/silver/WeekNNYearYYYY/calidad.parquet  cali
 | `frenos` | oro, **solo CDA** | camión y estado | `unidad` + `estado` | Temperatura de frenos |
 | `potencia` | oro, **solo Capstone** | camión y día | `unidad` + `dia` | Potencia sostenida del motor |
 | `escape` | oro, **solo Capstone** | camión y cilindro | `unidad` + `cilindro` | Escape por cilindro |
+| `verificacion` | oro, desde que existe la etapa | camión e hipótesis | `unidad` + `hipotesis` | Posibles causas (Evidencia por unidad) |
 | `tramos` | **plata** | tramo de 100 m de una secuencia | `pasada_id` + `tramo` | Mapa: trazado real y pendiente por tramo |
 | `calidad` | **plata** | camión y día | `unidad` + `dia` | Calidad de datos (fuera de la página) |
 
@@ -82,6 +83,75 @@ Relaciones: `pasadas_eval.unidad → camiones.unidad`; `pasadas_eval.rampa_id �
 (estable entre semanas; `S…` subida, `B…` bajada); `pasadas_eval.modelo → curvas.modelo` con
 `tipo == "propulsión"`. `camion_dia` no trae la semana: se agrega desde el nombre de la carpeta, y si
 un día aparece en dos semanas se queda la más nueva.
+
+### Posibles causas (`verificacion`)
+
+La escribe la etapa `verificacion/` de OP-PE (spec: `OP-PE/docs/verificacion_causas.md`; causas:
+[causas_perdida_rendimiento.md](causas_perdida_rendimiento.md)). Trae un veredicto por camión e
+hipótesis: Confirmada, Apoyada, No descartable, Dato malo, Parcial, Descartada o Sin datos. Una semana
+procesada antes de la etapa no la tiene, y la tarjeta lo dice.
+
+El dashboard no recalcula nada; solo elige qué mostrar (`unit_causes`):
+
+- La tabla lista Confirmada, Apoyada, No descartable y Dato malo, de la más fuerte a la más débil.
+  Parcial, Descartada y Sin datos solo se cuentan bajo la tabla.
+- "No descartable" se lista solo si trae un hallazgo propio: telemetría o aceite distinto de "—" y de
+  "normal contra la flota". Sin eso es la advertencia fija de Capstone (no hay pesaje), que el
+  pipeline pone a todos los camiones y no dice nada de la unidad.
+- Sobre la tabla va una fila con los camiones de la semana que tienen alguna causa posible, teñidos
+  por su veredicto más fuerte. Un clic abre la evidencia de ese camión.
+
+Al pinchar una fila, la tarjeta se gira y muestra la evidencia de esa causa
+(`src/data/operation_performance_evidence.py`). La evidencia también la publica OP-PE en gold, junto a
+los veredictos (`verificacion/evidencia.py`; spec §7 de `OP-PE/docs/verificacion_causas.md`). El
+dashboard no recalcula nada: dibuja las mismas series con que se decidió el veredicto.
+
+Se publica aparte, y no se calcula desde la telemetría que ya tiene el dashboard, por tres razones:
+
+- Los umbrales de rendimiento (p10/p90 de la flota y 3 % de su mediana, en una condición de operación)
+  no son los límites de alerta de telemetría.
+- Las condiciones y las señales derivadas viven en un solo lugar, OP-PE.
+- Cada fila dice de qué archivo salió.
+
+| Tabla (oro, por semana) | Grano | Lo que dibuja |
+|---|---|---|
+| `verificacion_senales` | unidad × hipótesis × señal | Título de cada fila: percentil y r con el IV. La mediana de la semana (`valor_unidad`) y el umbral que la decide (`umbral_pct`, `umbral_desvio`), con su `grupo` y `condicion` |
+| `evidencia_senales` | unidad × señal × día de la ventana | La serie diaria de la unidad (`valor`, `n`, `cuenta`), la banda `flota_p10`…`flota_p90` del resto de su flota (`flota_n` camiones), la referencia del payload (`referencia`) y el archivo de origen (`fuente`). El IV diario viaja como una señal más (`senal == "iv_rel_p50"`; `n` = subidas) |
+| `verificacion_aceite` | unidad × hipótesis × elemento | Percentil, mediana de la flota y límites que cuentan |
+| `evidencia_aceite` | unidad × elemento × muestra | Valor de cada muestra, el límite superado (`nivel_limite`, `valor_limite`, `sentido`) y si cuenta para la semana (`cuenta`: Condenatorio o Crítico, en el sentido de la causa, dentro de los 60 días) |
+| `escape` | unidad × cilindro | Termocuplas (ya existía) |
+| `verificacion_fuentes.json` | semana | Versión de las reglas, ventanas, condiciones de cada grupo y la lista de archivos leídos, con tamaño y fecha. El respaldo la copia en `manifest.json`, sección `verificacion` |
+
+Lectura:
+
+- `evidencia_senales` y `evidencia_aceite` vienen ordenadas por unidad, con un *row group* por unidad.
+- Un clic lee solo la unidad y las señales de la causa: `pd.read_parquet(..., filters=[("unidad", "==", u), ("senal", "in", [...])])`. Pesa unos 0,2–0,7 MB por semana y responde en menos de 1 s.
+- Una semana procesada antes de que existiera la evidencia sigue mostrando el veredicto, con un aviso.
+
+Cómo se dibuja:
+
+- La ventana es la semana evaluada y las 3 anteriores, y la semana va sombreada.
+- Sobre la semana se dibujan:
+  - la mediana semanal de la unidad;
+  - el umbral del veredicto, en rojo discontinuo. Como deben cumplirse el percentil y el 3 %, el umbral es la línea más exigente: la menor si la anomalía es baja y la mayor si es alta.
+- Los días que no cuentan van con punto hueco (payload sin carga). En rojo, las lecturas de payload imposibles (bajo el 75 % de la flota).
+- La banda de la flota solo existe los días con al menos 3 camiones más.
+- En aceite:
+  - las muestras que cuentan van en rojo y las fuera de límite que no cuentan, en ámbar;
+  - van sombreados los 60 días previos a la semana.
+- Los textos son para el usuario, que no tiene acceso a la data:
+  - nada de nombres de archivos, columnas ni versiones de reglas;
+  - el percentil se dice en palabras: "entre los más bajos de su flota" (p ≤ 10), "entre los más altos" (p ≥ 90) o "dentro de lo habitual";
+  - la correlación con el IV también: "empeora en los días lentos" si r ≥ 0,3 con al menos 8 días, y si no, "no sigue a los días lentos";
+  - la condición de medición va en una frase según `grupo`, por ejemplo "Medido con el camión cargado y acelerando a fondo".
+- `condicion`, `fuente` y la versión de las reglas se quedan en los datos (`CauseEvidence.sources`, `rules_version`) para trazabilidad, pero no se muestran.
+
+Consistencia:
+
+- OP-PE la comprueba al generar. Las 10 semanas actuales (CDA S25–S29, Capstone S43–S47) cuadran:
+  - mediana semanal de la evidencia = `valor_unidad` en 2.451 de 2.451 valores;
+  - suma de `cuenta` = `n_fuera_limite` en 1.261 de 1.261.
+- En el dashboard, `test_real_evidence_matches_the_verdict_and_draws` repite la primera comprobación con la data local y arma la vista de cada causa.
 
 ## Reglas que aplica el dashboard
 

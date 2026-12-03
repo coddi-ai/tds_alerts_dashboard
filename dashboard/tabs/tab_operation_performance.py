@@ -13,8 +13,9 @@ pit and which ones are reviewed, and why. Two views:
            click on a unit in either opens its evidence;
         3. the map, demand and performance in one figure: the real GPS path of the busiest climb
            ramps over satellite imagery, a band as steep as each 100 m (wider and darker = more
-           demanding) under the path colored by the fleet's IV on that ramp (a click selects the
-           ramp), next to the power of every truck on the selected ramp.
+           demanding) under the path colored by the fleet's IV on that ramp or by its speed on each
+           100 m (chosen in a dropdown; a click selects the ramp), next to one box per truck on the
+           selected ramp: power on the grade, speed or IV (chosen in a dropdown).
 
     Evidencia por unidad (why a unit got its decision)
         the unit's card (decision, IVs, what it operated, probable cause, worst ramps), its weeks
@@ -200,11 +201,17 @@ def _base_control(control_id: str) -> html.Div:
 
 
 def _map_card() -> dbc.Card:
+    # What the path shows on top of the demand band: the fleet's IV on each ramp, or its speed on each
+    # 100 m (at what speed each climb is climbed). Choosing "Velocidad" in the ramp boxes switches it too.
+    color = views.control(t("opp.map.color"), dcc.Dropdown(
+        id="opp-map-color", value=charts.MAP_COLORS[0], clearable=False, searchable=False,
+        options=[{"label": t(f"opp.map.color.{c}"), "value": c} for c in charts.MAP_COLORS]),
+        "opp-map-color", width=230)
     return views.panel_card(
         t("opp.panel.map.title"), t("opp.panel.map.question"),
-        views.graph("opp-map"), controls=[_base_control("opp-map-base")],
+        views.graph("opp-map"), controls=[color, _base_control("opp-map-base")],
         caption=html.Span(id="opp-map-caption"),
-        how_to_read=t("opp.panel.map.how"), icon="fa-map-location-dot", panel_id="opp-map-card",
+        how_to_read=html.Span(id="opp-map-how"), icon="fa-map-location-dot", panel_id="opp-map-card",
     )
 
 
@@ -220,15 +227,16 @@ def _ramp_card(data: op.WeekData, unit: str | None) -> dbc.Card:
             id="opp-ramp-select", clearable=False, value=initial,
             options=[{"label": t("opp.control.ramp_option", rampa=r["rampa_id"], nombre=r["nombre"], n=r["pasadas"]),
                       "value": r["rampa_id"]} for r in ramps]), "opp-ramp-select", width=300),
-        views.control(t("opp.control.metric"), dbc.RadioItems(
-            id="opp-ramp-metric", value="hp_pendiente", inline=True,
-            options=[{"label": t("opp.metric.hp_pendiente"), "value": "hp_pendiente"},
-                     {"label": t("opp.metric.iv"), "value": "iv"}]), "opp-ramp-metric"),
+        # Power on the grade, speed on the ramp or speed against the curve: one box per truck.
+        views.control(t("opp.control.metric"), dcc.Dropdown(
+            id="opp-ramp-metric", value=charts.RAMP_METRICS[0], clearable=False, searchable=False,
+            options=[{"label": t(f"opp.metric.{m}"), "value": m} for m in charts.RAMP_METRICS]),
+            "opp-ramp-metric", width=260),
     ]
     return views.panel_card(
         t("opp.panel.ramp.title"), t("opp.panel.ramp.question"),
         views.graph("opp-ramp-graph", scroll="x"), controls=controls, caption=html.Span(id="opp-ramp-caption"),
-        how_to_read=t("opp.panel.ramp.how"), icon="fa-mountain",
+        how_to_read=html.Span(id="opp-ramp-how"), icon="fa-mountain",
     )
 
 
@@ -240,10 +248,12 @@ EVIDENCE_HEIGHT = 460       # the weeks and the curve share a row at this height
 
 
 def _unit_view(data: op.WeekData, unit: Optional[str]) -> list:
-    # Top to bottom: the unit (its one selector, top left, and its figures); its weeks next to its
-    # climbs over the curve; then its ramps, most demanding first, next to the map of the unit on them.
+    # Top to bottom: the unit (its one selector, top left, and its figures); its possible causes; its
+    # weeks next to its climbs over the curve; then its ramps, most demanding first, next to the map of
+    # the unit on them.
     return [
         _focus_card(data, unit),
+        _causes_card(data, unit),
         dbc.Row([
             dbc.Col(_history_card(), xs=12, xl=6),
             dbc.Col(_curve_card(data), xs=12, xl=6),
@@ -265,6 +275,23 @@ def _focus_card(data: op.WeekData, unit: Optional[str]) -> dbc.Card:
                  className="opp-focus-card__top"),
         html.Div(views.unit_focus(data, unit), id="opp-unit-focus", className="mt-3"),
     ]), className="shadow-sm mb-4 opp-panel opp-focus-card")
+
+
+def _causes_card(data: op.WeekData, unit: Optional[str]) -> dbc.Card:
+    # Two faces: the table (rendered with the page's unit; update_unit_causes redraws it when the unit
+    # changes) and, when a row is clicked, the card turns to that cause's evidence (show_cause).
+    back = html.Div([
+        html.Button([html.I(className="fas fa-arrow-left me-2", **{"aria-hidden": "true"}), t("opp.cause_detail.back")],
+                    id="opp-cause-back-btn", type="button", n_clicks=0, className="btn btn-outline-secondary btn-sm mb-3"),
+        dcc.Loading(html.Div(id="opp-cause-detail"), type="circle", delay_show=250),
+    ], className="opp-flip__face opp-flip__back")
+    front = html.Div(views.unit_causes(data, unit), id="opp-unit-causes", className="opp-flip__face opp-flip__front")
+    return views.panel_card(
+        t("opp.panel.unit_causes.title"), t("opp.panel.unit_causes.question"),
+        html.Div([dcc.Store(id="opp-cause-selected", storage_type="memory", data=None),
+                  html.Div([front, back], id="opp-causes-flip", className="opp-flip")]),
+        how_to_read=t("opp.panel.unit_causes.how"), icon="fa-stethoscope", panel_id="opp-unit-causes-card",
+    )
 
 
 def _curve_card(data: op.WeekData) -> dbc.Card:

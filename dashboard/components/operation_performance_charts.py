@@ -363,6 +363,12 @@ def curve_figure(pasadas: Optional[pd.DataFrame], curvas: Optional[pd.DataFrame]
                   yaxis={"type": "log", "tickvals": FORCE_TICKS, "ticktext": [fmt(v, 0) for v in FORCE_TICKS]})
 
 
+# Metrics of the ramp boxes (one value per loaded full-throttle climb): the power the truck put on the
+# grade, its mean speed on the ramp and its speed against the manufacturer curve; decimals shown.
+BOX_DECIMALS = {"hp_pendiente": 0, "v_kmh": 1, "iv": 3}
+RAMP_METRICS = tuple(BOX_DECIMALS)
+
+
 def ramp_box_figure(climbs: pd.DataFrame, camiones: Optional[pd.DataFrame], metric: str = "hp_pendiente",
                     selected: Optional[str] = None, height: int = 460) -> go.Figure:
     """One box per truck on a ramp (natural unit order), colored by the truck's decision; fleet median marked.
@@ -376,7 +382,8 @@ def ramp_box_figure(climbs: pd.DataFrame, camiones: Optional[pd.DataFrame], metr
     df = climbs.assign(decision=climbs["unidad"].map(decisions).fillna(op.SIN_DATOS))
     units = op.sort_units(df["unidad"].unique())
     label = t(f"opp.metric.{metric}")
-    value_format = ":,.0f" if metric == "hp_pendiente" else ":.3f"
+    decimals = BOX_DECIMALS.get(metric, 3)
+    value_format = f":,.{decimals}f"
     fig = go.Figure()
     rest = df[df["unidad"] != selected]
     for decision in _present_decisions(rest["decision"]):
@@ -397,7 +404,7 @@ def ramp_box_figure(climbs: pd.DataFrame, camiones: Optional[pd.DataFrame], metr
             hovertemplate="<b>%{x}</b><br>" + label + " %{y" + value_format + "}<extra></extra>",
         ))
     median = float(df[metric].median())
-    value = fmt(median, 0) if metric == "hp_pendiente" else fmt(median, 3)
+    value = fmt(median, decimals)
     _reference_line(fig, units, median, f'{t("opp.annotation.fleet_median")} ({value})')
     _style(fig, height=height, x=t("opp.axis.unit"), y=label,
            xaxis={"categoryorder": "array", "categoryarray": units, "type": "category"})
@@ -562,23 +569,46 @@ def demand_band(grade: float) -> int:
 
 
 def ramp_demand(segments: pd.DataFrame) -> pd.DataFrame:
-    """Per ramp: median grade of its stretches, length drawn (km), fleet IV; most demanding first."""
+    """Per ramp: median grade of its stretches, length drawn (km), fleet IV and the median speed of its
+    stretches (km/h); most demanding first."""
     if segments is None or segments.empty:
-        return pd.DataFrame(columns=["rampa_id", "nombre", "pend_pct", "km", "iv_rampa"])
+        return pd.DataFrame(columns=["rampa_id", "nombre", "pend_pct", "km", "iv_rampa", "v_kmh"])
     table = segments.groupby("rampa_id", sort=False).agg(
         nombre=("nombre", "first"), pend_pct=("pend_pct", "median"), tramos=("k", "size"),
-        iv_rampa=("iv_rampa", "first"))
+        iv_rampa=("iv_rampa", "first"), v_kmh=("v_kmh", "median"))
     table["km"] = table["tramos"] / 10
     return table.drop(columns="tramos").sort_values("pend_pct", ascending=False).reset_index()
 
 
+# How the fleet map colors the path drawn on top of the demand band.
+MAP_COLORS = ("iv", "velocidad")
+# Speed of a 100 m stretch: one hue, light (slow) to dark (fast). Speed alone is no judgement (a steep
+# stretch is climbed slower), so it is not drawn red / blue like the IV.
+SPEED_SCALE = [list(stop) for stop in SEQUENTIAL_SCALE]
+
+
+def speed_range(speeds: pd.Series) -> tuple:
+    """Color range of the speed map: p5 - p95 of the stretches in whole km/h, at least 4 km/h wide."""
+    speeds = pd.to_numeric(speeds, errors="coerce").dropna()
+    if speeds.empty:
+        return 0.0, 1.0
+    low, high = float(np.floor(speeds.quantile(0.05))), float(np.ceil(speeds.quantile(0.95)))
+    return low, max(high, low + 4)
+
+
 def fleet_ramp_map_figure(segments: pd.DataFrame, base: str = "satelite",
-                          selected_ramp: Optional[str] = None) -> go.Figure:
+                          selected_ramp: Optional[str] = None, color_by: str = "iv") -> go.Figure:
     """Demand and fleet performance on one map. Under each climb ramp's real path, a band as steep as
     each 100 m stretch is (wider and darker = more demanding); on top of it, the path itself colored by
-    the fleet's median IV on that ramp (red = slower than the manufacturer curve, blue = faster), and
-    the ramp labelled with that IV. The selected ramp is outlined in black. `customdata[0]` of every
-    path point is its ramp id (a click selects that ramp)."""
+    `color_by`:
+
+    - "iv": the fleet's median IV on that ramp (red = slower than the manufacturer curve, blue =
+      faster), the ramp labelled with that IV;
+    - "velocidad": the fleet's median speed on each 100 m stretch (km/h; light = slow, dark = fast),
+      the ramp labelled with the median speed of its stretches: at what speed each climb is climbed.
+
+    The selected ramp is outlined in black. `customdata[0]` of every path point is its ramp id (a
+    click selects that ramp)."""
     if segments is None or segments.empty:
         return empty_figure(t("opp.empty.no_ramp_paths"), height=520)
     fig = go.Figure()
@@ -605,11 +635,23 @@ def fleet_ramp_map_figure(segments: pd.DataFrame, base: str = "satelite",
             line={"color": color, "width": width}, opacity=0.9, showlegend=True,
         ))
 
+    ramps = ramp_demand(segments)
+    if color_by == "velocidad":
+        cmin, cmax = speed_range(segments["v_kmh"])
+        color, scale, title = segments["v_kmh"], SPEED_SCALE, t("opp.map.colorbar_speed")
+        value_hover = (t("opp.map.hover_speed") + " <b>%{customdata[5]:.1f} km/h</b><br>"
+                       + t("opp.map.hover_fleet") + " %{customdata[4]:.2f}")
+        labels = {r.rampa_id: f"{r.rampa_id} · {fmt(r.v_kmh, 1)} km/h" for r in ramps.itertuples()}
+    else:
+        cmin, cmax = 1 - PERFORMANCE_SPAN, 1 + PERFORMANCE_SPAN
+        color, scale, title = segments["iv_rampa"], PERFORMANCE_SCALE, t("opp.map.colorbar_fleet")
+        value_hover = (t("opp.map.hover_speed") + " %{customdata[5]:.1f} km/h<br>"
+                       + t("opp.map.hover_fleet") + " <b>%{customdata[4]:.2f}</b>")
+        labels = {r.rampa_id: f"{r.rampa_id} · {fmt(r.iv_rampa)}" for r in ramps.itertuples()}
     fig.add_trace(go.Scattermap(
         lat=segments["lat"], lon=segments["lon"], mode="markers", showlegend=False,
-        marker={"size": 8, "color": segments["iv_rampa"], "colorscale": PERFORMANCE_SCALE,
-                "cmin": 1 - PERFORMANCE_SPAN, "cmax": 1 + PERFORMANCE_SPAN,
-                "colorbar": {"title": {"text": t("opp.map.colorbar_fleet"), "side": "right"}, "thickness": 12,
+        marker={"size": 8, "color": color, "colorscale": scale, "cmin": cmin, "cmax": cmax,
+                "colorbar": {"title": {"text": title, "side": "right"}, "thickness": 12,
                              "len": 0.75, "bgcolor": "rgba(255,255,255,0.85)", "x": 1.0, "xanchor": "right"}},
         customdata=np.column_stack([
             segments["rampa_id"], segments["nombre"],
@@ -618,13 +660,10 @@ def fleet_ramp_map_figure(segments: pd.DataFrame, base: str = "satelite",
             segments["pasadas_rampa"],
         ]),
         hovertemplate="<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
-        + t("opp.map.hover_stretch") + " %{customdata[2]} · " + t("opp.hover.slope") + " %{customdata[3]:.1f} %"
-        + " · %{customdata[5]:.1f} km/h<br>"
-        + t("opp.map.hover_fleet") + " <b>%{customdata[4]:.2f}</b> (%{customdata[7]} " + t("opp.hover.climbs") + ")<br>"
+        + t("opp.map.hover_stretch") + " %{customdata[2]} · " + t("opp.hover.slope") + " %{customdata[3]:.1f} %<br>"
+        + value_hover + " (%{customdata[7]} " + t("opp.hover.climbs") + ")<br>"
         + t("opp.map.hover_click") + "<extra></extra>",
     ))
-    ramps = ramp_demand(segments)
-    labels = {r.rampa_id: f"{r.rampa_id} · {fmt(r.iv_rampa)}" for r in ramps.itertuples()}
     _ramp_labels(fig, segments, base, labels)
     return _map_layout(fig, segments, base, "opp-map", legend=True)
 
@@ -1164,3 +1203,244 @@ def quality_figure(calidad: Optional[pd.DataFrame], column: str = "horas_con_gps
     return _style(fig, height=_rows_height(len(matrix), per_row=20, base=100), legend=False, x=t("opp.axis.day"),
                   xaxis={"type": "category", "showgrid": False},
                   yaxis={"autorange": "reversed", "type": "category", "showgrid": False})
+
+
+# ------------------------------------------------------------------------------------------------
+# Evidence of a possible cause (back of the "Posibles causas" card)
+# ------------------------------------------------------------------------------------------------
+
+UNIT_MARK = CAUSE_COLORS[0]                 # the unit's line (a categorical identity, not a status)
+OUT_MARK = SEVERITY_TIERS["alto"]["fill"]   # a value out of normal: an impossible reading, an oil breach that counts
+SOFT_MARK = SEVERITY_TIERS["atencion"]["fill"]   # a breach that does not count (Marginal, or too old)
+BAND_FILL = "rgba(100, 116, 139, 0.16)"
+WEEK_SHADE = "rgba(245, 158, 11, 0.10)"
+EVIDENCE_ROW = 190
+EVIDENCE_IV_ROW = 160
+ROW_GAP = 80                                # px between rows: the dates of one row and the title of the next
+
+
+def _shade_week(fig: go.Figure, week: op.Week) -> None:
+    fig.add_vrect(x0=pd.Timestamp(week.monday) - pd.Timedelta(hours=12),
+                  x1=pd.Timestamp(week.sunday) + pd.Timedelta(hours=12),
+                  fillcolor=WEEK_SHADE, line_width=0, layer="below")
+
+
+def _standing(percentile) -> Optional[str]:
+    """Where the unit stands in its fleet, in words: the verdict's p10 / p90 cut."""
+    if percentile is None:
+        return None
+    if percentile <= 10:
+        return t("opp.cause_detail.standing.low")
+    if percentile >= 90:
+        return t("opp.cause_detail.standing.high")
+    return t("opp.cause_detail.standing.normal")
+
+
+def _signal_title(signal) -> str:
+    from src.data.operation_performance_evidence import MIN_DAYS_R, MIN_R
+
+    parts = [f"<b>{signal.label}</b>"]
+    standing = _standing(signal.percentile)
+    if standing:
+        parts.append(standing)
+    if signal.r_iv is not None and signal.days_r >= MIN_DAYS_R:
+        parts.append(t("opp.cause_detail.follows" if signal.r_iv >= MIN_R else "opp.cause_detail.not_follows"))
+    return " · ".join(parts)
+
+
+def _subplot_titles_left(fig: go.Figure) -> None:
+    for annotation in fig.layout.annotations:
+        if annotation.text and annotation.text.startswith("<b>"):
+            annotation.update(font={"size": 12, "color": INK}, x=0, xanchor="left")
+
+
+def _value_format(values: pd.Series) -> str:
+    values = pd.to_numeric(values, errors="coerce").dropna()
+    return "%{y:,.2f}" if values.empty or values.abs().median() < 10 else "%{y:,.1f}"
+
+
+def _week_segment(fig: go.Figure, week: op.Week, y: float, row: int, **trace) -> None:
+    """A horizontal line over the evaluated week only (the week's value or the verdict's threshold)."""
+    fig.add_trace(go.Scatter(x=[pd.Timestamp(week.monday), pd.Timestamp(week.sunday)], y=[y, y], mode="lines",
+                             **trace), row=row, col=1)
+
+
+def cause_signals_figure(evidence) -> go.Figure:
+    """One row per signal of the cause: the unit's daily median against the p25-p75 band and the median of
+    the rest of its fleet, with the week's median and the threshold the verdict compares it with; the last
+    row, the unit's daily relative speed index. The x axis is shared, so a signal that worsens on the slow
+    days reads straight down."""
+    from plotly.subplots import make_subplots
+
+    signals = [s for s in evidence.signals if not s.daily.empty]
+    if not signals:
+        return empty_figure(t("opp.cause_detail.no_series"), height=220)
+    rows = len(signals) + 1
+    heights = [EVIDENCE_ROW] * len(signals) + [EVIDENCE_IV_ROW]
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True,
+                        vertical_spacing=ROW_GAP / (sum(heights) + ROW_GAP * rows), row_heights=heights,
+                        subplot_titles=[_signal_title(s) for s in signals] + [f"<b>{t('opp.cause_detail.iv')}</b>"])
+    shown = set()
+
+    def legend(key):
+        first = key not in shown
+        shown.add(key)
+        return first
+
+    for i, signal in enumerate(signals, start=1):
+        d = signal.daily
+        unit = signal.unit_of_measure.strip()
+        value = _value_format(d["valor"])
+        fig.add_trace(go.Scatter(x=d["dia"], y=d["flota_p75"], mode="lines", line={"width": 0}, hoverinfo="skip",
+                                 showlegend=False, legendgroup="band"), row=i, col=1)
+        fig.add_trace(go.Scatter(x=d["dia"], y=d["flota_p25"], mode="lines", line={"width": 0}, fill="tonexty",
+                                 fillcolor=BAND_FILL, name=t("opp.cause_detail.fleet_band"), legendgroup="band",
+                                 showlegend=legend("band"), hoverinfo="skip"), row=i, col=1)
+        fig.add_trace(go.Scatter(x=d["dia"], y=d["flota_p50"], mode="lines", name=t("opp.cause_detail.fleet_median"),
+                                 line={"color": NEUTRAL_MARK, "width": 1.5, "dash": "dash"}, legendgroup="median",
+                                 showlegend=legend("median"), customdata=d["flota_n"],
+                                 hovertemplate=t("opp.cause_detail.fleet_median") + ": " + value + f" {unit}"
+                                 + " (%{customdata:.0f} " + t("opp.cause_detail.trucks") + ")<extra></extra>"),
+                      row=i, col=1)
+        # a day that does not count for the verdict (payload without load) as a hollow marker
+        counts = d["cuenta"].fillna(False).astype(bool) if "cuenta" in d else pd.Series(True, index=d.index)
+        fig.add_trace(go.Scatter(x=d["dia"], y=d["valor"], mode="lines+markers", name=evidence.unit,
+                                 line={"color": UNIT_MARK, "width": 2},
+                                 marker={"size": 6, "color": UNIT_MARK,
+                                         "symbol": ["circle" if c else "circle-open" for c in counts]},
+                                 legendgroup="unit", showlegend=legend("unit"),
+                                 hovertemplate="<b>" + evidence.unit + "</b>: " + value + f" {unit}<extra></extra>"),
+                      row=i, col=1)
+        if signal.value is not None:
+            _week_segment(fig, evidence.week, signal.value, i, name=t("opp.cause_detail.week_value"),
+                          line={"color": UNIT_MARK, "width": 4}, opacity=0.5, legendgroup="week",
+                          showlegend=legend("week"),
+                          hovertemplate=t("opp.cause_detail.week_value") + ": " + value + f" {unit}<extra></extra>")
+        if signal.threshold is not None:
+            _week_segment(fig, evidence.week, signal.threshold, i, name=t("opp.cause_detail.threshold"),
+                          line={"color": OUT_MARK, "width": 1.5, "dash": "dash"}, legendgroup="threshold",
+                          showlegend=legend("threshold"),
+                          hovertemplate=t("opp.cause_detail.threshold") + ": " + value + f" {unit}<extra></extra>")
+        if "referencia" in d and d["referencia"].notna().any():
+            fig.add_trace(go.Scatter(x=d["dia"], y=d["referencia"], mode="lines", name=t("opp.cause_detail.payload_ref"),
+                                     line={"color": OUT_MARK, "width": 1.5, "dash": "dot"}, legendgroup="ref",
+                                     showlegend=legend("ref"),
+                                     hovertemplate=t("opp.cause_detail.payload_ref") + ": %{y:,.0f} t<extra></extra>"),
+                          row=i, col=1)
+            low = d[(d["valor"] < d["referencia"]) & d["cuenta"]]
+            if not low.empty:
+                fig.add_trace(go.Scatter(x=low["dia"], y=low["valor"], mode="markers",
+                                         name=t("opp.cause_detail.impossible"), legendgroup="impossible",
+                                         showlegend=legend("impossible"),
+                                         marker={"size": 11, "color": OUT_MARK, "symbol": "x"}, hoverinfo="skip"),
+                              row=i, col=1)
+        fig.update_yaxes(_axis(unit or None), row=i, col=1)
+    iv = evidence.iv
+    if iv is not None and not iv.empty:
+        counted, few = iv[iv["cuenta"]], iv[~iv["cuenta"]]
+        fig.add_trace(go.Scatter(x=iv["dia"], y=iv["iv_rel_p50"], mode="lines", line={"color": INK, "width": 1},
+                                 showlegend=False, hoverinfo="skip"), row=rows, col=1)
+        hover = "IV %{y:.3f} · %{customdata:.0f} " + t("opp.cause_detail.climbs") + "<extra></extra>"
+        fig.add_trace(go.Scatter(x=counted["dia"], y=counted["iv_rel_p50"], mode="markers",
+                                 name=t("opp.cause_detail.iv_day"), marker={"size": 7, "color": INK},
+                                 customdata=counted["pasadas"], hovertemplate=hover), row=rows, col=1)
+        if not few.empty:
+            fig.add_trace(go.Scatter(x=few["dia"], y=few["iv_rel_p50"], mode="markers", name=t("opp.cause_detail.iv_few"),
+                                     marker={"size": 7, "color": "#ffffff", "line": {"color": INK, "width": 1.5}},
+                                     customdata=few["pasadas"], hovertemplate=hover), row=rows, col=1)
+        fig.add_hline(y=op.IV_REL_REVIEW, line={"color": OUT_MARK, "width": 1, "dash": "dot"}, row=rows, col=1)
+    fig.update_yaxes(_axis(t("opp.cause_detail.iv_axis")), row=rows, col=1)
+    _shade_week(fig, evidence.week)
+    start, end = evidence.window
+    height = sum(heights) + ROW_GAP * (rows - 1) + 120
+    _style(fig, height=height, legend=True)
+    fig.update_xaxes(range=[start - pd.Timedelta(days=1), end + pd.Timedelta(days=1)], tickformat="%d-%m",
+                     gridcolor=BRAND_GRID, linecolor=BRAND_AXIS, showticklabels=True)
+    fig.update_layout(margin={"l": 64, "r": 24, "t": 90, "b": 40}, hovermode="x unified",
+                      legend={"y": 1 + 80 / height})
+    _subplot_titles_left(fig)
+    return fig
+
+
+def cause_oil_figure(evidence) -> go.Figure:
+    """One row per oil element: the unit's samples against the median of the rest of its fleet. A sample
+    over a limit that counts (Condenatorio or Crítico, in the cause's direction, within 60 days) in red; one
+    over a limit that does not count, in amber. The 60 days that count before the week, shaded."""
+    from plotly.subplots import make_subplots
+
+    from src.data.operation_performance_evidence import OIL_DAYS
+
+    elements = evidence.oil
+    if not elements:
+        return empty_figure(t("opp.cause_detail.no_oil"), height=200)
+    titles = []
+    for e in elements:
+        parts = [f"<b>{e.element}</b> ({e.component})"]
+        standing = _standing(e.percentile)
+        if standing:
+            parts.append(standing)
+        if e.breaches:
+            parts.append(t("opp.cause_detail.breaches", n=e.breaches))
+        titles.append(" · ".join(parts))
+    rows = len(elements)
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True, vertical_spacing=ROW_GAP / (180 * rows + ROW_GAP * rows),
+                        subplot_titles=titles)
+    shown = set()
+    for i, e in enumerate(elements, start=1):
+        s = e.samples
+        fig.add_trace(go.Scatter(x=s["fecha_muestra"], y=s["valor"], mode="lines+markers", name=evidence.unit,
+                                 line={"color": UNIT_MARK, "width": 1.5}, marker={"size": 7, "color": UNIT_MARK},
+                                 showlegend=i == 1, legendgroup="unit", customdata=s[["numero_muestra"]].astype(str).values,
+                                 hovertemplate="%{x|%d-%m-%Y} · " + t("opp.cause_detail.sample")
+                                 + " %{customdata[0]}<br><b>" + e.element + "</b> %{y:,.2f}<extra></extra>"),
+                      row=i, col=1)
+        breached = s[s["nivel_limite"].notna()]
+        for key, part, color, symbol in (("counts", breached[breached["cuenta"]], OUT_MARK, "diamond"),
+                                         ("soft", breached[~breached["cuenta"]], SOFT_MARK, "diamond-open")):
+            if part.empty:
+                continue
+            fig.add_trace(go.Scatter(
+                x=part["fecha_muestra"], y=part["valor"], mode="markers",
+                name=t("opp.cause_detail.oil_breach" if key == "counts" else "opp.cause_detail.oil_breach_soft"),
+                marker={"size": 12, "color": color, "symbol": symbol, "line": {"width": 2, "color": color}},
+                showlegend=key not in shown, legendgroup=key,
+                customdata=part[["nivel_limite", "valor_limite"]].astype(object).values,
+                hovertemplate="%{x|%d-%m-%Y}<br>%{y:,.2f} · %{customdata[0]} (" + t("opp.cause_detail.limit")
+                + " %{customdata[1]})<extra></extra>"), row=i, col=1)
+            shown.add(key)
+        limit = breached.loc[breached["cuenta"], "valor_limite"].dropna()
+        if not limit.empty:
+            fig.add_hline(y=float(limit.iloc[-1]), line={"color": OUT_MARK, "width": 1, "dash": "dot"}, row=i, col=1)
+        if e.fleet_median is not None:
+            fig.add_hline(y=e.fleet_median, line={"color": NEUTRAL_MARK, "width": 1.5, "dash": "dash"}, row=i, col=1)
+    week = evidence.week
+    fig.add_vrect(x0=pd.Timestamp(week.monday) - pd.Timedelta(days=OIL_DAYS),
+                  x1=pd.Timestamp(week.sunday) + pd.Timedelta(days=1),
+                  fillcolor=WEEK_SHADE, line_width=0, layer="below")
+    first = min(e.samples["fecha_muestra"].min() for e in elements)
+    height = 180 * rows + ROW_GAP * (rows - 1) + 110
+    _style(fig, height=height, legend=True)
+    fig.update_xaxes(range=[first - pd.Timedelta(days=5), pd.Timestamp(week.sunday) + pd.Timedelta(days=2)],
+                     tickformat="%d-%m", gridcolor=BRAND_GRID, linecolor=BRAND_AXIS, showticklabels=True)
+    fig.update_yaxes(gridcolor=BRAND_GRID, linecolor=BRAND_AXIS)
+    fig.update_layout(margin={"l": 64, "r": 24, "t": 80, "b": 40}, legend={"y": 1 + 70 / height})
+    _subplot_titles_left(fig)
+    return fig
+
+
+def cause_escape_figure(evidence) -> go.Figure:
+    """Exhaust thermocouples: each cylinder's deviation from the fleet in the week; the impossible
+    readings (>= 100 °C away, or flagged by the pipeline) in red."""
+    from src.data.operation_performance_evidence import IMPOSSIBLE_C
+
+    e = evidence.escape
+    if e is None or e.empty:
+        return empty_figure(t("opp.empty.no_escape"), height=220)
+    e = e.sort_values("cilindro")
+    colors = [OUT_MARK if x else NEUTRAL_MARK for x in e["imposible"]]
+    fig = go.Figure(go.Bar(x=e["cilindro"].astype(str), y=e["desv_vs_flota_c"], marker={"color": colors},
+                           hovertemplate=t("opp.hover.cylinder") + " %{x}<br>%{y:+.0f} °C<extra></extra>"))
+    for y in (IMPOSSIBLE_C, -IMPOSSIBLE_C):
+        fig.add_hline(y=y, line={"color": OUT_MARK, "width": 1, "dash": "dot"})
+    return _style(fig, height=320, x=t("opp.axis.cylinder"), y=t("opp.cause_detail.escape_axis"), legend=False,
+                  xaxis={"type": "category", "showgrid": False})

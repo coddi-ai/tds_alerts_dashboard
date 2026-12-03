@@ -141,6 +141,29 @@ def _calidad(days):
     return frame
 
 
+def _verificacion(week):
+    """The pipeline's verification of causes: T3 with a confirmed, a supported and a bad-data finding;
+    T1 with the standing "No descartable" (no finding of its own) and the rest ruled out."""
+    def row(unidad, flota, hipotesis, causa, veredicto, telemetria="—", aceite="—", desde="", nota=""):
+        return dict(semana=week, unidad=unidad, flota=flota, hipotesis=hipotesis, causa=causa, veredicto=veredicto,
+                    orden=op.VERDICTS.index(veredicto), telemetria=telemetria, aceite=aceite, desde=desde, nota=nota)
+    return pd.DataFrame([
+        row("T3", "F1", "termocupla", "Termocupla de escape", op.DATO_MALO, "cil 07 -348 °C"),
+        row("T3", "F1", "temperatura", "Derrateo por temperatura", op.APOYADA,
+            "Temperatura del refrigerante 87.3 vs 82.2 °C (p97)", desde="solo en la semana"),
+        row("T3", "F1", "turbo", "Turbo / admisión de aire", op.CONFIRMADA,
+            "Boost 128.9 vs 175.6 kPa (p0) · Salida turbo 218.5 vs 268.1 kPa (p0)",
+            "Silicio 12.0 fuera de límite (21-may)", "crónico (ya en los 3 meses previos)"),
+        row("T3", "F1", "transmision", "Transmisión (slip)", op.PARCIAL, "Slip 1.9 vs 0.6 (p100)"),
+        row("T1", "F1", "sobrecarga", "Sobrecarga (sin pesaje)", op.NO_DESCARTABLE, "normal contra la flota",
+            nota="sin pesaje no se puede descartar"),
+        row("T1", "F1", "turbo", "Turbo / admisión de aire", op.DESCARTADA, "normal contra la flota"),
+        row("T4", "F2", "sobrecarga", "Sobrecarga (sin pesaje)", op.NO_DESCARTABLE,
+            "Masa aparente 364.7 vs 340.1 t (p94)", nota="masa aparente +25 t"),
+        row("T4", "F2", "turbo", "Turbo / admisión de aire", op.SIN_VERIFICAR),
+    ])
+
+
 def _write_week(base, folder, *, manifest=True, iv_rel_t3=0.94, with_escape=False):
     gold = base / "gold" / folder
     silver = base / "silver" / folder
@@ -158,6 +181,7 @@ def _write_week(base, folder, *, manifest=True, iv_rel_t3=0.94, with_escape=Fals
     _curvas().to_parquet(gold / "curvas.parquet")
     if with_escape:
         _escape().to_parquet(gold / "escape.parquet")
+        _verificacion(folder).to_parquet(gold / "verificacion.parquet")     # week 47 only: 46 predates it
     _calidad(days).to_parquet(silver / "calidad.parquet")
     if manifest:
         for folder_path in (gold, silver):
@@ -482,6 +506,27 @@ def test_missing_tables_give_a_message_not_an_error():
         assert not figure.data and figure.layout.annotations
 
 
+def charts_colors():
+    from dashboard.components import operation_performance_charts as charts
+
+    return charts.MAP_COLORS
+
+
+def test_fleet_map_colors_each_stretch_by_its_speed(data_root):
+    from dashboard.components import operation_performance_charts as charts
+
+    segments = op.ramp_map_data(CLIENT, op.Week(2026, 47))[1]
+    figure = charts.fleet_ramp_map_figure(segments, "satelite", "S1", "velocidad")
+    path = next(trace for trace in figure.data if trace.mode == "markers" and trace.marker.colorbar)
+    assert list(path.marker.color) == segments["v_kmh"].tolist()           # one speed per 100 m stretch
+    assert path.marker.colorbar.title.text == charts.t("opp.map.colorbar_speed")
+    assert path.marker.cmax - path.marker.cmin >= 4
+    labels = next(trace for trace in figure.data if trace.mode == "markers+text")
+    assert all(text.endswith("km/h") for text in labels.text)          # "S1 · 12,3 km/h"
+    assert "v_kmh" in charts.ramp_demand(segments).columns
+    assert charts.speed_range(pd.Series(dtype=float)) == (0.0, 1.0)
+
+
 def test_fleet_map_puts_demand_under_the_fleet_performance(data_root):
     from dashboard.components import operation_performance_charts as charts
 
@@ -588,7 +633,7 @@ FLEET_IDS = {
     "opp-fleet-view", "opp-fleet-graph", "opp-fleet-graph-wrap", "opp-fleet-how", "opp-fleet-table",
     "opp-fleet-sort", "opp-fleet-more", "opp-fleet-more-wrap", "opp-fleet-more-label",
     "opp-scatter-x", "opp-scatter-x-wrap", "opp-map", "opp-map-base", "opp-map-caption", "opp-ramp-select", "opp-ramp-metric", "opp-ramp-graph",
-    "opp-ramp-caption",
+    "opp-ramp-caption", "opp-ramp-how", "opp-map-color", "opp-map-how",
 }
 # Off the page in this version (their figures stay in operation_performance_charts.py).
 HIDDEN_IDS = {"opp-ranking-graph", "opp-go-unit", "opp-decision-table", "opp-decision-filter", "opp-stress-graph",
@@ -713,17 +758,23 @@ def test_unit_callbacks(data_root):
     # A unit clicked on the fleet card (a scatter bubble: customdata[0]; a unit of the table: its
     # button's id) becomes the unit under analysis, and its evidence opens.
     _trigger("opp-fleet-graph.clickData", {})
-    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, [], options) == ("T2", "unidad")
-    assert cb.select_unit({"points": [{"customdata": "T4"}]}, [], options) == ("T4", "unidad")
+    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, [], [], options) == ("T2", "unidad")
+    assert cb.select_unit({"points": [{"customdata": "T4"}]}, [], [], options) == ("T4", "unidad")
     with pytest.raises(PreventUpdate):
-        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, [], options)
+        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, [], [], options)
     with pytest.raises(PreventUpdate):
-        cb.select_unit(None, [], options)
+        cb.select_unit(None, [], [], options)
     _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 1)
-    assert cb.select_unit(None, [1], options) == ("T5", "unidad")
+    assert cb.select_unit(None, [1], [], options) == ("T5", "unidad")
     _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 0)
     with pytest.raises(PreventUpdate):                                # the table redrawn is not a click
-        cb.select_unit(None, [0], options)
+        cb.select_unit(None, [0], [], options)
+    # A unit of the strip of units with possible causes, the same way.
+    _trigger('{"type":"opp-causes-unit","unit":"T3"}.n_clicks', 1)
+    assert cb.select_unit(None, [], [1], options) == ("T3", "unidad")
+    _trigger('{"type":"opp-causes-unit","unit":"T3"}.n_clicks', 0)
+    with pytest.raises(PreventUpdate):                                # the strip redrawn is not a click
+        cb.select_unit(None, [], [0], options)
     assert cb.remember_view("unidad") == "unidad"
     assert cb.update_unit_focus("T2", CLIENT, folder, "all") is not None
     figure, caption = cb.update_curve("T4", CLIENT, folder, "all")
@@ -1036,17 +1087,28 @@ def test_unit_ramp_selection(data_root):
 
 
 def test_ramp_and_map_callbacks(data_root):
+    from dash.exceptions import PreventUpdate
+
     from dashboard.callbacks import operation_performance_callbacks as cb
 
     folder = "Week47Year2026"
-    figure, caption, style = cb.update_ramp("S1", "iv", "T3", CLIENT, folder, "all")
-    assert any("T3" in trace.name for trace in figure.data) and caption
+    figure, caption, style, how = cb.update_ramp("S1", "iv", "T3", CLIENT, folder, "all")
+    assert any("T3" in trace.name for trace in figure.data) and caption and how
     assert style == {"minWidth": f"{cb.BOX_PX_PER_UNIT * 5 + 120}px"}          # wide enough for 5 boxes
+    # Speed per climb on the ramp: its own axis and explanation.
+    figure, _caption, _style, speed_how = cb.update_ramp("S1", "v_kmh", "T3", CLIENT, folder, "all")
+    assert figure.layout.yaxis.title.text == cb.t("opp.metric.v_kmh") and speed_how != how
+    assert cb.update_ramp("S1", "nope", "T3", CLIENT, folder, "all")[0].layout.yaxis.title.text == cb.t("opp.metric.hp_pendiente")
     for base in ("satelite", "calles"):
-        figure, caption = cb.update_map(base, "S1", CLIENT, folder, "all")
-        assert figure.data and "S1" in caption
-    satellite = cb.update_map("satelite", "S1", CLIENT, folder, "all")[0]
+        for color in charts_colors():
+            figure, caption, how = cb.update_map(base, "S1", color, CLIENT, folder, "all")
+            assert figure.data and "S1" in caption and how
+    satellite = cb.update_map("satelite", "S1", "iv", CLIENT, folder, "all")[0]
     assert satellite.layout.map.layers[0].sourcetype == "raster"
+    # Speed or IV chosen in the ramp boxes colors the map the same way; power has no value per 100 m.
+    assert cb.follow_ramp_metric("v_kmh") == "velocidad" and cb.follow_ramp_metric("iv") == "iv"
+    with pytest.raises(PreventUpdate):
+        cb.follow_ramp_metric("hp_pendiente")
     # A unit without enough climbs on the map's ramps gets a message, never another coloring.
     for color in ("iv", "carga_motor", "rpm"):
         figure, caption = cb.update_unit_map(color, "T3", None, CLIENT, folder, "all")
@@ -1227,3 +1289,318 @@ def test_fleet_table_callbacks(data_root):
     expanded = cb.toggle_fleet_columns(1)
     assert expanded[0] == "opp-ftable opp-ftable--expanded" and expanded[2] == "true"
     assert cb.toggle_fleet_columns(2)[0] == "opp-ftable"
+
+
+# ------------------------------------------------------------------------------------------------
+# The unit's possible causes (gold `verificacion`)
+# ------------------------------------------------------------------------------------------------
+
+def test_load_week_reads_the_verification_when_the_week_has_it(data_root, week47):
+    assert len(week47.verificacion) == 8
+    assert op.load_week(CLIENT, op.Week(2026, 46)).verificacion is None
+    f2 = op.filter_fleet(week47, "F2")
+    assert set(f2.verificacion["unidad"]) == {"T4"}
+
+
+def test_unit_causes_lists_the_possible_ones_strongest_first(week47):
+    causes = op.unit_causes(week47.verificacion, "T3")
+    assert causes["veredicto"].tolist() == [op.CONFIRMADA, op.APOYADA, op.DATO_MALO]     # Parcial only counted
+    assert op.unit_checked(week47.verificacion, "T3") == {
+        op.CONFIRMADA: 1, op.APOYADA: 1, op.DATO_MALO: 1, op.PARCIAL: 1}
+
+
+def test_no_descartable_is_listed_only_with_a_finding_of_its_own(week47):
+    # T1: the standing caveat (no weighing), telemetry normal -> not a possible cause of T1.
+    assert op.unit_causes(week47.verificacion, "T1").empty
+    assert op.unit_checked(week47.verificacion, "T1") == {op.NO_DESCARTABLE: 1, op.DESCARTADA: 1}
+    # T4: an apparent mass above the fleet -> listed.
+    assert op.unit_causes(week47.verificacion, "T4")["veredicto"].tolist() == [op.NO_DESCARTABLE]
+    assert op.unit_causes(None, "T3").empty and op.unit_causes(week47.verificacion, None).empty
+
+
+def test_unit_causes_table(data_root, week47):
+    from dashboard.components import operation_performance_views as views
+    from src.i18n import t
+
+    def texts(component):
+        found = []
+        for node in _walk(component):
+            children = getattr(node, "children", None)
+            found += [c for c in (children if isinstance(children, (list, tuple)) else [children])
+                      if isinstance(c, str)]
+        return found
+
+    table = views.unit_causes(week47, "T3")
+    rows = [n for n in _walk(table) if type(n).__name__ == "Tr"]
+    assert len(rows) == 4                                                  # header + 3 causes
+    shown = texts(table)
+    assert "Turbo / admisión de aire" in shown and "Transmisión (slip)" not in shown
+    # Several signals of one cause: one line each.
+    assert "Boost 128.9 vs 175.6 kPa (p0)" in shown and "Salida turbo 218.5 vs 268.1 kPa (p0)" in shown
+    assert any(t("opp.causes.checked", n=4) in x for x in shown)
+    assert any(t("opp.causes.none", unit="T1") in x for x in texts(views.unit_causes(week47, "T1")))
+    week46 = op.load_week(CLIENT, op.Week(2026, 46))
+    assert texts(views.unit_causes(week46, "T3")) == [t("opp.causes.not_verified")]
+    # The strip of units with causes heads the card whatever the unit.
+    assert texts(views.unit_causes(week47, None))[-1] == t("opp.causes.select_unit")
+    assert texts(views.unit_causes(week47, "T2"))[-1] == t("opp.causes.unit_not_verified", unit="T2")
+    assert t("opp.causes.units", n=2) in texts(views.unit_causes(week47, "T2"))
+
+
+def test_units_with_causes_strongest_first(week47):
+    from dashboard.components import operation_performance_views as views
+
+    assert op.units_with_causes(week47.verificacion) == [("T3", op.CONFIRMADA), ("T4", op.NO_DESCARTABLE)]
+    assert op.units_with_causes(None) == []
+    assert op.unit_causes(week47.verificacion, "T2").empty                # a unit the week did not verify
+    strip = views.causes_units_strip(week47.verificacion, "T4")
+    buttons = [n for n in _walk(strip) if type(n).__name__ == "Button"]
+    assert [b.id["unit"] for b in buttons] == ["T3", "T4"]
+    assert "opp-causes__unit--current" in buttons[1].className
+    assert views.causes_units_strip(None, "T4") is None
+
+
+def test_unit_causes_callback_follows_the_unit(data_root):
+    from dashboard.callbacks import operation_performance_callbacks as cb
+
+    redrawn = cb.update_unit_causes("T4", CLIENT, "Week47Year2026", "all")
+    assert any(getattr(n, "children", None) == "Sobrecarga (sin pesaje)" for n in _walk(redrawn))
+
+
+# ------------------------------------------------------------------------------------------------
+# The evidence of a cause (back of the "Posibles causas" card), read from gold
+# ------------------------------------------------------------------------------------------------
+
+EV_WEEK = op.Week(2026, 47)
+EV_UNITS = ["09", "10", "11", "12", "13"]
+
+
+def _per_unit(frame, path):
+    """Like OP-PE escribir_por_unidad: sorted by unit, one row group per unit."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    frame = frame.sort_values(["unidad"], kind="stable").reset_index(drop=True)
+    table = pa.Table.from_pandas(frame, preserve_index=False)
+    with pq.ParquetWriter(path, table.schema) as writer:
+        for unit in frame["unidad"].unique():
+            writer.write_table(pa.Table.from_pandas(frame[frame["unidad"] == unit], preserve_index=False,
+                                                    schema=table.schema))
+
+
+def _write_evidence_client(root, evidence=True):
+    """A CDA week with its verdict for unit 11 (turbo: low boost, Silicio out of limits) and, unless
+    `evidence` is False, the evidence OP-PE publishes next to it."""
+    from src.data import operation_performance_evidence as ev
+
+    gold = root / "operation-performance" / "cda" / "gold" / EV_WEEK.folder
+    gold.mkdir(parents=True)
+    pd.DataFrame({"unidad": EV_UNITS, "flota": "789C", "decision": op.CONFORME, "iv_rel_p50": 1.0}).to_parquet(
+        gold / "camiones.parquet")
+    (gold / "manifest.json").write_text("{}", encoding="utf-8")
+    pd.DataFrame([dict(semana=EV_WEEK.folder, unidad="11", flota="789C", hipotesis="turbo",
+                       causa="Turbo / admisión de aire", veredicto=op.CONFIRMADA, orden=0,
+                       telemetria="Presión de sobrealimentación (boost) 120.0 vs 181.0 kPa (p0)",
+                       aceite="Silicio 12.0 fuera de límite (10-nov)", desde="", nota="",
+                       reglas_version="v1")]).to_parquet(gold / "verificacion.parquet")
+    pd.DataFrame([dict(semana=EV_WEEK.folder, unidad="11", hipotesis="turbo", senal="BoostPres", direccion="bajo",
+                       unidad_medida="kPa", valor_unidad=120.0, mediana_flota=181.0, pct_semana=0.0, pct_base=0.0,
+                       r_iv=0.6, dias_r=24, anormal=True, umbral_pct=179.0, umbral_desvio=181.0 * 0.97,
+                       grupo="plena", condicion="cargado y a fondo")]).to_parquet(gold / "verificacion_senales.parquet")
+    pd.DataFrame([dict(semana=EV_WEEK.folder, unidad="11", hipotesis="turbo", componente="motor", elemento="Silicio",
+                       media_unidad=9.0, mediana_flota=4.0, pct=100.0, n_fuera_limite=1,
+                       primera_fuera_limite=pd.Timestamp("2026-11-10"))]).to_parquet(gold / "verificacion_aceite.parquet")
+    if not evidence:
+        return
+    start, _ = ev.window(EV_WEEK)
+    wide = "datos_externos/telemetry/silver/cda/Telemetry_Wide_With_States/{}.parquet"
+    boost = {u: 120.0 if u == "11" else 170.0 + int(u) for u in EV_UNITS}
+    rows = []
+    for k in range(28):
+        day = start + pd.Timedelta(days=k)
+        folder = op.Week(*day.isocalendar()[:2]).folder
+        for u in EV_UNITS:
+            q = pd.Series([v for x, v in boost.items() if x != u]).quantile([.1, .25, .5, .75, .9]).tolist()
+            base = dict(semana=EV_WEEK.folder, unidad=u, flota="789C", dia=day,
+                        en_semana=day >= pd.Timestamp(EV_WEEK.monday), flota_n=4.0, referencia=float("nan"))
+            rows.append({**base, "senal": "BoostPres", "grupo": "plena", "valor": boost[u], "n": 60.0, "cuenta": True,
+                         "flota_p10": q[0], "flota_p25": q[1], "flota_p50": q[2], "flota_p75": q[3], "flota_p90": q[4],
+                         "fuente": wide.format(folder)})
+            rows.append({**base, "senal": ev.IV, "grupo": "iv", "valor": 0.95 if u == "11" else 1.0,
+                         "n": 3.0 if k % 7 == 0 else 10.0, "cuenta": k % 7 != 0, "flota_p10": 1.0, "flota_p25": 1.0,
+                         "flota_p50": 1.0, "flota_p75": 1.0, "flota_p90": 1.0,
+                         "fuente": f"oro/cda/{folder}/camion_dia.parquet"})
+            rows.append({**base, "senal": "EngCoolTemp", "grupo": "oper", "valor": 90.0, "n": 60.0, "cuenta": True,
+                         "flota_p10": 90.0, "flota_p25": 90.0, "flota_p50": 90.0, "flota_p75": 90.0, "flota_p90": 90.0,
+                         "fuente": wide.format(folder)})
+    _per_unit(pd.DataFrame(rows), gold / f"{ev.SIGNALS_TABLE}.parquet")
+    oil = "datos_externos/oil/golden/cda/classified.parquet"
+    _per_unit(pd.DataFrame([
+        dict(semana=EV_WEEK.folder, unidad="11", flota="789C", componente="motor", elemento="Silicio",
+             fecha_muestra=pd.Timestamp("2026-11-10"), numero_muestra="A1", valor=12.0, nivel_limite="Condenatorio",
+             valor_limite=10.0, sentido="alto", cuenta=True, fuente=oil),
+        dict(semana=EV_WEEK.folder, unidad="11", flota="789C", componente="motor", elemento="Silicio",
+             fecha_muestra=pd.Timestamp("2026-08-01"), numero_muestra="A0", valor=11.0, nivel_limite="Critico",
+             valor_limite=10.0, sentido="alto", cuenta=False, fuente=oil),            # older than 60 days
+        dict(semana=EV_WEEK.folder, unidad="11", flota="789C", componente="motor", elemento="Hierro",
+             fecha_muestra=pd.Timestamp("2026-11-10"), numero_muestra="A1", valor=30.0, nivel_limite=None,
+             valor_limite=float("nan"), sentido=None, cuenta=False, fuente=oil),        # not in this cause
+        dict(semana=EV_WEEK.folder, unidad="10", flota="789C", componente="motor", elemento="Silicio",
+             fecha_muestra=pd.Timestamp("2026-11-10"), numero_muestra="B1", valor=4.0, nivel_limite=None,
+             valor_limite=float("nan"), sentido=None, cuenta=False, fuente=oil),
+    ]), gold / f"{ev.OIL_TABLE}.parquet")
+    (gold / ev.TRACE_FILE).write_text(json.dumps({"reglas_version": "v1", "fuentes": []}), encoding="utf-8")
+
+
+@pytest.fixture
+def evidence_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
+    _write_evidence_client(tmp_path)
+    yield tmp_path
+
+
+def test_evidence_window_is_the_week_and_the_three_before():
+    from src.data import operation_performance_evidence as ev
+
+    start, end = ev.window(EV_WEEK)
+    assert start == pd.Timestamp("2026-10-26") and end == pd.Timestamp("2026-11-22")
+
+
+def test_read_unit_reads_only_that_unit_and_those_signals(evidence_root):
+    from src.data import operation_performance_evidence as ev
+
+    rows = ev.read_unit("cda", EV_WEEK, ev.SIGNALS_TABLE, "11", senal=["BoostPres"])
+    assert set(rows["unidad"]) == {"11"} and set(rows["senal"]) == {"BoostPres"} and len(rows) == 28
+    assert pd.api.types.is_datetime64_any_dtype(rows["dia"])
+    assert ev.read_unit("cda", op.Week(2026, 40), ev.SIGNALS_TABLE, "11") is None     # no such week
+    assert ev.has_evidence("cda", EV_WEEK) and ev.read_trace("cda", EV_WEEK)["reglas_version"] == "v1"
+    assert ev.read_trace("cda", op.Week(2026, 40)) == {}
+
+
+def test_cause_evidence_draws_the_signal_the_iv_and_the_oil(evidence_root):
+    from src.data import operation_performance_evidence as ev
+
+    data = op.load_week("cda", EV_WEEK)
+    evidence = ev.cause_evidence(data, "11", "turbo")
+    [signal] = evidence.signals                                # EngCoolTemp is not in this cause
+    assert signal.label == "Presión de sobrealimentación (boost)" and signal.r_iv == 0.6
+    assert signal.threshold == pytest.approx(181.0 * 0.97)     # bajo: both must hold, the lower line decides
+    assert signal.condition == "cargado y a fondo" and signal.group == "plena"
+    daily = signal.daily
+    assert len(daily) == 28 and (daily["valor"] == 120).all() and daily["flota_p50"].iloc[0] == 181.0
+    # The week's median is the verdict's value (verificacion_senales.valor_unidad).
+    assert daily.loc[daily["en_semana"], "valor"].median() == pytest.approx(signal.value)
+    assert len(evidence.iv) == 28 and evidence.iv["cuenta"].sum() == 24
+    assert list(evidence.iv.columns) == ["dia", "iv_rel_p50", "pasadas", "cuenta"]
+    [oil] = evidence.oil
+    assert oil.element == "Silicio" and oil.samples["numero_muestra"].tolist() == ["A0", "A1"]
+    assert oil.samples["cuenta"].tolist() == [False, True] and oil.breaches == 1
+    assert evidence.published and evidence.rules_version == "v1"
+    assert any(s.endswith("classified.parquet") for s in evidence.sources)
+    assert any("Telemetry_Wide_With_States" in s for s in evidence.sources)
+    assert ev.cause_evidence(data, "11", "filtro") is None
+    assert ev.cause_evidence(data, None, "turbo") is None
+
+
+def test_threshold_is_the_stricter_line():
+    from src.data import operation_performance_evidence as ev
+
+    assert ev._threshold({"direccion": "bajo", "umbral_pct": 170.0, "umbral_desvio": 174.6}) == 170.0
+    assert ev._threshold({"direccion": "alto", "umbral_pct": 95.0, "umbral_desvio": 92.7}) == 95.0
+    assert ev._threshold({"direccion": "alto", "umbral_pct": float("nan"), "umbral_desvio": 92.7}) == 92.7
+    assert ev._threshold({"direccion": "alto"}) is None
+
+
+def test_a_week_without_evidence_still_shows_the_verdict(tmp_path, monkeypatch):
+    from dashboard.components import operation_performance_views as views
+    from src.data import operation_performance_evidence as ev
+
+    monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
+    _write_evidence_client(tmp_path, evidence=False)
+    evidence = ev.cause_evidence(op.load_week("cda", EV_WEEK), "11", "turbo")
+    assert not evidence.published and evidence.signals[0].daily.empty and evidence.oil == []
+    texts = [n.children for n in _walk(views.cause_detail(evidence)) if isinstance(getattr(n, "children", None), str)]
+    assert t_("opp.cause_detail.not_published") in texts
+
+
+def test_cause_detail_and_figures(evidence_root):
+    from dashboard.components import operation_performance_charts as charts
+    from dashboard.components import operation_performance_views as views
+    from src.data import operation_performance_evidence as ev
+
+    evidence = ev.cause_evidence(op.load_week("cda", EV_WEEK), "11", "turbo")
+    signals = charts.cause_signals_figure(evidence)
+    names = {tr.name for tr in signals.data}
+    assert names >= {"11", t_("opp.cause_detail.fleet_median"), t_("opp.cause_detail.iv_day"),
+                     t_("opp.cause_detail.threshold"), t_("opp.cause_detail.week_value")}
+    [threshold] = [tr for tr in signals.data if tr.name == t_("opp.cause_detail.threshold")]
+    assert list(threshold.y) == pytest.approx([181.0 * 0.97] * 2)   # over the evaluated week only
+    oil = charts.cause_oil_figure(evidence)
+    oil_names = [tr.name for tr in oil.data]
+    assert t_("opp.cause_detail.oil_breach") in oil_names and t_("opp.cause_detail.oil_breach_soft") in oil_names
+    detail = views.cause_detail(evidence)
+    graphs = [n for n in _walk(detail) if type(n).__name__ == "Graph"]
+    assert len(graphs) == 2                                    # telemetry + oil
+    texts = " ".join(n.children for n in _walk(detail) if isinstance(getattr(n, "children", None), str))
+    # how it was measured, in plain words; no file names nor rule versions (the user has no access to them)
+    assert t_("opp.cause_detail.measured.plena") in texts
+    assert ".parquet" not in texts and "datos_externos" not in texts and "Reglas" not in texts
+    title = charts._signal_title(evidence.signals[0])
+    assert t_("opp.cause_detail.standing.low") in title and t_("opp.cause_detail.follows") in title
+    assert views.cause_detail(None) is not None
+
+
+def t_(key, **kwargs):
+    from src.i18n import t
+
+    return t(key, **kwargs)
+
+
+def test_cause_rows_turn_the_card(evidence_root):
+    from dash.exceptions import PreventUpdate
+
+    from dashboard.callbacks import operation_performance_callbacks as cb
+
+    table = cb.update_unit_causes("11", "cda", EV_WEEK.folder, "all")
+    rows = [n for n in _walk(table) if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "opp-cause-row"]
+    assert [r.id["hipotesis"] for r in rows] == ["turbo"]
+    _trigger('{"hipotesis":"turbo","type":"opp-cause-row"}.n_clicks', 1)
+    assert cb.select_cause([1], 0, "11") == "turbo"
+    _trigger('{"hipotesis":"turbo","type":"opp-cause-row"}.n_clicks', 0)
+    with pytest.raises(PreventUpdate):                         # the table redrawn is not a click
+        cb.select_cause([0], 0, "11")
+    _trigger("opp-cause-back-btn.n_clicks", 1)
+    assert cb.select_cause([0], 1, "11") is None
+    _trigger("opp-unit.value", "12")
+    assert cb.select_cause([0], 1, "12") is None               # another unit: back to the table
+    detail, flip = cb.show_cause("turbo", "11", "cda", EV_WEEK.folder, "all")
+    assert flip == "opp-flip opp-flip--back" and detail is not None
+    assert cb.show_cause(None, "11", "cda", EV_WEEK.folder, "all") == (None, "opp-flip")
+
+
+REAL_DATA = __import__("pathlib").Path(__file__).resolve().parents[1] / "data"
+
+
+@pytest.mark.parametrize("client, number", [("cda", 29), ("capstone", 47)])
+def test_real_evidence_matches_the_verdict_and_draws(client, number, monkeypatch):
+    """With the gold synced from S3: for every possible cause, the week's median of the published daily
+    series is the verdict's value, and the back of the card builds."""
+    from dashboard.components import operation_performance_views as views
+    from src.data import operation_performance_evidence as ev
+
+    monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(REAL_DATA))
+    week = op.Week(2026, number)
+    if not ev.has_evidence(client, week):
+        pytest.skip("no local evidence of the week")
+    data = op.load_week(client, week)
+    checked = 0
+    for unit, hypothesis in data.verificacion[["unidad", "hipotesis"]].drop_duplicates().itertuples(index=False):
+        evidence = ev.cause_evidence(data, unit, hypothesis)
+        for s in evidence.signals:
+            if s.value is None or s.daily.empty:
+                continue
+            week_days = s.daily[s.daily["en_semana"]]["valor"].dropna()
+            assert float(week_days.median()) == pytest.approx(s.value, rel=1e-6), (unit, hypothesis, s.signal)
+            checked += 1
+        assert views.cause_detail(evidence) is not None
+    assert checked > 20

@@ -599,3 +599,198 @@ def fleet_table(stress: Optional[pd.DataFrame], fixed: list, extra: list, measur
                    **{"aria-label": t("opp.panel.heatmap.title")}),
         className="opp-ftable__scroll", style={"maxHeight": f"{SCROLL_HEIGHT}px"},
     )
+
+
+# ------------------------------------------------------------------------------------------------
+# The unit's possible causes (gold `verificacion`, OP-PE verificacion/)
+# ------------------------------------------------------------------------------------------------
+
+# Verdict chips: the confirmed cause in the deep red tier, the supported one amber, "No descartable"
+# neutral (nothing rules it out, nothing proves it) and "Dato malo" blue: a sensor, not the truck.
+VERDICT_TONE = {
+    op.CONFIRMADA: SEVERITY_TIERS["alto"], op.APOYADA: SEVERITY_TIERS["atencion"],
+    op.NO_DESCARTABLE: NEUTRAL, op.DATO_MALO: LESS_TONE,
+}
+VERDICT_KEY = {
+    op.CONFIRMADA: "confirmada", op.APOYADA: "apoyada", op.NO_DESCARTABLE: "no_descartable",
+    op.DATO_MALO: "dato_malo", op.PARCIAL: "parcial", op.DESCARTADA: "descartada", op.SIN_VERIFICAR: "sin_datos",
+}
+
+
+def verdict_label(verdict) -> str:
+    key = VERDICT_KEY.get(verdict)
+    return t(f"opp.causes.verdict.{key}") if key else str(verdict or "—")
+
+
+def verdict_chip(verdict) -> html.Span:
+    tone = VERDICT_TONE.get(verdict, NEUTRAL)
+    return html.Span(verdict_label(verdict), className="kpi-chip opp-causes__verdict",
+                     style={"background": tone["bg"], "color": tone["text"], "borderColor": tone.get("border")},
+                     title=t(f"opp.causes.verdict.{VERDICT_KEY[verdict]}.help") if verdict in VERDICT_KEY else None)
+
+
+def _text(value) -> str:
+    text = "" if value is None or (not isinstance(value, str) and pd.isna(value)) else str(value).strip()
+    return "" if text in ("", "—") else text
+
+
+def _evidence(value) -> html.Div:
+    """The pipeline joins several signals (or oil elements) with " · ": one line each."""
+    parts = [p.strip() for p in _text(value).split(" · ") if p.strip()]
+    if not parts:
+        return html.Span("—", className="oil-cell-empty")
+    return html.Div([html.Div(p) for p in parts], className="opp-causes__evidence")
+
+
+def _checked_summary(checked: dict) -> str:
+    total = sum(checked.values())
+    parts = [t("opp.causes.checked", n=total)]
+    parts += [f"{verdict_label(v)}: {checked[v]}" for v in op.VERDICTS if checked.get(v)]
+    return " · ".join(parts)
+
+
+CAUSES_UNIT = "opp-causes-unit"     # pattern id type of the strip's unit buttons (select_unit)
+
+
+def causes_units_strip(verificacion: Optional[pd.DataFrame], unit: Optional[str]) -> Optional[html.Div]:
+    """The week's units with a possible cause, each tinted by its strongest verdict: a click opens it."""
+    found = op.units_with_causes(verificacion)
+    if not found:
+        return None
+    buttons = []
+    for other, verdict in found:
+        tone = VERDICT_TONE.get(verdict, NEUTRAL)
+        current = other == unit
+        buttons.append(html.Button(
+            other, id={"type": CAUSES_UNIT, "unit": other}, type="button", n_clicks=0,
+            className="opp-causes__unit" + (" opp-causes__unit--current" if current else ""),
+            style={"background": tone["bg"], "color": tone["text"], "borderColor": tone.get("border")},
+            title=t("opp.causes.unit_button", unit=other, verdict=verdict_label(verdict)),
+            **({"aria-current": "true"} if current else {}),
+        ))
+    return html.Div([
+        html.Span(t("opp.causes.units", n=len(found)), className="opp-stat__label me-2"),
+        html.Div(buttons, className="opp-causes__units-list"),
+    ], className="opp-causes__units")
+
+
+def unit_causes(data: op.WeekData, unit: Optional[str]) -> html.Div:
+    """The week's units with a possible cause (a strip to open them), then the unit's: one row each
+    (cause, verdict, the telemetry and oil evidence, since when, and the pipeline's note), with how
+    many hypotheses were checked below."""
+    if data.verificacion is None:
+        return html.P(t("opp.causes.not_verified"), className="text-muted mb-0")
+    strip = causes_units_strip(data.verificacion, unit)
+    return html.Div([strip, _unit_causes_body(data, unit)])
+
+
+def _unit_causes_body(data: op.WeekData, unit: Optional[str]):
+    if not unit:
+        return html.P(t("opp.causes.select_unit"), className="text-muted mb-0")
+    checked = op.unit_checked(data.verificacion, unit)
+    if not checked:
+        return html.P(t("opp.causes.unit_not_verified", unit=unit), className="text-muted mb-0")
+    causes = op.unit_causes(data.verificacion, unit)
+    summary = html.P(_checked_summary(checked), className="opp-hint mt-2 mb-0")
+    if causes.empty:
+        return html.Div([
+            html.P([html.I(className="fas fa-circle-check me-2", **{"aria-hidden": "true"}),
+                    t("opp.causes.none", unit=unit)], className="mb-0 opp-causes__none"),
+            summary,
+        ])
+    header = html.Tr([
+        html.Th(t("opp.causes.col.cause"), className="oil-col-left"),
+        html.Th(t("opp.causes.col.verdict")),
+        html.Th(t("opp.causes.col.telemetry"), className="oil-col-left"),
+        html.Th(t("opp.causes.col.oil"), className="oil-col-left"),
+        html.Th(t("opp.causes.col.since"), className="oil-col-left"),
+    ])
+    body = []
+    for _, row in causes.iterrows():
+        note = _text(row.get("nota"))
+        # The whole row turns the card to the cause's evidence; the cause is a real button inside it, so
+        # the row is reachable with the keyboard (its click bubbles up to the row).
+        cause = [html.Button([html.Span(row["causa"]),
+                              html.I(className="fas fa-chart-line ms-2", **{"aria-hidden": "true"})],
+                             type="button", className="opp-causes__open",
+                             title=t("opp.cause_detail.open", cause=row["causa"]))]
+        if note:
+            cause.append(html.Div(note, className="opp-causes__note"))
+        body.append(html.Tr([
+            html.Th(cause, scope="row", className="oil-col-left"),
+            html.Td(verdict_chip(row["veredicto"]), className="oil-col-center"),
+            html.Td(_evidence(row.get("telemetria")), className="oil-col-left"),
+            html.Td(_evidence(row.get("aceite")), className="oil-col-left"),
+            html.Td(_text(row.get("desde")) or html.Span("—", className="oil-cell-empty"), className="oil-col-left"),
+        ], id={"type": CAUSE_ROW, "hipotesis": row["hipotesis"]}, n_clicks=0, className="opp-causes__row"))
+    table = html.Div(
+        html.Table([html.Thead(header), html.Tbody(body)], className="oil-table opp-causes__table",
+                   **{"aria-label": t("opp.panel.unit_causes.title")}),
+        className="opp-ftable__scroll",
+    )
+    hint = html.P([html.I(className="fas fa-hand-pointer me-2", **{"aria-hidden": "true"}), t("opp.causes.row_hint")],
+                  className="opp-hint mb-2")
+    return html.Div([hint, table, summary])
+
+
+# --- The back of the card: the evidence of one cause --------------------------------------------
+
+CAUSE_ROW = "opp-cause-row"         # pattern id type of a row of the causes table
+
+
+def _detail_section(title: str, hint: str, body) -> html.Div:
+    return html.Div([
+        html.H6(title, className="opp-cause-detail__title mb-1"),
+        html.P(hint, className="opp-hint mb-2"),
+        body,
+    ], className="opp-cause-detail__section")
+
+
+def cause_detail(evidence) -> html.Div:
+    """The cause, its verdict and note, then its evidence: the telemetry against the fleet day by day
+    with the unit's IV below, the exhaust thermocouples, and the oil samples."""
+    from dashboard.components import operation_performance_charts as charts
+
+    if evidence is None:
+        return html.P(t("opp.cause_detail.missing"), className="text-muted mb-0")
+    row = evidence.row
+    facts = [verdict_chip(row.get("veredicto"))]
+    since = _text(row.get("desde"))
+    if since:
+        facts.append(html.Span(since, className="opp-cause-detail__fact"))
+    start, end = evidence.window
+    facts.append(html.Span(t("opp.cause_detail.window", start=start.strftime("%d-%m"), end=end.strftime("%d-%m-%Y")),
+                           className="opp-cause-detail__fact"))
+    parts = [html.Div([
+        html.H5(f"{evidence.unit} · {row.get('causa')}", className="opp-cause-detail__cause mb-1"),
+        html.Div(facts, className="opp-cause-detail__facts"),
+    ], className="opp-cause-detail__header")]
+    note = _text(row.get("nota"))
+    if note:
+        parts.append(html.P(note, className="opp-causes__note mb-3"))
+    if not evidence.published:
+        parts.append(html.P(t("opp.cause_detail.not_published"), className="opp-cause-detail__notice"))
+    if evidence.signals:
+        # how the signals were measured, in plain words (one line per way of measuring)
+        groups = {}
+        for s in evidence.signals:
+            if s.group:
+                groups.setdefault(s.group, []).append(s.label)
+        captions = [html.Small(t(f"opp.cause_detail.measured.{group}") if len(groups) == 1 else
+                               t("opp.cause_detail.measured_signals", signals=", ".join(labels),
+                                 how=t(f"opp.cause_detail.measured.{group}")),
+                               className="opp-cause-detail__caption") for group, labels in groups.items()]
+        parts.append(_detail_section(
+            t("opp.cause_detail.telemetry_title"), t("opp.cause_detail.telemetry_hint"),
+            html.Div([graph(figure=charts.cause_signals_figure(evidence)), *captions])))
+    if evidence.escape is not None:
+        parts.append(_detail_section(
+            t("opp.cause_detail.escape_title"), t("opp.cause_detail.escape_hint"),
+            graph(figure=charts.cause_escape_figure(evidence))))
+    if evidence.oil:
+        parts.append(_detail_section(
+            t("opp.cause_detail.oil_title"), t("opp.cause_detail.oil_hint"),
+            graph(figure=charts.cause_oil_figure(evidence))))
+    if evidence.empty and evidence.published:
+        parts.append(html.P(t("opp.cause_detail.no_evidence"), className="text-muted mb-0"))
+    return html.Div(parts, className="opp-cause-detail")

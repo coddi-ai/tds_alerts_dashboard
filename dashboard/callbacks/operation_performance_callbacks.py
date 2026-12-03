@@ -5,8 +5,8 @@ Evidencia por unidad). Three selections tie the views together:
 
 - the unit under analysis (`opp-unit`, the one selector at the top left of the unit's view): chosen
   there, or by clicking a unit on the fleet view's scatter or table, which also opens the unit's
-  view. It redraws the unit's card, weeks, curve, ramp list and map, outlines it in the ramp boxes,
-  and moves the fleet's ramp selection to the ramp where it loses most;
+  view. It redraws the unit's card, possible causes, weeks, curve, ramp list and map, outlines it in
+  the ramp boxes, and moves the fleet's ramp selection to the ramp where it loses most;
 - the fleet's ramp (`opp-ramp-select`, in the fleet view): chosen in its dropdown or by clicking the
   fleet map. It redraws the ramp boxes and outlines the ramp on the fleet map;
 - the unit's ramp (`opp-unit-ramp`, a store in the unit's view): chosen in the unit's ramp list or by
@@ -31,6 +31,7 @@ from dashboard.components import operation_performance_views as views
 from dashboard.components.source_status import render_service_data_sources
 from dashboard.tabs import tab_operation_performance as tab
 from src.data import operation_performance as op
+from src.data import operation_performance_evidence as evidence_data
 from src.i18n import t
 from src.utils.logger import get_logger
 
@@ -180,15 +181,17 @@ def _clicked_unit(click, index: int = 0) -> Optional[str]:
     Output("opp-view-tabs", "value"),
     Input("opp-fleet-graph", "clickData"),
     Input({"type": "opp-fleet-unit", "unit": ALL}, "n_clicks"),
+    Input({"type": views.CAUSES_UNIT, "unit": ALL}, "n_clicks"),
     State("opp-unit", "options"),
     prevent_initial_call=True,
 )
-def select_unit(click, _unit_clicks, options):
+def select_unit(click, _unit_clicks, _cause_clicks, options):
     """A unit clicked on the fleet card (a bubble of the scatter: customdata[0]; a unit of the table: the
-    unit in its button's id) becomes the unit under analysis and its evidence opens."""
+    unit in its button's id) or on the strip of units with possible causes becomes the unit under
+    analysis and its evidence opens."""
     trigger = ctx.triggered_id
-    if isinstance(trigger, dict) and trigger.get("type") == "opp-fleet-unit":
-        if not (ctx.triggered and ctx.triggered[0].get("value")):     # the table redrawn, not a click
+    if isinstance(trigger, dict) and trigger.get("type") in ("opp-fleet-unit", views.CAUSES_UNIT):
+        if not (ctx.triggered and ctx.triggered[0].get("value")):     # the buttons redrawn, not a click
             raise PreventUpdate
         unit = trigger.get("unit")
     else:
@@ -210,6 +213,61 @@ def update_unit_focus(unit, client, folder, fleet):
     if data is None:
         raise PreventUpdate
     return views.unit_focus(data, unit)
+
+
+@callback(
+    Output("opp-unit-causes", "children"),
+    Input("opp-unit", "value"),
+    *PAGE_STATE,
+    prevent_initial_call=True,
+)
+def update_unit_causes(unit, client, folder, fleet):
+    """The unit's possible causes (gold `verificacion`), redrawn when the unit changes."""
+    data = week_data(client, folder, fleet)
+    if data is None:
+        raise PreventUpdate
+    return views.unit_causes(data, unit)
+
+
+@callback(
+    Output("opp-cause-selected", "data"),
+    Input({"type": views.CAUSE_ROW, "hipotesis": ALL}, "n_clicks"),
+    Input("opp-cause-back-btn", "n_clicks"),
+    Input("opp-unit", "value"),
+    prevent_initial_call=True,
+)
+def select_cause(_row_clicks, _back, _unit):
+    """A row of the causes table turns the card to its evidence; "Volver" or another unit, back."""
+    trigger = ctx.triggered_id
+    if isinstance(trigger, dict) and trigger.get("type") == views.CAUSE_ROW:
+        if not (ctx.triggered and ctx.triggered[0].get("value")):     # the table redrawn, not a click
+            raise PreventUpdate
+        return trigger.get("hipotesis")
+    return None
+
+
+@callback(
+    Output("opp-cause-detail", "children"),
+    Output("opp-causes-flip", "className"),
+    Input("opp-cause-selected", "data"),
+    State("opp-unit", "value"),
+    *PAGE_STATE,
+    prevent_initial_call=True,
+)
+def show_cause(hypothesis, unit, client, folder, fleet):
+    """The back of the card: the evidence of the chosen cause. Cleared when the table comes back, so
+    the hidden face holds no charts."""
+    if not hypothesis:
+        return None, "opp-flip"
+    data = week_data(client, folder, fleet)
+    if data is None:
+        raise PreventUpdate
+    try:
+        evidence = evidence_data.cause_evidence(data, unit, hypothesis)
+    except Exception:
+        logger.exception("Operación y rendimiento: could not build the evidence of %s / %s", unit, hypothesis)
+        evidence = None
+    return views.cause_detail(evidence), "opp-flip opp-flip--back"
 
 
 @callback(
@@ -351,21 +409,36 @@ BOX_PX_PER_UNIT = 30        # below this a box is unreadable: the boxes figure t
     Output("opp-ramp-graph", "figure"),
     Output("opp-ramp-caption", "children"),
     Output("opp-ramp-graph", "style"),
+    Output("opp-ramp-how", "children"),
     Input("opp-ramp-select", "value"),
     Input("opp-ramp-metric", "value"),
     Input("opp-unit", "value"),
     *PAGE_STATE,
 )
 def update_ramp(rampa_id, metric, unit, client, folder, fleet):
+    """One box per truck on the selected ramp: power on the grade, speed or IV (the metric dropdown)."""
     data = week_data(client, folder, fleet)
     if data is None:
         raise PreventUpdate
+    metric = metric if metric in charts.RAMP_METRICS else charts.RAMP_METRICS[0]
     climbs = op.ramp_climbs(data.pasadas, rampa_id)
     caption = t("opp.panel.ramp.caption", n=charts.fmt(len(climbs), 0), trucks=climbs["unidad"].nunique()) if rampa_id else ""
-    figure = charts.ramp_box_figure(climbs, data.camiones, metric or "hp_pendiente", selected=unit,
-                                    height=charts.MAP_HEIGHT)
+    figure = charts.ramp_box_figure(climbs, data.camiones, metric, selected=unit, height=charts.MAP_HEIGHT)
     style = {"minWidth": f"{BOX_PX_PER_UNIT * climbs['unidad'].nunique() + 120}px"}
-    return figure, caption, style
+    return figure, caption, style, t(f"opp.panel.ramp.how.{metric}")
+
+
+# The ramp boxes' metric the fleet map can also show (power on the grade has no value per 100 m).
+MAP_COLOR_OF_METRIC = {"v_kmh": "velocidad", "iv": "iv"}
+
+
+@callback(Output("opp-map-color", "value"), Input("opp-ramp-metric", "value"), prevent_initial_call=True)
+def follow_ramp_metric(metric):
+    """Speed (or IV) chosen in the ramp boxes: the map shows it too, so the slow ramp is found on it."""
+    color = MAP_COLOR_OF_METRIC.get(metric)
+    if color is None:
+        raise PreventUpdate
+    return color
 
 
 # ------------------------------------------------------------------------------------------------
@@ -446,29 +519,41 @@ def toggle_fleet_columns(clicks):
             "true" if expanded else "false")
 
 
-def _map_caption(segments) -> str:
-    """How many ramps are drawn, and the most demanding ones (median grade of their stretches)."""
+def _map_caption(segments, color_by: str = "iv") -> str:
+    """How many ramps are drawn, and the most demanding ones (median grade of their stretches); with
+    the speed coloring, also the slowest ones (median speed of their stretches)."""
     if segments.empty:
         return ""
-    ramps = charts.ramp_demand(segments).head(charts.DEMANDING_RAMPS)
+    demand = charts.ramp_demand(segments)
+    ramps = demand.head(charts.DEMANDING_RAMPS)
     hardest = ", ".join(f"{r.rampa_id} ({charts.fmt(r.pend_pct, 1)} %)" for r in ramps.itertuples())
-    return t("opp.panel.map.caption", n=segments["rampa_id"].nunique(), hardest=hardest)
+    caption = t("opp.panel.map.caption", n=segments["rampa_id"].nunique(), hardest=hardest)
+    if color_by == "velocidad":
+        slow = demand.dropna(subset=["v_kmh"]).sort_values("v_kmh").head(charts.DEMANDING_RAMPS)
+        slowest = ", ".join(f"{r.rampa_id} ({charts.fmt(r.v_kmh, 1)} km/h)" for r in slow.itertuples())
+        caption += " · " + t("opp.panel.map.caption_slowest", slowest=slowest)
+    return caption
 
 
 @callback(
     Output("opp-map", "figure"),
     Output("opp-map-caption", "children"),
+    Output("opp-map-how", "children"),
     Input("opp-map-base", "value"),
     Input("opp-ramp-select", "value"),
+    Input("opp-map-color", "value"),
     *PAGE_STATE,
 )
-def update_map(base, rampa_id, client, folder, fleet):
-    """Fleet view: demand (band) and the fleet's performance (path color) on one map."""
+def update_map(base, rampa_id, color_by, client, folder, fleet):
+    """Fleet view: demand (band) and the fleet's performance (path color: IV per ramp or speed per
+    100 m) on one map."""
     week = _week(folder)
     if not client or week is None:
         raise PreventUpdate
+    color_by = color_by if color_by in charts.MAP_COLORS else charts.MAP_COLORS[0]
     _points, segments = op.ramp_map_data(client, week, fleet)
-    return charts.fleet_ramp_map_figure(segments, base or "satelite", rampa_id), _map_caption(segments)
+    figure = charts.fleet_ramp_map_figure(segments, base or "satelite", rampa_id, color_by)
+    return figure, _map_caption(segments, color_by), t(f"opp.panel.map.how.{color_by}")
 
 
 @callback(

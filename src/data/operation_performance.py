@@ -6,6 +6,10 @@ silver -> gold) and uploads it to S3; the S3 downloader mirrors it under
     data/operation-performance/<client>/gold/WeekNNYearYYYY/*.parquet      panels
     data/operation-performance/<client>/silver/WeekNNYearYYYY/calidad.parquet  data quality
 
+The gold week also carries the pipeline's verification of causes (`verificacion.parquet`: one row per
+unit and hypothesis with its verdict; OP-PE docs/verificacion_causas.md). A week without it (processed
+before the stage existed) shows the unit's evidence without its causes.
+
 A week folder is complete only when it holds ``manifest.json`` (the pipeline writes it last), so a
 week without one is never listed. The dashboard does not recompute the method: it reads, filters
 and aggregates the gold tables. The rules (decision thresholds, base population, main ramp) are the
@@ -40,6 +44,7 @@ MANIFEST = "manifest.json"
 # `potencia` and `escape` only for Capstone (Komatsu 830E, engine power and per-cylinder exhaust).
 GOLD_TABLES = ("camiones", "pasadas_eval", "camion_dia", "rampas", "curvas", "frenos", "potencia", "escape")
 QUALITY_TABLE = "calidad"   # silver data quality per truck and day
+VERIFICATION_TABLE = "verificacion"   # gold: verdict of each possible cause per truck (OP-PE verificacion/)
 # Silver 100 m segments: the GPS position of every climb, for the map of ramps. Only these columns
 # are read (the file is 10-45 MB per week).
 TRAMOS_TABLE = "tramos"
@@ -75,6 +80,22 @@ MIN_CLIMBS = 10             # fewer loaded full-throttle climbs in the week: Sin
 
 # Severity tier (shared/severity.py) of each decision: one severity scale for the whole dashboard.
 DECISION_TIER = {CONFORME: "bajo", SEGUIMIENTO: "atencion", REVISAR: "alto", SIN_DATOS: None}
+
+# --- Verification of causes (verificacion.veredicto), strongest first (its `orden`) --------------
+CONFIRMADA = "Confirmada"           # telemetry and oil agree
+APOYADA = "Apoyada"                 # one source abnormal and it goes with the slow days
+NO_DESCARTABLE = "No descartable"   # no direct measure to rule it out (Capstone: overload, no weighing)
+DATO_MALO = "Dato malo"             # the finding is an impossible reading (a sensor, not the truck)
+PARCIAL = "Parcial"                 # abnormal, but it does not go with the slow days
+DESCARTADA = "Descartada"
+SIN_VERIFICAR = "Sin datos"
+VERDICTS = (CONFIRMADA, APOYADA, NO_DESCARTABLE, DATO_MALO, PARCIAL, DESCARTADA, SIN_VERIFICAR)
+# The unit's possible causes: the verdicts its table lists. Parcial, Descartada and Sin datos are only
+# counted under it.
+POSSIBLE_VERDICTS = (CONFIRMADA, APOYADA, NO_DESCARTABLE, DATO_MALO)
+# "No descartable" with no finding of its own (the telemetry normal or missing) is the pipeline's
+# standing caveat for every Capstone truck (no weighing), not something the unit shows: not listed.
+NO_FINDING = ("", "—", "normal contra la flota")
 
 # Causes that do not point at the engine (CDA: road, traffic or load; Capstone: electric drive,
 # load or road). They are drawn neutral so the engine causes stand out.
@@ -235,6 +256,7 @@ class WeekData:
     potencia: Optional[pd.DataFrame] = None
     escape: Optional[pd.DataFrame] = None
     calidad: Optional[pd.DataFrame] = None
+    verificacion: Optional[pd.DataFrame] = None
 
     @property
     def fleets(self) -> List[str]:
@@ -267,6 +289,7 @@ def load_week(client: str, week: Week, root=None) -> WeekData:
         data.camiones["decision"] = data.camiones["decision"].replace(PIPELINE_DECISION_NAMES)
     if (client_root(client, root) / SILVER / week.folder / MANIFEST).is_file():
         data.calidad = load_table(client, week, QUALITY_TABLE, SILVER, root=root)
+    data.verificacion = load_table(client, week, VERIFICATION_TABLE, GOLD, root=root)
     return data
 
 
@@ -294,8 +317,50 @@ def filter_fleet(data: WeekData, fleet: Optional[str]) -> WeekData:
         data,
         camiones=by_fleet(data.camiones), pasadas=pasadas, camion_dia=by_fleet(data.camion_dia),
         curvas=curvas, frenos=by_fleet(data.frenos), potencia=by_fleet(data.potencia),
-        escape=by_fleet(data.escape), calidad=by_fleet(data.calidad),
+        escape=by_fleet(data.escape), calidad=by_fleet(data.calidad), verificacion=by_fleet(data.verificacion),
     )
+
+
+# ------------------------------------------------------------------------------------------------
+# Verification of causes
+# ------------------------------------------------------------------------------------------------
+
+def _has_finding(texts: pd.Series) -> pd.Series:
+    """True where the pipeline's evidence text says something (not "—" nor "normal contra la flota")."""
+    return ~texts.astype(object).fillna("").astype(str).str.strip().isin(NO_FINDING).astype(bool)
+
+
+def unit_causes(verificacion: Optional[pd.DataFrame], unit: Optional[str]) -> pd.DataFrame:
+    """The unit's possible causes, strongest verdict first: Confirmada, Apoyada, No descartable (only
+    with a finding of its own: an abnormal value or an oil sample out of limits) and Dato malo."""
+    if verificacion is None or verificacion.empty or not unit:
+        return pd.DataFrame()
+    rows = verificacion[(verificacion["unidad"] == unit) & verificacion["veredicto"].isin(POSSIBLE_VERDICTS)]
+    standing = (rows["veredicto"] == NO_DESCARTABLE) & ~(_has_finding(rows["telemetria"]) | _has_finding(rows["aceite"]))
+    rows = rows[~standing].copy()
+    rows["_orden"] = rows["veredicto"].map({v: i for i, v in enumerate(VERDICTS)})
+    return rows.sort_values(["_orden", "causa"], kind="stable").drop(columns="_orden").reset_index(drop=True)
+
+
+def units_with_causes(verificacion: Optional[pd.DataFrame]) -> List[Tuple[str, str]]:
+    """(unit, strongest verdict) of every unit with a possible cause in the week: strongest first,
+    then in natural unit order."""
+    if verificacion is None or verificacion.empty:
+        return []
+    found = []
+    for unit in verificacion["unidad"].dropna().unique():
+        causes = unit_causes(verificacion, unit)
+        if not causes.empty:
+            found.append((str(unit), causes["veredicto"].iloc[0]))
+    return sorted(found, key=lambda item: (VERDICTS.index(item[1]), unit_sort_key(item[0])))
+
+
+def unit_checked(verificacion: Optional[pd.DataFrame], unit: Optional[str]) -> Dict[str, int]:
+    """How many hypotheses of the unit got each verdict ({} when the week was not verified)."""
+    if verificacion is None or verificacion.empty or not unit:
+        return {}
+    counts = verificacion.loc[verificacion["unidad"] == unit, "veredicto"].value_counts()
+    return {v: int(counts[v]) for v in VERDICTS if v in counts}
 
 
 def load_history(client: str, fleet: Optional[str] = None, root=None) -> pd.DataFrame:
