@@ -13,24 +13,21 @@ from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
 from src.data.loaders import load_silver_telemetry_week, _data_path
+from src.data.telemetry_health import load_health_snapshot
+from dashboard.components import telemetry_health_view as health_view
 from dashboard.components.telemetry_charts import (
     STATUS_COLORS,
-    build_fleet_heatmap,
-    build_heatmap_insights,
     build_signal_timeseries_card,
-    translate_system,
 )
 from dashboard.components.telemetry_report import (
-    build_fleet_matrix_rows,
-    build_fleet_priority_rows,
     build_signal_rows,
     build_system_rows,
     client_facing_manifest,
     client_facing_text,
-    filter_fleet_snapshot,
     format_urgency,
     load_telemetry_snapshot,
     _events_for_signal_cached,
+    _load_equipment_models,
 )
 from dashboard.tabs.tab_telemetry_fleet import create_telemetry_fleet_layout
 from dashboard.tabs.tab_telemetry_unit_detail import create_telemetry_unit_detail_layout
@@ -40,12 +37,13 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+# --- Header and fleet view: telemetry health views (src/data/telemetry_health.py, D-112 of the ETL) ---
+
 @callback(Output('telemetry-availability-notice', 'children'), Input('client-selector', 'value'))
 def update_telemetry_availability(client):
     if not client:
         return html.Div()
-    snapshot = load_telemetry_snapshot(client)
-    if snapshot.unit_health.empty and snapshot.system_health.empty:
+    if not load_health_snapshot(client).available:
         return html.Div([
             dbc.Alert([
                 html.I(className="fas fa-info-circle me-2"),
@@ -68,20 +66,19 @@ def update_telemetry_source_status(client):
     [Input('telemetry-health-tabs', 'value'), Input('client-selector', 'value')],
 )
 def update_reference_date(active_tab, client):
-    """Show the materialized evaluation identity and refresh when client changes."""
+    """"Datos hasta <día del snapshot>", and a badge when the client's feed is paused."""
     if not client:
         raise PreventUpdate
-    manifest = client_facing_manifest(load_telemetry_snapshot(client).manifest)
-    if not manifest:
+    snapshot = load_health_snapshot(client)
+    day = health_view.data_until(snapshot)
+    if day is None:
         return html.Small(t("telemetry_callbacks.sin_datos_de_referencia"), className="text-muted")
-    week = manifest.get('evaluation_week', '?')
-    year = manifest.get('evaluation_year', '?')
-    timestamp = str(manifest.get('execution_timestamp', ''))
-    date_str = timestamp[:10] if timestamp else ''
-    return html.Div([
-        html.Small([html.I(className="fas fa-calendar-alt me-1"), t("telemetry_callbacks.semana", week=week, year=year)], className="d-block text-muted"),
-        html.Small([html.I(className="fas fa-sync-alt me-1"), t("telemetry_callbacks.actualizado", date_str=date_str)], className="d-block text-muted") if date_str else html.Span(),
-    ])
+    children = [html.Span([t("telemetry_health.data_until"), " ", html.Strong(f"{day:%d-%m-%Y}")],
+                          className="small text-muted")]
+    if health_view.feed_paused(snapshot):
+        children.append(dbc.Badge(t("telemetry_health.feed_paused"), color="warning", text_color="dark",
+                                  pill=True, className="ms-2"))
+    return html.Div(children, className="d-flex align-items-center")
 
 
 @callback(Output('telemetry-health-tab-content', 'children'), Input('telemetry-health-tabs', 'value'))
@@ -94,17 +91,14 @@ def render_telemetry_health_tab(active_tab):
 
 
 @callback(
-    [Output('telemetry-fleet-model-filter', 'options'), Output('telemetry-fleet-system-filter', 'options'), Output('telemetry-fleet-system-filter', 'value')],
+    Output('telemetry-fleet-model-filter', 'options'),
     [Input('telemetry-health-tabs', 'value'), Input('client-selector', 'value')],
 )
 def populate_fleet_filters(active_tab, client):
     if active_tab != 'fleet-overview' or not client:
         raise PreventUpdate
-    snapshot = load_telemetry_snapshot(client)
-    models = sorted(set(snapshot.equipment_models.values()))
-    systems = sorted({str(v) for v in snapshot.system_health.get('system', pd.Series(dtype=str)).map(translate_system).dropna()})
-    options = [{'label': system, 'value': system} for system in systems]
-    return ([{'label': model, 'value': model} for model in models], options, systems)
+    models = health_view.model_options(load_health_snapshot(client), _load_equipment_models(client.lower()))
+    return [{'label': model, 'value': model} for model in models]
 
 
 def _with_status_labels(rows: list[dict], columns) -> list[dict]:
@@ -116,235 +110,100 @@ def _with_status_labels(rows: list[dict], columns) -> list[dict]:
     ]
 
 
-def _kpi_card(label: str, value, icon: str, color: str, bg_color: str) -> dbc.Col:
-    return dbc.Col([
-        dbc.Card([
-            dbc.CardBody([
-                html.Div([
-                    html.I(className=f"{icon} fa-2x text-{color} mb-2"),
-                    html.H6(label, className="text-muted text-uppercase mb-2", style={'fontSize': '0.78rem', 'letterSpacing': '0.4px'}),
-                    html.H2(str(value), className=f"text-{color} mb-0 fw-bold")
-                ], className="text-center")
-            ])
-        ], className="shadow-sm border-0", style={'backgroundColor': bg_color})
-    ], xs=6, md=2, lg=2)
+def _priority_cards(counts: dict) -> dbc.Row:
+    """How many units per review priority (mockup: "Revisar ahora", "Programar revisión"...)."""
+    cards = []
+    for priority in health_view.PRIORITIES:
+        style = health_view.PRIORITY_STYLE[priority]
+        border, background = style["card"]
+        cards.append(dbc.Col(html.Div([
+            html.Span(str(counts.get(priority, 0)), className="me-2",
+                      style={"fontSize": "26px", "fontWeight": "700", "color": style["color"]}),
+            html.Span(health_view.priority_card_text(priority), style={"fontSize": "14px"}),
+        ], style={"border": f"1px solid {border}", "background": background, "borderRadius": "10px",
+                  "padding": "12px 16px"}), xs=6, md=3))
+    return dbc.Row(cards, className="g-2")
 
 
-def _priority_table(rows: list[dict]):
+def _fleet_table(rows: list[dict], components: list[str]):
+    """One table in review order: a cell stands out only when it needs attention (mockup "1 · Flota")."""
     if not rows:
         return dbc.Alert(t("telemetry_callbacks.no_hay_unidades_para_los_filtros"), color="info")
-    columns = [
-        {'name': t("alerts_general.filter_unit"), 'id': 'unit'},
-        {'name': t("health_index_callbacks.modelo"), 'id': 'model'},
-        {'name': t("fleet_overview.col_status"), 'id': 'overall_status'},
-        {'name': t("telemetry_callbacks.sistemas_afectados"), 'id': 'systems_in_alert', 'type': 'numeric'},
-        {'name': t("telemetry_callbacks.sistema_principal"), 'id': 'top_system'},
-        {'name': t("tab_telemetry_unit_detail.senal_principal"), 'id': 'top_signal_display'},
-        {'name': t("telemetry_callbacks.urgencia"), 'id': 'urgency_display'},
-        {'name': t("telemetry_callbacks.accion_recomendada"), 'id': 'recommended_action'},
-        {'name': 'top_system_raw', 'id': 'top_system_raw'},
-        {'name': 'top_signal', 'id': 'top_signal'},
-    ]
-    data = []
-    for row in rows:
-        item = dict(row)
-        item['urgency_display'] = format_urgency(item.get('urgency'))
-        item['recommended_action'] = item.get('recommended_action') or '-'
-        data.append(item)
-    return dash_table.DataTable(
-        id='telemetry-fleet-priority-table',
-        columns=columns,
-        data=data,
-        row_selectable='single',
-        selected_rows=[],
-        sort_action='native',
-        filter_action='native',
-        page_size=12,
-        tooltip_data=[
-            {'recommended_action': {'value': row.get('recommended_action') or '', 'type': 'markdown'}}
-            for row in data
-        ],
-        tooltip_duration=None,
-        style_table={'overflowX': 'auto'},
-        style_header={'backgroundColor': '#2c3e50', 'color': 'white', 'fontWeight': 'bold', 'textAlign': 'center'},
-        style_cell={'padding': '8px', 'fontSize': '12px', 'whiteSpace': 'normal', 'height': 'auto', 'textAlign': 'center'},
-        style_cell_conditional=[
-            {'if': {'column_id': 'unit'}, 'textAlign': 'left', 'fontWeight': '600'},
-            {'if': {'column_id': 'top_system'}, 'textAlign': 'left'},
-            {'if': {'column_id': 'top_signal_display'}, 'textAlign': 'left'},
-            {'if': {'column_id': 'recommended_action'}, 'textAlign': 'left', 'minWidth': '260px', 'maxWidth': '420px'},
-            {'if': {'column_id': 'top_system_raw'}, 'display': 'none'},
-            {'if': {'column_id': 'top_signal'}, 'display': 'none'},
-        ],
-        style_data_conditional=[
-            {'if': {'filter_query': '{overall_status} = "Anormal"'}, 'backgroundColor': 'rgba(231, 76, 60, .12)', 'color': '#b02a37', 'fontWeight': 'bold'},
-            {'if': {'filter_query': '{overall_status} = "Alerta"'}, 'backgroundColor': 'rgba(243, 156, 18, .12)', 'color': '#856404', 'fontWeight': 'bold'},
-            {'if': {'filter_query': '{overall_status} = "InsufficientData"'}, 'backgroundColor': 'rgba(149, 165, 166, .15)', 'color': '#657174'},
-            {'if': {'filter_query': '{overall_status} = "Normal"', 'column_id': 'overall_status'}, 'color': '#198754'},
-        ],
-    )
-
-
-# Status color conventions mirrored from the oil fleet heatmap
-# (dashboard/callbacks/machines_callbacks.py: _STATUS_BG/_STATUS_FG for
-# component-level cells, _MACHINE_STATUS_BG/_MACHINE_STATUS_FG for the
-# machine-level summary column) so both general tables read the same way.
-_SYSTEM_STATUS_BG = {'Normal': '#d4edda', 'Alerta': '#fff3cd', 'Anormal': '#f8d7da', 'InsufficientData': '#eef0f2'}
-_SYSTEM_STATUS_FG = {'Normal': '#155724', 'Alerta': '#856404', 'Anormal': '#721c24', 'InsufficientData': '#657174'}
-_OVERALL_STATUS_BG = {'Normal': '#28a745', 'Alerta': '#ffc107', 'Anormal': '#dc3545', 'InsufficientData': '#6c757d'}
-_OVERALL_STATUS_FG = {'Normal': '#ffffff', 'Alerta': '#000000', 'Anormal': '#ffffff', 'InsufficientData': '#ffffff'}
-
-
-def _fleet_status_table(rows: list[dict], systems: list[str]):
-    """Render one fleet matrix with a system action tooltip per cell."""
-    if not rows:
-        return dbc.Alert(t("telemetry_callbacks.no_hay_unidades_para_los_filtros"), color="info")
-    rows = _with_status_labels(rows, [*systems, "overall_status"])
+    data = [dict(row, why_cell=f"**{row['why']}**" + (f"  \n{row['since']}" if row['since'] else "")) for row in rows]
     columns = [
         {"name": t("alerts_general.filter_unit"), "id": "unit"},
         {"name": t("health_index_callbacks.modelo"), "id": "model"},
-        *[{"name": system, "id": system} for system in systems],
-        {"name": t("fleet_overview.col_status"), "id": "overall_status"},
-    ]
-    tooltip_data = []
-    for row in rows:
-        tooltip_data.append({
-            system: {
-                "value": t("telemetry_callbacks.estado_accion", row_get_system_ins=row.get(system) or status_label('InsufficientData'), row_get__system_ac=row.get('_system_actions', {}).get(system, t("telemetry_report.sin_accion_recomendada_registrada"))),
-                "type": "markdown",
-            }
-            for system in systems
-        })
-    cell_conditional = [
-        {"if": {"column_id": "unit"}, "textAlign": "left", "fontWeight": "600", "minWidth": "80px"},
-        {"if": {"column_id": "model"}, "textAlign": "left"},
-        {"if": {"column_id": "overall_status"}, "minWidth": "110px"},
+        *[{"name": health_view.component_text(code), "id": code} for code in components],
+        {"name": t("fleet_overview.col_status"), "id": "status"},
+        {"name": t("telemetry_health.col_priority"), "id": "priority"},
+        {"name": t("telemetry_health.col_explains"), "id": "why_cell", "presentation": "markdown"},
     ]
     data_conditional = []
-    for column_id in systems:
-        for state, background in _SYSTEM_STATUS_BG.items():
-            data_conditional.append({
-                "if": {"filter_query": f'{{{column_id}}} = "{status_label(state)}"', "column_id": column_id},
-                "backgroundColor": background,
-                "color": _SYSTEM_STATUS_FG[state],
-                "fontWeight": "bold",
-                "textAlign": "center",
-            })
-    for state, background in _OVERALL_STATUS_BG.items():
+    for status in health_view.STATUSES:
+        label = health_view.status_text(status)
+        for code in components:
+            data_conditional.append({"if": {"filter_query": f'{{{code}}} = "{label}"', "column_id": code},
+                                     **health_view.STATUS_CELL[status]})
+        data_conditional.append({"if": {"filter_query": f'{{status}} = "{label}"', "column_id": "status"},
+                                 **health_view.STATUS_SOLID[status], "fontWeight": "700"})
+    for priority in health_view.PRIORITIES:
+        style = health_view.PRIORITY_STYLE[priority]
         data_conditional.append({
-            "if": {"filter_query": f'{{overall_status}} = "{status_label(state)}"', "column_id": "overall_status"},
-            "backgroundColor": background,
-            "color": _OVERALL_STATUS_FG[state],
-            "fontWeight": "bold",
-            "textAlign": "center",
-            "fontSize": "13px",
-            "borderLeft": f"3px solid {background}",
+            "if": {"filter_query": f'{{priority}} = "{health_view.priority_text(priority)}"', "column_id": "priority"},
+            "color": style["color"], "fontWeight": style["fontWeight"], "borderLeft": f"4px solid {style['dot']}",
         })
     return dash_table.DataTable(
         id="telemetry-fleet-status-table",
         columns=columns,
-        data=rows,
+        data=data,
         active_cell=None,
         cell_selectable=True,
-        tooltip_data=tooltip_data,
-        tooltip_duration=None,
-        css=[{'selector': '.dash-table-tooltip', 'rule': 'max-width: 400px; white-space: normal;'}],
-        sort_action="native",
+        markdown_options={"html": False},
+        sort_action="none",
         page_action="native",
         page_size=25,
         style_table={"overflowX": "auto"},
         style_header={'backgroundColor': '#343a40', 'color': 'white', 'fontWeight': 'bold',
-                      'textAlign': 'center', 'fontSize': '11px'},
-        style_cell={'textAlign': 'center', 'padding': '6px 10px', 'fontSize': '11px',
-                    'minWidth': '75px', 'whiteSpace': 'nowrap'},
-        style_cell_conditional=cell_conditional,
+                      'textAlign': 'center', 'fontSize': '12px'},
+        style_cell={'textAlign': 'center', 'padding': '8px 10px', 'fontSize': '12px', 'minWidth': '88px',
+                    'whiteSpace': 'normal', 'height': 'auto'},
+        style_cell_conditional=[
+            {"if": {"column_id": "unit"}, "textAlign": "left", "fontWeight": "700", "minWidth": "70px"},
+            {"if": {"column_id": "model"}, "textAlign": "left"},
+            {"if": {"column_id": "priority"}, "textAlign": "left", "whiteSpace": "nowrap"},
+            {"if": {"column_id": "why_cell"}, "textAlign": "left", "minWidth": "240px"},
+        ],
         style_data_conditional=data_conditional,
+        css=[{"selector": ".dash-cell.column-why_cell p", "rule": "margin: 0;"}],
     )
 
 
 @callback(
-    Output('telemetry-fleet-table-container', 'children'),
+    [
+        Output('telemetry-fleet-table-container', 'children'),
+        Output('telemetry-fleet-priority-cards', 'children'),
+        Output('telemetry-fleet-subtitle', 'children'),
+    ],
     [
         Input('telemetry-health-tabs', 'value'),
         Input('client-selector', 'value'),
         Input('telemetry-fleet-model-filter', 'value'),
         Input('telemetry-fleet-status-filter', 'value'),
-        Input('telemetry-fleet-system-filter', 'value'),
     ],
 )
-def update_fleet_overview(active_tab, client, model, statuses, systems):
+def update_fleet_overview(active_tab, client, model, statuses):
     if active_tab != 'fleet-overview' or not client:
         raise PreventUpdate
     try:
-        snapshot = load_telemetry_snapshot(client)
-        if model and model not in set(snapshot.equipment_models.values()):
-            model = None
-        valid_systems = set(snapshot.system_health.get('system', pd.Series(dtype=str)).map(translate_system).dropna())
-        systems = [system for system in (systems or []) if system in valid_systems]
-        unit_health, _ = filter_fleet_snapshot(snapshot, model, statuses, systems)
-        # Keep the complete system snapshot for main-system navigation; the
-        # selector controls visible columns only and must not change the case.
-        _, all_system_health = filter_fleet_snapshot(snapshot, model, statuses, [])
-        system_health = all_system_health
-        rows, visible = build_fleet_matrix_rows(snapshot, unit_health, all_system_health, systems)
-        return _fleet_status_table(rows, visible)
-        if unit_health.empty:
-            empty = dbc.Alert(t("telemetry_callbacks.no_hay_unidades_para_los_filtros"), color="info")
-            return empty
-
-        counts = unit_health.get('overall_status', pd.Series(dtype=str)).value_counts()
-        kpi = dbc.Row([
-            _kpi_card(t("telemetry_callbacks.total"), len(unit_health), "fas fa-truck", "info", "#f0f8ff"),
-            _kpi_card(t("erp.condition.normal"), int(counts.get('Normal', 0)), "fas fa-check-circle", "success", "#f0fff4"),
-            _kpi_card(t("erp.condition.alerta"), int(counts.get('Alerta', 0)), "fas fa-exclamation-circle", "warning", "#fffcf0"),
-            _kpi_card(t("erp.condition.anormal"), int(counts.get('Anormal', 0)), "fas fa-times-circle", "danger", "#fff5f5"),
-            _kpi_card(t("alerts_report.sin_evidencia"), int(counts.get('InsufficientData', 0)), "fas fa-question-circle", "secondary", "#f3f4f5"),
-        ], className="g-3 mb-4 justify-content-center")
-
-        heatmap = build_fleet_heatmap(system_health, unit_health)
-        insights = build_heatmap_insights(system_health, unit_health)
-        insight_row = dbc.Row([
-            dbc.Col([html.Small(t("telemetry_callbacks.unidad_mas_riesgosa"), className="text-muted d-block"), html.Strong(insights['most_risky_unit'])], className="text-center", md=4),
-            dbc.Col([html.Small(t("telemetry_callbacks.sistema_con_mayor_riesgo"), className="text-muted d-block"), html.Strong(insights['most_critical_system'])], className="text-center", md=4),
-            dbc.Col([html.Small(t("telemetry_callbacks.estado_mas_critico"), className="text-muted d-block"), html.Strong(insights.get('most_critical_status', '-'), className="text-danger")], className="text-center", md=4),
-        ], className="g-2 py-2 border rounded bg-light")
-        rows = build_fleet_priority_rows(snapshot, unit_health, system_health)
-        rows, visible = build_fleet_matrix_rows(snapshot, unit_health, system_health, systems)
-        return _fleet_status_table(rows, visible)
+        snapshot = load_health_snapshot(client)
+        rows = health_view.fleet_rows(snapshot, _load_equipment_models(client.lower()), model, statuses)
+        subtitle = t("telemetry_health.fleet_subtitle", count=len(rows))
+        return (_fleet_table(rows, health_view.fleet_components(snapshot)),
+                _priority_cards(health_view.priority_counts(rows)), subtitle)
     except Exception as exc:
         logger.exception("Error en Vista de Flota: %s", exc)
         error = dbc.Alert(t("telemetry_callbacks.error_cargando_datos_de_telemetria", exc=exc), color="danger")
-        return error
-
-
-# Legacy selected-unit summary retained as a helper for backwards compatibility;
-# the fleet matrix no longer renders a separate summary card.
-def _legacy_selected_fleet_unit(selected_rows, client, model, statuses, systems, table_data, visible_data):
-    [
-        Input('telemetry-fleet-priority-table', 'selected_rows'),
-        Input('client-selector', 'value'),
-        Input('telemetry-fleet-model-filter', 'value'),
-        Input('telemetry-fleet-status-filter', 'value'),
-        Input('telemetry-fleet-system-filter', 'value'),
-    ],
-    [State('telemetry-fleet-priority-table', 'data'), State('telemetry-fleet-priority-table', 'derived_viewport_data')],
-    prevent_initial_call=True,
-def update_selected_fleet_unit(selected_rows, client, model, statuses, systems, table_data, visible_data):
-    table_data = visible_data or table_data
-    if not selected_rows or not table_data or not client:
-        return html.Div()
-    row = table_data[selected_rows[0]]
-    return dbc.Card([
-        dbc.CardHeader([html.I(className="fas fa-robot me-2"), t("telemetry_callbacks.resumen_de", row_get_unit=row.get('unit', '-'))]),
-        dbc.CardBody([
-            html.P(row.get('description') or t("telemetry_callbacks.sin_descripcion_ia_disponible"), className="mb-1"),
-            html.P(row.get('explaining') or "", className="text-muted mb-1", style={'whiteSpace': 'pre-wrap'}),
-            html.Div([
-                html.I(className="fas fa-wrench me-1"),
-                html.Strong(t("telemetry_callbacks.accion")), row.get('recommended_action') or t("telemetry_callbacks.sin_accion_recomendada_disponible")
-            ], className="text-primary")
-        ])
-    ], className="shadow-sm mb-4", style={'borderLeft': '4px solid #3498db'})
+        return error, None, None
 
 
 @callback(
@@ -357,20 +216,26 @@ def update_selected_fleet_unit(selected_rows, client, model, statuses, systems, 
     prevent_initial_call=True,
 )
 def navigate_from_fleet(active_cell, table_data, visible_data):
-    table_data = visible_data or table_data
-    unit = system = signal = None
-    source = None
-    if active_cell and table_data:
-        row = table_data[active_cell.get('row', 0)]
-        column_id = active_cell.get('column_id')
-        unit = row.get('unit')
-        system = row.get('_system_map', {}).get(column_id) if column_id else None
-        if not system:
-            system = row.get('_top_system_raw') or None
-        source = 'fleet_matrix'
-    if not unit:
+    """A click on a unit's row opens its detail; on a component cell, with that component chosen."""
+    target = fleet_navigation_target(active_cell, visible_data or table_data)
+    if target is None:
         raise PreventUpdate
-    return 'unit-detail', {'unit': unit, 'system': system, 'signal': signal, 'source': source}
+    return 'unit-detail', target
+
+
+def fleet_navigation_target(active_cell, rows) -> dict | None:
+    if not active_cell or not rows:
+        return None
+    index = active_cell.get('row', 0)
+    if index >= len(rows):
+        return None
+    row = rows[index]
+    column = active_cell.get('column_id')
+    component = column if column and f"_{column}" in row else row.get('_dominant_component')
+    # `system` keeps the key the unit detail reads until it moves to components (phase 2).
+    return {'unit': row.get('unit'), 'component': component, 'system': component, 'signal': None,
+            'source': 'fleet_matrix'}
+
 
 
 @callback(
