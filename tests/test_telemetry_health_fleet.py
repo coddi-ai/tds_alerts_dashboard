@@ -41,7 +41,7 @@ def test_rows_follow_review_priority_and_say_what_explains_them(snapshot):
 
 
 def test_component_columns_come_from_the_snapshot_day(snapshot):
-    assert view.fleet_components(snapshot) == ["ENGINE"]
+    assert view.fleet_components(snapshot) == ["ENGINE", "TRANSMISSION"]
 
 
 def test_filters_use_raw_codes(snapshot):
@@ -85,7 +85,7 @@ def test_the_callback_renders_cards_and_one_table(snapshot):
 
     table, cards, subtitle = update_fleet_overview("fleet-overview", "cda", None, None)
     assert isinstance(table, dash_table.DataTable) and table.id == "telemetry-fleet-status-table"
-    assert [c["id"] for c in table.columns] == ["unit", "model", "ENGINE", "status", "priority", "why_cell"]
+    assert [c["id"] for c in table.columns] == ["unit", "model", "ENGINE", "TRANSMISSION", "status", "priority", "why_cell"]
     assert table.data[0]["why_cell"] == "**Motor › Refrigeración**  \nanormal desde hace 4 días"
     assert subtitle.startswith("4 unidades") and cards is not None
     empty, _, _ = update_fleet_overview("fleet-overview", "cda", "XYZ", None)

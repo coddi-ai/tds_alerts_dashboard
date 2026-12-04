@@ -29,8 +29,8 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
 |---|---|---|
 | 0 | Lectura (`src/data/telemetry_health.py`), filtro de unidades, exclusión de `signals_minute` en la descarga | Hecha |
 | 1 | Vista de Flota: tarjetas por prioridad, una tabla en orden de revisión con columnas por componente y "lo explica", filtros modelo/estado, "Datos hasta" y aviso de feed pausado, clic al detalle | Hecha |
-| 2 | Detalle de Unidad: texto de la unidad y qué revisar, componentes con franja de 30 días, grupos, señales | Pendiente |
-| 3 | Evidencia: gráfico diario de `signal_daily` con límites, mediana móvil de 7 días y pre-alertas | Pendiente |
+| 2 | Detalle de Unidad: estado y prioridad de la unidad, por qué y qué revisar, componentes con franja de 30 días, grupos funcionales del componente elegido | Hecha |
+| 3 | Evidencia del grupo elegido: señales con su motivo, gráfico diario de `signal_daily` y cuatro cifras de respaldo | Hecha |
 | 4 | Resumen lee las tablas nuevas; se retira el código y las fuentes del pipeline anterior | Pendiente |
 
 ## Vista de Flota
@@ -41,9 +41,32 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
 - El modelo sale de `telemetry/config/{cliente}/equipment_registry.yaml`, como antes; si falta, del snapshot.
 - Un clic en una celda de componente abre el detalle con ese componente; en cualquier otra celda, con el
   componente que explica el estado de la unidad.
-- Mientras el detalle no pase a las tablas nuevas (fase 2), recibe el componente en la clave `system` de
-  `telemetry-navigation-state`. Las fases 1 y 2 deben desplegarse juntas.
 - Los nombres de grupos y señales vienen de las referencias del ETL, en español.
+
+## Detalle de Unidad
+
+- Encabezado: estado, prioridad, desde cuándo y el motivo de la prioridad (`priority_reason`).
+- "Por qué está…": el texto de la unidad de `analyses`, sin el "Qué revisar" que el ETL le agrega; los
+  chequeos se listan aparte desde los grupos fuera de normal, del más urgente al menos, sin repetir.
+- Componentes: estado de hoy, franja de 30 días (`health_snapshot/components`), grupo principal y prioridad.
+  Un clic elige el componente; al llegar desde la flota se abre el componente del clic o el que explica la unidad.
+- Grupos funcionales del componente: estado, señales fuera de normal, tiempo sobre el límite marginal
+  (`max_exceedance_ratio` × 2 %, o 4 % si la señal tiene riesgo hacia ambos lados), prioridad y qué revisar.
+  El grupo elegido queda en `telemetry-detail-group` para la evidencia (fase 3).
+- El detalle anterior (sistemas, señales y gráfico por minuto) se retiró. Las fases 1 a 3 se despliegan juntas.
+
+## Evidencia
+
+- Encabezado del grupo: estado, cuántas señales tiene y cuántas están fuera de lo normal, prioridad y qué revisar.
+- Señales del grupo: estado, por qué (la regla que la activó: nivel, porcentaje de la ventana y lo que exige;
+  o por qué no tiene estado), tiempo sobre el límite marginal y mediana del día frente a la flota.
+- Gráfico (`dashboard/components/telemetry_health_charts.py`): un punto por día de `signal_daily` para el
+  estado operativo elegido (operación por defecto). Mediana, p05–p95, mínimo y máximo, mediana móvil de 7
+  días, los límites de cada día (pueden cambiar con la versión mensual) y el día que disparó la pre-alerta.
+  Se cargan 90 días, se ven 30 (o 90) y el selector de rango los recorre.
+- Cuatro cifras de `health_snapshot/signals`: la regla que la activó, frente a la flota, frente a su historia
+  (28 días previos) y la calidad del dato.
+- El texto de la señal de `analyses` se muestra solo si lo redactó la IA.
 
 ## Idioma
 

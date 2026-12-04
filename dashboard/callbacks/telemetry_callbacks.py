@@ -1,34 +1,19 @@
-"""Callbacks for the reportable telemetry fleet and unit views."""
+"""Callbacks of Monitoreo: Telemetría on the telemetry health views (src/data/telemetry_health.py)."""
 
-from src.i18n import t
+from src.i18n import current_language, t
 from src.i18n.data_text import localized_value
-from dashboard.components.labels import status_label
-from datetime import date, datetime, timedelta
-from functools import lru_cache
-from pathlib import Path
+
+from datetime import date
 
 import pandas as pd
-from dash import callback, Input, Output, State, ctx, html, dcc, dash_table
+from dash import ALL, callback, Input, Output, State, ctx, html, dash_table
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
-from src.data.loaders import load_silver_telemetry_week, _data_path
 from src.data.telemetry_health import load_health_snapshot
 from dashboard.components import telemetry_health_view as health_view
-from dashboard.components.telemetry_charts import (
-    STATUS_COLORS,
-    build_signal_timeseries_card,
-)
-from dashboard.components.telemetry_report import (
-    build_signal_rows,
-    build_system_rows,
-    client_facing_manifest,
-    client_facing_text,
-    format_urgency,
-    load_telemetry_snapshot,
-    _events_for_signal_cached,
-    _load_equipment_models,
-)
+from dashboard.components.telemetry_health_charts import LOADED_DAYS, VISIBLE_DAYS, build_evidence_figure
+from dashboard.components.telemetry_report import _load_equipment_models
 from dashboard.tabs.tab_telemetry_fleet import create_telemetry_fleet_layout
 from dashboard.tabs.tab_telemetry_unit_detail import create_telemetry_unit_detail_layout
 from dashboard.components.source_status import render_service_data_sources
@@ -99,15 +84,6 @@ def populate_fleet_filters(active_tab, client):
         raise PreventUpdate
     models = health_view.model_options(load_health_snapshot(client), _load_equipment_models(client.lower()))
     return [{'label': model, 'value': model} for model in models]
-
-
-def _with_status_labels(rows: list[dict], columns) -> list[dict]:
-    """Copy of `rows` whose status cells hold the display text. Tables show - and their style
-    rules match - the translated label; the raw status stays in the callbacks' own data."""
-    return [
-        {**row, **{col: status_label(row[col]) for col in columns if isinstance(row.get(col), str)}}
-        for row in rows
-    ]
 
 
 def _priority_cards(counts: dict) -> dbc.Row:
@@ -238,6 +214,31 @@ def fleet_navigation_target(active_cell, rows) -> dict | None:
 
 
 
+# --- Unit detail: unit -> components (30 days) -> functional groups (mockup "2 · Unidad") ---
+
+def _status_pill(status: str, text: str | None = None) -> html.Span:
+    return html.Span(text or health_view.status_text(status), className="badge rounded-pill",
+                     style={**health_view.STATUS_SOLID.get(status, {}), "fontSize": "13px", "padding": "6px 12px"})
+
+
+def _priority_mark(priority: str) -> html.Span:
+    style = health_view.PRIORITY_STYLE.get(priority, health_view.PRIORITY_STYLE["ROUTINE"])
+    return html.Span([
+        html.Span(style={"display": "inline-block", "width": "8px", "height": "8px", "borderRadius": "4px",
+                         "background": style["dot"], "marginRight": "8px"}),
+        html.Span(health_view.priority_text(priority), style={"color": style["color"], "fontWeight": style["fontWeight"]}),
+    ], style={"whiteSpace": "nowrap"})
+
+
+def _ai_note(by_ai: bool) -> list:
+    notes = []
+    if by_ai:
+        notes.append(html.Small(t("telemetry_health.ai_disclaimer"), className="text-muted d-block"))
+    if current_language() != "es":
+        notes.append(html.Small(t("telemetry_health.ai_spanish_only"), className="text-muted d-block"))
+    return notes
+
+
 @callback(
     [Output('telemetry-detail-unit-selector', 'options'), Output('telemetry-detail-unit-selector', 'value')],
     [Input('telemetry-health-tabs', 'value'), Input('client-selector', 'value'), Input('telemetry-navigation-state', 'data')],
@@ -246,93 +247,341 @@ def fleet_navigation_target(active_cell, rows) -> dict | None:
 def populate_unit_selector(active_tab, client, navigation_state, current_value):
     if active_tab != 'unit-detail' or not client:
         raise PreventUpdate
-    snapshot = load_telemetry_snapshot(client)
-    unit_health = snapshot.unit_health
-    if unit_health.empty or 'unit' not in unit_health.columns:
-        return [], None
-    ordered = unit_health.sort_values('priority_score', ascending=False, na_position='last')
-    options = [{'label': row['unit'], 'value': row['unit']} for _, row in ordered.iterrows()]
-    requested = (navigation_state or {}).get('unit')
-    if requested in [item['value'] for item in options]:
-        return options, requested
-    if current_value in [item['value'] for item in options]:
-        return options, current_value
-    return options, options[0]['value']
+    options = health_view.unit_options(load_health_snapshot(client), _load_equipment_models(client.lower()))
+    values = [item['value'] for item in options]
+    for candidate in ((navigation_state or {}).get('unit'), current_value):
+        if candidate in values:
+            return options, candidate
+    return options, (values[0] if values else None)
 
 
-def _identity_display(snapshot, unit: str) -> html.Div:
-    manifest = client_facing_manifest(snapshot.manifest)
-    if not unit:
-        return html.Div()
-    return html.Div([
-        html.Span(t("telemetry_callbacks.unidad", unit=unit), className="me-3"),
-        html.Span(t("telemetry_callbacks.modelo", snapshot_equipment=snapshot.equipment_models.get(unit, 'N/D')), className="me-3"),
-        html.Span(t("telemetry_callbacks.evaluacion_semana", manifest_get_evalu=manifest.get('evaluation_week', '?'), manifest_get_evalu2=manifest.get('evaluation_year', '?')), className="me-3"),
-        html.Span(t("telemetry_callbacks.ejecucion", str_manifest_get_e=str(manifest.get('execution_timestamp', ''))[:10]))
+@callback(
+    [
+        Output('telemetry-detail-unit-header', 'children'),
+        Output('telemetry-detail-unit-why', 'children'),
+        Output('telemetry-detail-strip-legend', 'children'),
+    ],
+    [Input('telemetry-detail-unit-selector', 'value'), Input('client-selector', 'value')],
+)
+def update_unit_summary(unit, client):
+    """The unit's status and priority, why it is so (the unit's text) and what to review."""
+    if not unit or not client:
+        raise PreventUpdate
+    snapshot = load_health_snapshot(client)
+    summary = health_view.unit_summary(snapshot, unit)
+    if summary is None:
+        return html.Div(), dbc.Alert(t("telemetry_health.unit_not_found"), color="info"), None
+    subtitle = summary["line"] + (f" · {summary['reason']}" if summary["reason"] else "")
+    header = html.Div([
+        html.Div([
+            html.Span(unit, style={"fontSize": "26px", "fontWeight": "700"}),
+            _status_pill(summary["status"]),
+            _priority_mark(summary["priority"]),
+        ], className="d-flex flex-wrap align-items-center gap-3"),
+        html.Div(subtitle, className="text-muted small mt-1"),
     ])
+    checks = health_view.unit_checks(snapshot, unit)
+    body = [html.P(paragraph, className="mb-2") for paragraph in summary["text"].split("\n") if paragraph.strip()]
+    if not body:
+        body = [html.P(t("telemetry_health.why_no_text"), className="text-muted mb-2")]
+    blocks = [html.H5(t("telemetry_health.why_title", status=health_view.status_text(summary["status"]).lower()),
+                      className="mb-3"), *body]
+    if checks:
+        blocks.append(html.Div([
+            html.Div(t("telemetry_health.checks_title"), className="small fw-bold text-uppercase text-muted mb-2"),
+            *[html.Div([html.Span(item["where"], className="fw-semibold me-2"), html.Span(item["check"])],
+                       className="mb-1") for item in checks],
+        ], className="p-3 rounded mt-2 mb-2", style={"background": "#f4f6fb", "borderLeft": "4px solid #2563eb"}))
+    blocks.extend(_ai_note(summary["by_ai"]))
+    why = dbc.Card(dbc.CardBody(blocks), className="shadow-sm mb-4")
+    legend = html.Div([
+        html.Span([html.Span(style={"display": "inline-block", "width": "10px", "height": "10px",
+                                    "background": health_view.STRIP_COLOR[status], "marginRight": "6px",
+                                    "borderRadius": "2px"}), health_view.status_text(status)], className="ms-3")
+        for status in health_view.STATUSES
+    ])
+    return header, why, legend
 
 
-def _decision_summary(snapshot, unit: str, system_rows: list[dict]) -> html.Div:
-    unit_row = snapshot.unit_health[snapshot.unit_health.get('unit', pd.Series(dtype=str)) == unit]
-    if unit_row.empty:
-        return dbc.Alert(t("telemetry_callbacks.no_hay_datos_para_la_unidad"), color="info")
-    row = unit_row.iloc[0]
-    top = system_rows[0] if system_rows else {}
-    unit_comment = snapshot.unit_comments[snapshot.unit_comments.get('unit', pd.Series(dtype=str)) == unit] if not snapshot.unit_comments.empty else pd.DataFrame()
-    comment = unit_comment.iloc[0] if not unit_comment.empty else None
-    description = client_facing_text(_text_value(comment, 'description', 'comment') or _text_value(row, 'executive_summary'), snapshot.signal_registry) or t("telemetry_callbacks.operando_dentro_de_parametros_normales")
-    explaining = client_facing_text(_text_value(comment, 'explaining'), snapshot.signal_registry)
-    action = client_facing_text(_text_value(comment, 'recommended_action'), snapshot.signal_registry)
-    urgency = format_urgency(_text_value(comment, 'urgency'))
-    status = row.get('overall_status', 'InsufficientData')
-    # A missing current-period IA comment must remain explicit.  Do not let
-    # the generic normal fallback misrepresent an alerting/anormal unit.
-    if status in {'Alerta', 'Anormal'} and not (
-        _text_value(comment, 'description', 'comment')
-        or _text_value(row, 'executive_summary')
-    ):
-        description = t("telemetry_callbacks.analisis_ia_no_disponible_para_esta")
-    color = {'Normal': 'success', 'Alerta': 'warning', 'Anormal': 'danger', 'InsufficientData': 'secondary'}.get(status, 'secondary')
-    title = t("telemetry_callbacks.por_que_esta_en_alerta") if status in {'Alerta', 'Anormal'} else t("tab_telemetry_unit_detail.resumen_de_la_unidad")
-    return dbc.Card([
-        dbc.CardHeader([html.I(className="fas fa-bullseye me-2"), title]),
-        dbc.CardBody([
-            dbc.Row([
-                dbc.Col([html.Small(t("fleet_overview.col_status"), className="text-muted d-block"), dbc.Badge(status_label(status), color=color, pill=True)], md=2),
-                dbc.Col([html.Small(t("telemetry_callbacks.sistemas_afectados"), className="text-muted d-block"), html.Strong(str(int(row.get('n_anormal_systems', 0) or 0) + int(row.get('n_alerta_systems', 0) or 0)))], md=2),
-                dbc.Col([html.Small(t("telemetry_callbacks.sistema_principal"), className="text-muted d-block"), html.Strong(top.get('system', '-'))], md=3),
-                dbc.Col([html.Small(t("tab_telemetry_unit_detail.senal_principal"), className="text-muted d-block"), html.Strong(top.get('top_signal_display', '-'))], md=3),
-                dbc.Col([html.Small(t("telemetry_callbacks.urgencia"), className="text-muted d-block"), html.Strong(urgency)], md=2),
-            ], className="mb-3"),
-            html.Strong(description, className="d-block"),
-            html.P(explaining or top.get('explaining') or top.get('description') or "", className="text-muted mb-1", style={'whiteSpace': 'pre-wrap'}),
-            html.Div([html.I(className="fas fa-wrench me-1"), html.Strong(t("telemetry_callbacks.accion")), action or top.get('recommended_action') or t("telemetry_callbacks.sin_accion_recomendada_disponible")], className="text-primary")
-        ])
-    ], className="shadow-sm mb-4", style={'borderLeft': f"4px solid {STATUS_COLORS.get(status, '#95a5a6')}"})
+@callback(
+    Output('telemetry-detail-component', 'data'),
+    [
+        Input('telemetry-detail-unit-selector', 'value'),
+        Input({'type': 'telemetry-component-row', 'component': ALL}, 'n_clicks'),
+    ],
+    [State('client-selector', 'value'), State('telemetry-navigation-state', 'data')],
+)
+def choose_component(unit, _clicks, client, navigation_state):
+    """A click on a component row chooses it; a new unit starts on the component asked by the fleet view,
+    or the one that explains the unit's status."""
+    trigger = ctx.triggered_id
+    if isinstance(trigger, dict):
+        if not (ctx.triggered and ctx.triggered[0].get('value')):
+            raise PreventUpdate          # rows rendered again, not clicked
+        return trigger.get('component')
+    if not unit or not client:
+        raise PreventUpdate
+    snapshot = load_health_snapshot(client)
+    rows = health_view.component_rows(snapshot, unit)
+    navigation_state = navigation_state or {}
+    requested = navigation_state.get('component') if navigation_state.get('unit') == unit else None
+    summary = snapshot.units[snapshot.units['unit_id'].eq(unit)] if snapshot.available else pd.DataFrame()
+    dominant = summary.iloc[0].get('dominant_component') if not summary.empty else None
+    return health_view.default_component(rows, requested, dominant)
 
 
-def _system_analysis_card(system_row: dict | None) -> html.Div:
-    """Render the materialized system-level IA explanation before signals."""
-    if not system_row:
-        return dbc.Alert(t("telemetry_callbacks.no_hay_un_sistema_seleccionado_para"), color="info")
-    status = system_row.get('system_status', 'InsufficientData')
-    color = {'Normal': 'success', 'Alerta': 'warning', 'Anormal': 'danger', 'InsufficientData': 'secondary'}.get(status, 'secondary')
-    description = system_row.get('description') or t("telemetry_callbacks.sin_evaluacion_ia_disponible_para_este")
-    explaining = system_row.get('explaining') or ""
-    action = system_row.get('recommended_action') or t("telemetry_callbacks.sin_accion_recomendada_disponible")
-    return dbc.Card([
-        dbc.CardBody([
-            dbc.Row([
-                dbc.Col([html.Small(t("alerts_general.filter_system"), className="text-muted d-block"), html.Strong(system_row.get('system', '-'))], md=3),
-                dbc.Col([html.Small(t("fleet_overview.col_status"), className="text-muted d-block"), dbc.Badge(status_label(status), color=color, pill=True)], md=2),
-                dbc.Col([html.Small(t("telemetry_callbacks.senales_con_hallazgo"), className="text-muted d-block"), html.Strong(str(system_row.get('signals_in_alert', 0)))], md=2),
-                dbc.Col([html.Small(t("tab_telemetry_unit_detail.senal_principal"), className="text-muted d-block"), html.Strong(system_row.get('top_signal_display', '-'))], md=5),
-            ], className="mb-3"),
-            html.Strong(description, className="d-block"),
-            html.P(explaining, className="text-muted mb-2", style={'whiteSpace': 'pre-wrap'}) if explaining else html.Span(),
-            html.Div([html.I(className="fas fa-wrench me-1"), html.Strong(t("telemetry_callbacks.accion")), action], className="text-primary"),
-        ])
-    ], className="shadow-sm mb-4", style={'borderLeft': f"4px solid {STATUS_COLORS.get(status, '#95a5a6')}"})
+def _strip(cells) -> html.Div:
+    return html.Div([
+        html.Span(title=f"{day:%d-%m}: {health_view.status_text(status) if status else '—'}",
+                  style={"display": "inline-block", "width": "9px", "height": "18px", "marginRight": "2px",
+                         "borderRadius": "2px",
+                         "background": health_view.STRIP_COLOR.get(status, health_view.STRIP_EMPTY)})
+        for day, status in cells
+    ], style={"whiteSpace": "nowrap"})
+
+
+@callback(
+    Output('telemetry-detail-components', 'children'),
+    [Input('telemetry-detail-component', 'data'), Input('telemetry-detail-unit-selector', 'value')],
+    State('client-selector', 'value'),
+)
+def render_components(component, unit, client):
+    if not unit or not client:
+        raise PreventUpdate
+    snapshot = load_health_snapshot(client)
+    rows = health_view.component_rows(snapshot, unit)
+    if not rows:
+        return dbc.Alert(t("telemetry_health.no_components"), color="info")
+    days = health_view.timeline_days(snapshot)
+    head = html.Thead(html.Tr([
+        html.Th(t("telemetry_health.col_component")),
+        html.Th(t("fleet_overview.col_status")),
+        html.Th(t("telemetry_health.col_last_days", start=f"{days[0]:%d-%m}", end=f"{days[-1]:%d-%m}")),
+        html.Th(t("telemetry_health.col_main_group")),
+        html.Th(t("telemetry_health.col_priority")),
+    ]), style={"background": "#343a40", "color": "#ffffff"})
+    body = []
+    for row in rows:
+        chosen = row["component"] == component
+        body.append(html.Tr([
+            html.Td(row["name"], className="fw-semibold"),
+            html.Td(_status_pill(row["status"])),
+            html.Td(_strip(row["strip"])),
+            html.Td(row["group"] or "—", className="" if row["group"] else "text-muted"),
+            html.Td(_priority_mark(row["priority"])),
+        ], id={'type': 'telemetry-component-row', 'component': row["component"]}, n_clicks=0,
+            className="table-primary" if chosen else None, style={"cursor": "pointer"}))
+    return html.Div(html.Table([head, html.Tbody(body)], className="table table-sm align-middle mb-0"),
+                    style={"overflowX": "auto"})
+
+
+@callback(
+    [Output('telemetry-detail-groups', 'children'), Output('telemetry-detail-group', 'data')],
+    [Input('telemetry-detail-component', 'data'), Input('telemetry-detail-unit-selector', 'value')],
+    [State('client-selector', 'value'), State('telemetry-navigation-state', 'data')],
+)
+def render_groups(component, unit, client, navigation_state):
+    """The functional groups of the chosen component and the component's text."""
+    if not unit or not client or not component:
+        return None, None
+    snapshot = load_health_snapshot(client)
+    rows = health_view.group_rows(snapshot, unit, component)
+    summary = health_view.component_summary(snapshot, unit, component)
+    navigation_state = navigation_state or {}
+    requested = navigation_state.get('group') if navigation_state.get('unit') == unit else None
+    chosen = health_view.default_group(rows, requested, summary["dominant_group"])
+    blocks = [html.H5(t("telemetry_health.groups_title", component=health_view.component_text(component)),
+                      className="mb-1"),
+              html.Small(t("telemetry_health.groups_subtitle"), className="text-muted d-block mb-3")]
+    if summary["text"]:
+        blocks.append(html.P(summary["text"], className="mb-1"))
+        blocks.extend(_ai_note(summary["by_ai"]))
+    if not rows:
+        blocks.append(dbc.Alert(t("telemetry_health.no_groups"), color="info", className="mt-3"))
+        return dbc.Card(dbc.CardBody(blocks), className="shadow-sm mb-4"), None
+    columns = [
+        {"name": t("telemetry_health.col_group"), "id": "name"},
+        {"name": t("fleet_overview.col_status"), "id": "status"},
+        {"name": t("telemetry_health.col_out_of_normal"), "id": "out"},
+        {"name": t("telemetry_health.col_minutes_over"), "id": "minutes"},
+        {"name": t("telemetry_health.col_priority"), "id": "priority"},
+        {"name": t("telemetry_health.col_check"), "id": "check"},
+    ]
+    # Row tint first: the later rules win, so the status cell keeps its own colors.
+    conditional = [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"'},
+                    "backgroundColor": background} for status, background in (("ABNORMAL", "#fdf3f4"),
+                                                                               ("WARNING", "#fffaf0"))]
+    conditional += [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"', "column_id": "status"},
+                     **health_view.STATUS_SOLID[status], "fontWeight": "700"} for status in health_view.STATUSES]
+    table = dash_table.DataTable(
+        id="telemetry-detail-group-table",
+        columns=columns,
+        data=rows,
+        row_selectable="single",
+        selected_rows=[[r["group"] for r in rows].index(chosen)] if chosen else [],
+        sort_action="none",
+        style_table={"overflowX": "auto"},
+        style_header={"backgroundColor": "#343a40", "color": "white", "fontWeight": "bold", "textAlign": "center"},
+        style_cell={"textAlign": "center", "padding": "8px 10px", "fontSize": "13px", "whiteSpace": "normal",
+                    "height": "auto"},
+        style_cell_conditional=[
+            {"if": {"column_id": "name"}, "textAlign": "left", "fontWeight": "600"},
+            {"if": {"column_id": "check"}, "textAlign": "left", "minWidth": "220px"},
+        ],
+        style_data_conditional=conditional,
+    )
+    blocks.extend([html.Div(table, className="mt-3"),
+                   html.Small(t("telemetry_health.groups_footnote"), className="text-muted d-block mt-2")])
+    return dbc.Card(dbc.CardBody(blocks), className="shadow-sm mb-4"), chosen
+
+
+@callback(
+    Output('telemetry-detail-group', 'data', allow_duplicate=True),
+    Input('telemetry-detail-group-table', 'selected_rows'),
+    State('telemetry-detail-group-table', 'data'),
+    prevent_initial_call=True,
+)
+def choose_group(selected_rows, rows):
+    if not selected_rows or not rows or selected_rows[0] >= len(rows):
+        raise PreventUpdate
+    return rows[selected_rows[0]]["group"]
+
+
+# --- Evidence of the chosen group: its signals and the daily chart (mockup "3 · Evidencia") ---
+
+@callback(
+    [Output('telemetry-evidence-group', 'children'), Output('telemetry-detail-signal', 'data')],
+    [Input('telemetry-detail-group', 'data'), Input('telemetry-detail-component', 'data'),
+     Input('telemetry-detail-unit-selector', 'value')],
+    State('client-selector', 'value'),
+)
+def render_group_evidence(group, component, unit, client):
+    if not unit or not client or not group:
+        return None, None
+    snapshot = load_health_snapshot(client)
+    header = health_view.group_header(snapshot, unit, component, group)
+    rows = health_view.signal_rows(snapshot, unit, component, group)
+    if header is None:
+        return None, None
+    chosen = health_view.default_signal(rows, None)
+    blocks = [
+        html.Div([html.H5(header["name"], className="mb-0 me-3"), _status_pill(header["status"])],
+                 className="d-flex align-items-center flex-wrap"),
+        html.Small(header["line"], className="text-muted d-block mb-2"),
+    ]
+    if header["check"]:
+        blocks.append(html.Div([
+            html.Span(t("telemetry_health.checks_title"), className="small fw-bold text-uppercase text-muted me-2"),
+            html.Span(header["check"]),
+        ], className="p-2 rounded mb-3", style={"background": "#f4f6fb", "borderLeft": "4px solid #2563eb"}))
+    if rows:
+        conditional = [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"'},
+                        "backgroundColor": background} for status, background in (("ABNORMAL", "#fdf3f4"),
+                                                                                   ("WARNING", "#fffaf0"))]
+        conditional += [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"',
+                                "column_id": "status"}, **health_view.STATUS_SOLID[status], "fontWeight": "700"}
+                        for status in health_view.STATUSES]
+        blocks.append(dash_table.DataTable(
+            id="telemetry-evidence-signal-table",
+            columns=[
+                {"name": t("telemetry_health.col_signal"), "id": "name"},
+                {"name": t("fleet_overview.col_status"), "id": "status"},
+                {"name": t("telemetry_health.col_why"), "id": "why"},
+                {"name": t("telemetry_health.col_minutes_over"), "id": "minutes"},
+                {"name": t("telemetry_health.col_median_fleet"), "id": "median"},
+            ],
+            data=rows,
+            row_selectable="single",
+            selected_rows=[[r["signal"] for r in rows].index(chosen)] if chosen else [],
+            sort_action="none",
+            style_table={"overflowX": "auto"},
+            style_header={"backgroundColor": "#343a40", "color": "white", "fontWeight": "bold", "textAlign": "center"},
+            style_cell={"textAlign": "center", "padding": "8px 10px", "fontSize": "13px", "whiteSpace": "normal",
+                        "height": "auto"},
+            style_cell_conditional=[
+                {"if": {"column_id": "name"}, "textAlign": "left", "fontWeight": "600"},
+                {"if": {"column_id": "why"}, "textAlign": "left", "minWidth": "240px"},
+            ],
+            style_data_conditional=conditional,
+        ))
+    else:
+        blocks.append(dbc.Alert(t("telemetry_health.no_signals"), color="info"))
+    return dbc.Card(dbc.CardBody(blocks), className="shadow-sm mb-4"), chosen
+
+
+@callback(
+    Output('telemetry-detail-signal', 'data', allow_duplicate=True),
+    Input('telemetry-evidence-signal-table', 'selected_rows'),
+    State('telemetry-evidence-signal-table', 'data'),
+    prevent_initial_call=True,
+)
+def choose_signal(selected_rows, rows):
+    if not selected_rows or not rows or selected_rows[0] >= len(rows):
+        raise PreventUpdate
+    return rows[selected_rows[0]]["signal"]
+
+
+def _evidence_daily(client, unit, signal, end, state=None):
+    from src.data.telemetry_health import load_signal_daily
+
+    return load_signal_daily(client, unit, signal, end, days=LOADED_DAYS, state=state)
+
+
+@callback(
+    [Output('telemetry-evidence-state', 'options'), Output('telemetry-evidence-state', 'value')],
+    [Input('telemetry-detail-signal', 'data'), Input('telemetry-detail-unit-selector', 'value')],
+    [State('client-selector', 'value'), State('telemetry-evidence-state', 'value')],
+)
+def update_state_options(signal, unit, client, current):
+    """Operating states with data for this signal; operation first, as limits are learnt per state."""
+    if not signal or not unit or not client:
+        return [], None
+    snapshot = load_health_snapshot(client)
+    if snapshot.snapshot_date is None:
+        return [], None
+    states = health_view.state_options(_evidence_daily(client, unit, signal, snapshot.snapshot_date, state=None))
+    return ([{"label": health_view.state_text(state), "value": state} for state in states],
+            health_view.default_state(states, current))
+
+
+def _evidence_card(card: dict) -> dbc.Col:
+    return dbc.Col(html.Div([
+        html.Div(card["title"], className="small fw-bold text-uppercase text-muted mb-1"),
+        html.Div([html.Span(card["value"], style={"fontSize": "22px", "fontWeight": "700"}),
+                  html.Span(f" {card['unit']}", className="text-muted")]),
+        html.Small(card["note"], className="text-muted"),
+    ], className="p-3 rounded h-100", style={"border": "1px solid #e5e7eb"}), xs=12, md=6, lg=3)
+
+
+@callback(
+    [
+        Output('telemetry-evidence-title', 'children'),
+        Output('telemetry-evidence-text', 'children'),
+        Output('telemetry-evidence-graph', 'figure'),
+        Output('telemetry-evidence-cards', 'children'),
+    ],
+    [Input('telemetry-detail-signal', 'data'), Input('telemetry-evidence-state', 'value'),
+     Input('telemetry-evidence-window', 'value'), Input('telemetry-detail-unit-selector', 'value')],
+    State('client-selector', 'value'),
+)
+def update_evidence(signal, state, window, unit, client):
+    snapshot = load_health_snapshot(client) if client else None
+    detail = health_view.signal_detail(snapshot, unit, signal) if snapshot and unit else None
+    if detail is None or snapshot.snapshot_date is None:
+        return (t("telemetry_health.evidence_choose"), None,
+                build_evidence_figure(pd.DataFrame(), date.today()), None)
+    daily = _evidence_daily(client, unit, signal, snapshot.snapshot_date, state=state or "ALL")
+    observed = detail.get("trigger_observed_start")
+    trigger_day = pd.Timestamp(observed).date() if observed is not None and not pd.isna(observed) else None
+    figure = build_evidence_figure(daily, snapshot.snapshot_date, detail.get("uom"), trigger_day,
+                                   visible_days=window or VISIBLE_DAYS)
+    analysis = snapshot.analysis("SIGNAL", unit, signal_id=signal)
+    text = []
+    if analysis and analysis.get("ai_status") == "OK" and analysis.get("generated_by") == "LLM":
+        text = [html.P(health_view.split_text(analysis.get("text")), className="mb-1"), *_ai_note(True)]
+    title = t("telemetry_health.evidence_title", signal=detail["display_name_es"])
+    cards = dbc.Row([_evidence_card(card) for card in health_view.evidence_cards(detail)], className="g-2")
+    return title, text, figure, cards
 
 
 def _text_value(row, *fields):
@@ -346,272 +595,3 @@ def _text_value(row, *fields):
         if value is not None and not pd.isna(value) and str(value).strip():
             return str(value)
     return None
-
-
-@callback(
-    [
-        Output('telemetry-detail-ai-comment', 'children'),
-        Output('telemetry-detail-system-table', 'data'),
-        Output('telemetry-detail-system-table', 'selected_rows'),
-        Output('telemetry-detail-system-selector', 'options'),
-        Output('telemetry-detail-system-selector', 'value'),
-    ],
-    [Input('telemetry-detail-unit-selector', 'value'), Input('client-selector', 'value')],
-    State('telemetry-navigation-state', 'data'),
-)
-def update_unit_detail_header(unit, client, navigation_state):
-    if not unit or not client:
-        raise PreventUpdate
-    try:
-        snapshot = load_telemetry_snapshot(client, include_detail=True)
-        system_rows = build_system_rows(snapshot, unit)
-        options = [{'label': row['system'], 'value': row['system']} for row in system_rows]
-        requested_system = (navigation_state or {}).get('system') if (navigation_state or {}).get('unit') == unit else None
-        selected_system = requested_system if requested_system in [item['value'] for item in options] else (options[0]['value'] if options else None)
-        selected_index = [next((idx for idx, row in enumerate(system_rows) if row.get('system') == selected_system), 0)] if system_rows else []
-        return _decision_summary(snapshot, unit, system_rows), _with_status_labels(system_rows, ('system_status',)), selected_index, options, selected_system
-    except Exception as exc:
-        logger.exception("Error actualizando detalle de unidad: %s", exc)
-        return dbc.Alert(t("telemetry_callbacks.error_cargando_la_unidad", exc=exc), color="danger"), [], [], [], None
-
-
-@callback(
-    Output('telemetry-detail-system-analysis', 'children'),
-    [Input('telemetry-detail-system-selector', 'value'), Input('telemetry-detail-unit-selector', 'value'), Input('client-selector', 'value')],
-    prevent_initial_call=True,
-)
-def update_selected_system_summary(system, unit, client):
-    """Refresh the decision block when the user changes the selected system."""
-    if not unit or not system or not client:
-        raise PreventUpdate
-    snapshot = load_telemetry_snapshot(client, include_detail=True)
-    rows = build_system_rows(snapshot, unit)
-    selected = [row for row in rows if row.get('system') == system]
-    selected_row = selected[0] if selected else None
-    return _system_analysis_card(selected_row)
-
-
-@callback(
-    Output('telemetry-detail-system-selector', 'value', allow_duplicate=True),
-    Input('telemetry-detail-system-table', 'selected_rows'),
-    State('telemetry-detail-system-table', 'data'),
-    prevent_initial_call=True,
-)
-def sync_system_table_selection(selected_rows, table_data):
-    if not selected_rows or not table_data:
-        raise PreventUpdate
-    return table_data[selected_rows[0]].get('system')
-
-
-@callback(
-    [
-        Output('telemetry-detail-signal-table', 'data'),
-        Output('telemetry-detail-signal-table', 'selected_rows'),
-        Output('telemetry-detail-signal-selector', 'options'),
-    ],
-    [Input('telemetry-detail-system-selector', 'value'), Input('telemetry-detail-unit-selector', 'value'), Input('client-selector', 'value')],
-    State('telemetry-navigation-state', 'data'),
-)
-def update_signal_section(system, unit, client, navigation_state):
-    if not unit or not system or not client:
-        raise PreventUpdate
-    try:
-        snapshot = load_telemetry_snapshot(client, include_detail=True)
-        rows = build_signal_rows(snapshot, unit, system)
-        options = [{'label': f"{row['signal']} ({status_label(row['status'])})", 'value': row['signal_raw']} for row in rows]
-        requested = (navigation_state or {}).get('signal') if (navigation_state or {}).get('unit') == unit else None
-        selected = requested if requested in [item['value'] for item in options] else (options[0]['value'] if options else None)
-        selected_rows = [next((idx for idx, row in enumerate(rows) if row['signal_raw'] == selected), 0)] if rows else []
-        return _with_status_labels(rows, ('status',)), selected_rows, options
-    except Exception as exc:
-        logger.exception("Error actualizando señales: %s", exc)
-        return [], [], []
-
-
-@callback(
-    Output('telemetry-detail-signal-selector', 'value'),
-    Input('telemetry-detail-signal-table', 'selected_rows'),
-    Input('telemetry-detail-signal-table', 'data'),
-    prevent_initial_call=True,
-)
-def sync_signal_table_selection(selected_rows, table_data):
-    if not selected_rows or not table_data:
-        raise PreventUpdate
-    return table_data[selected_rows[0]].get('signal_raw')
-
-
-@callback(
-    Output('telemetry-detail-signal-table', 'selected_rows', allow_duplicate=True),
-    Input('telemetry-detail-signal-selector', 'value'),
-    State('telemetry-detail-signal-table', 'data'),
-    prevent_initial_call=True,
-)
-def sync_signal_selector_selection(signal, table_data):
-    """Keep the radio selection aligned when the signal dropdown changes."""
-    if not signal or not table_data:
-        raise PreventUpdate
-    selected_index = next(
-        (idx for idx, row in enumerate(table_data) if row.get('signal_raw') == signal),
-        None,
-    )
-    if selected_index is None:
-        raise PreventUpdate
-    return [selected_index]
-
-
-@lru_cache(maxsize=256)
-def _load_recent_telemetry_signal_cached(
-    client: str,
-    unit: str,
-    signal: str,
-    cache_key: str,
-    weeks: int = 5,
-) -> pd.DataFrame:
-    """Load only the selected signal from the latest weeks needed by the UI.
-
-    Five ISO weeks cover the "last month" range selector plus its boundary
-    week; loading eight weeks added I/O without expanding any client-facing
-    range.
-    """
-    snapshot = load_telemetry_snapshot(client)
-    manifest = snapshot.manifest
-    anchor_year = int(manifest.get('evaluation_year', datetime.now().isocalendar()[0]))
-    anchor_week = int(manifest.get('evaluation_week', datetime.now().isocalendar()[1]))
-    available_weeks = manifest.get('silver_weeks_available', [])
-    frames = []
-    if available_weeks:
-        candidates = [(anchor_year, int(w)) for w in sorted({int(w) for w in available_weeks}, reverse=True)[:weeks]]
-    else:
-        silver_dir = _data_path("telemetry", "silver", client.lower(), "Telemetry_Wide_With_States")
-        existing = [
-            week for week in range(1, 54)
-            if (silver_dir / f"Week{week:02d}Year{anchor_year}.parquet").exists()
-        ]
-        if existing:
-            candidates = [(anchor_year, week) for week in sorted(existing, reverse=True)[:weeks]]
-        else:
-            anchor_date = date.fromisocalendar(anchor_year, anchor_week, 1)
-            candidates = [
-                ((anchor_date - timedelta(weeks=i)).isocalendar().year,
-                 (anchor_date - timedelta(weeks=i)).isocalendar().week)
-                for i in range(weeks)
-            ]
-    for year, week in candidates:
-        frame = load_silver_telemetry_week(client, int(week), int(year), columns=['Unit', 'Fecha', signal])
-        if not frame.empty and 'Unit' in frame.columns and signal in frame.columns:
-            frame = frame[frame['Unit'] == unit]
-            if not frame.empty:
-                frames.append(frame)
-    if not frames:
-        return pd.DataFrame()
-    combined = pd.concat(frames, ignore_index=True)
-    return combined.sort_values('Fecha') if 'Fecha' in combined.columns else combined
-
-
-def _signal_kpi_table(row: dict) -> html.Table:
-    values = [
-        (t("telemetry_callbacks.total_eventos"), row.get('total_events', 0)),
-        (t("telemetry_callbacks.warnings"), row.get('warnings', 0)),
-        (t("telemetry_callbacks.episodio_maximo"), f"{row.get('longest_episode', 0)} min"),
-        (t("tab_telemetry_unit_detail.tendencia"), row.get('trend_detected', 'No')),
-        (t("telemetry_callbacks.direccion_de_tendencia"), row.get('trend_direction', '-')),
-        (t("telemetry_callbacks.formula"), row.get('trend_formula', '-')),
-        (t("tab_telemetry_unit_detail.fuera_de_rango"), f"{row.get('abnormal_pct', 0):.2f}%"),
-    ]
-    return html.Table([
-        html.Tbody([html.Tr([html.Td(label, className="fw-bold"), html.Td(str(value), className="text-end")]) for label, value in values])
-    ], className="table table-sm table-borderless")
-
-
-@callback(
-    Output('telemetry-detail-signal-cards', 'children'),
-    [
-        Input('telemetry-detail-signal-selector', 'value'),
-        Input('telemetry-detail-system-selector', 'value'),
-        Input('telemetry-detail-unit-selector', 'value'),
-        Input('client-selector', 'value'),
-        # W34-09: the 1/7/30-day buttons only change the plotted window —
-        # unit/sistema/señal are separate Inputs above and are untouched by
-        # this one changing.
-        Input('telemetry-detail-window-days', 'value'),
-    ],
-)
-def update_signal_cards(signal, system, unit, client, window_days):
-    if not signal or not system or not unit or not client:
-        return dbc.Alert(t("telemetry_callbacks.seleccione_una_unidad_sistema_y_senal"), color="info")
-    try:
-        snapshot = load_telemetry_snapshot(client, include_detail=True)
-        rows = build_signal_rows(snapshot, unit, system)
-        row = next((item for item in rows if item['signal_raw'] == signal), None)
-        if row is None:
-            return dbc.Alert(t("telemetry_callbacks.no_hay_evidencia_para_la_senal"), color="info")
-        raw = _load_recent_telemetry_signal_cached(client.lower(), unit, signal, snapshot.cache_key)
-        numeric_values = (
-            pd.to_numeric(raw[signal], errors='coerce').dropna()
-            if not raw.empty and signal in raw.columns
-            else pd.Series(dtype=float)
-        )
-        has_valid_series = not numeric_values.empty
-        trend_df = snapshot.trends[(snapshot.trends.get('unit', pd.Series(dtype=str)) == unit) & (snapshot.trends.get('signal', pd.Series(dtype=str)) == signal)] if not snapshot.trends.empty else pd.DataFrame()
-        event_df = _events_for_signal_cached(
-            client.lower(), snapshot.cache_key, unit, signal
-        )
-        # W34-09: simplified view — window_days from the button group,
-        # show_events left at its default (False): no event/anomaly
-        # overlays. event_df is still loaded above because the KPI table
-        # below (_signal_kpi_table) shows total_events/warnings independent
-        # of whether the chart draws overlays for them.
-        figure = build_signal_timeseries_card(
-            signal, raw, snapshot.limits, trend_df, unit, event_df,
-            window_days=window_days or 1,
-        )
-        metadata = snapshot.signal_metadata.get(signal, {})
-        coverage_notice = None
-        if not has_valid_series:
-            coverage_notice = dbc.Alert([
-                html.Strong(t("telemetry_callbacks.sin_datos_validos_para_esta_senal")),
-                t("telemetry_callbacks.la_columna_tecnica_no_contiene_observacion", signal=signal, unit=unit),
-                t("telemetry_callbacks.no_se_sustituye_por_otra_senal"),
-                t("telemetry_callbacks.el_estado_materializado_y_los_eventos", row_get_status_ins=row.get('status', 'InsufficientData')),
-            ], color="secondary", className="small mb-3")
-        if has_valid_series and not event_df.empty and 'end_time' in event_df.columns and 'Fecha' in raw.columns:
-            classified_until = pd.to_datetime(event_df['end_time'], errors='coerce').max()
-            observed_until = pd.to_datetime(raw['Fecha'], errors='coerce').max()
-            if pd.notna(classified_until) and pd.notna(observed_until) and classified_until < observed_until:
-                coverage_notice = dbc.Alert(
-                    t("telemetry_callbacks.eventos_clasificados_hasta_los_datos_poste", classified_until_s=classified_until.strftime('%d/%m/%Y')),
-                    color="light", className="small mb-3",
-                )
-        status_color = {'Normal': 'success', 'Alerta': 'warning', 'Anormal': 'danger', 'InsufficientData': 'secondary'}.get(row['status'], 'secondary')
-        badge_label = status_label(row['status']) if has_valid_series else t("oil_machine_detail.sin_datos")
-        card_border_color = STATUS_COLORS.get(row['status'], '#95a5a6') if has_valid_series else STATUS_COLORS.get('InsufficientData', '#95a5a6')
-        card = dbc.Card([
-            dbc.CardHeader([
-                    html.Strong(row['signal']),
-                    dbc.Badge(badge_label, color=status_color if has_valid_series else 'secondary', pill=True, className="ms-2"),
-                    html.Small(t("telemetry_callbacks.estado_materializado", row_status=status_label(row['status'])), className="text-muted ms-2") if not has_valid_series else html.Span()
-                ], className="bg-light"),
-                dbc.CardBody([
-                    coverage_notice or html.Span(),
-                    dbc.Row([
-                        dbc.Col([
-                        html.Div([html.Small(t("telemetry_callbacks.nombre_tecnico"), className="text-muted d-block"), html.Strong(row.get('signal_raw', '-') or '-')], className="mb-2"),
-                        html.Div([html.Small(t("telemetry_callbacks.unidad_de_medida"), className="text-muted d-block"), html.Strong(metadata.get('unit', '-') or '-')], className="mb-2"),
-                        html.Div([html.Small(t("telemetry_callbacks.diagnostico_ia"), className="text-muted d-block"), html.Strong(row.get('description', ''))], className="mb-1"),
-                        html.P(row.get('explaining') or "", className="text-muted", style={'whiteSpace': 'pre-wrap'}),
-                        _signal_kpi_table(row),
-                    ], lg=4),
-                    dbc.Col([
-                        dcc.Graph(
-                            figure=figure,
-                            config={'displayModeBar': False},
-                            style={'height': '620px'},
-                        )
-                    ], lg=8)
-                ])
-            ])
-        ], className="shadow-sm mb-3", style={'borderLeft': f"4px solid {card_border_color}"})
-        return card
-    except Exception as exc:
-        logger.exception("Error construyendo evidencia de señal: %s", exc)
-        return dbc.Alert(t("telemetry_callbacks.error_cargando_evidencia", exc=exc), color="danger")

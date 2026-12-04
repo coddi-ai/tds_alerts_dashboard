@@ -9,14 +9,10 @@ tests/test_telemetry_report.py for the event-overlay opt-in coverage
 (`show_events=True`) and the modified default-behavior tests.
 """
 
-import inspect
-
 import pandas as pd
 import pytest
 
 from dashboard.components.telemetry_charts import build_signal_timeseries_card
-from dashboard.callbacks.telemetry_callbacks import update_signal_cards
-from dashboard.tabs.tab_telemetry_unit_detail import create_telemetry_unit_detail_layout
 
 
 def _raw_df(days: int = 40) -> pd.DataFrame:
@@ -105,21 +101,3 @@ def test_window_1_day_with_no_recent_data_shows_empty_figure_without_raising():
     assert figure.layout.annotations
     assert "Sin datos" in figure.layout.annotations[0].text
 
-
-# ---------------------------------------------------------------------------
-# 4. The callback preserves unit/signal/system when the window button changes
-# ---------------------------------------------------------------------------
-
-def test_callback_signature_includes_window_days_alongside_the_others():
-    """window_days is an independent Input — unit/system/signal keep their
-    own Inputs above it, so changing the button never resets them (Dash only
-    re-invokes the callback; it does not clear sibling Input values)."""
-    params = list(inspect.signature(update_signal_cards).parameters)
-    assert params == ["signal", "system", "unit", "client", "window_days"]
-
-
-def test_layout_button_group_has_the_three_expected_options():
-    layout_str = str(create_telemetry_unit_detail_layout())
-    assert "telemetry-detail-window-days" in layout_str
-    for label in ("1 día", "7 días", "30 días"):
-        assert label in layout_str

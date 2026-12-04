@@ -125,7 +125,7 @@ def test_key_alerts_callbacks_are_registered(registered_app):
 def test_key_telemetry_callbacks_are_registered(registered_app):
     ids = _all_output_ids()
     for expected in (
-        "telemetry-detail-signal-cards", "telemetry-detail-signal-table",
+        "telemetry-detail-unit-header", "telemetry-detail-components", "telemetry-detail-groups",
         "telemetry-fleet-table-container",
     ):
         assert expected in ids
@@ -245,7 +245,9 @@ KNOWN_DYNAMIC_IDS = {
     "alert-signals-toggle",          # create_signal_evidence (only with signals beyond the visible N)
     "alert-signals-collapse",
     "alert-signals-toggle-labels",
-    "telemetry-fleet-status-table",  # _fleet_status_table (telemetry-fleet-table-container)
+    "telemetry-fleet-status-table",  # _fleet_table (telemetry-fleet-table-container)
+    "telemetry-detail-group-table",  # render_groups (telemetry-detail-groups)
+    "telemetry-evidence-signal-table",  # render_group_evidence (telemetry-evidence-group)
 }
 
 
