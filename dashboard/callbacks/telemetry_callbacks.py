@@ -200,6 +200,14 @@ def fleet_navigation_target(active_cell, rows) -> dict | None:
 
 # --- Unit detail: unit -> components (30 days) -> functional groups (mockup "2 · Unidad") ---
 
+def _triggered_id():
+    """The id that fired the running callback; ``None`` when called outside one (tests)."""
+    try:
+        return ctx.triggered_id
+    except Exception:
+        return None
+
+
 def _status_pill(status: str, text: str | None = None) -> html.Span:
     return html.Span(text or health_view.status_text(status), className="badge rounded-pill",
                      style={**health_view.STATUS_SOLID.get(status, {}), "fontSize": "13px", "padding": "6px 12px"})
@@ -361,11 +369,14 @@ def render_components(component, unit, client):
 
 @callback(
     [Output('telemetry-detail-groups', 'children'), Output('telemetry-detail-group', 'data')],
-    [Input('telemetry-detail-component', 'data'), Input('telemetry-detail-unit-selector', 'value')],
-    [State('client-selector', 'value'), State('telemetry-navigation-state', 'data')],
+    [Input('telemetry-detail-component', 'data'), Input('telemetry-detail-unit-selector', 'value'),
+     Input('telemetry-detail-groups-expanded', 'data')],
+    [State('client-selector', 'value'), State('telemetry-navigation-state', 'data'),
+     State('telemetry-detail-group', 'data')],
 )
-def render_groups(component, unit, client, navigation_state):
-    """The functional groups of the chosen component and the component's text."""
+def render_groups(component, unit, expanded, client, navigation_state, current_group):
+    """The functional groups of the chosen component, those out of normal first, and the component's text.
+    The others (normal or without data) are behind a button."""
     if not unit or not client or not component:
         return None, None
     snapshot = load_health_snapshot(client)
@@ -373,7 +384,12 @@ def render_groups(component, unit, client, navigation_state):
     summary = health_view.component_summary(snapshot, unit, component)
     navigation_state = navigation_state or {}
     requested = navigation_state.get('group') if navigation_state.get('unit') == unit else None
+    if _triggered_id() == 'telemetry-detail-groups-expanded':
+        requested = current_group           # opening or closing the list keeps the chosen group
     chosen = health_view.default_group(rows, requested, summary["dominant_group"])
+    is_open = expanded == {"unit": unit, "component": component}
+    shown = health_view.visible_groups(rows, is_open, chosen)
+    hidden = len(rows) - len(shown)
     blocks = [html.H5(t("telemetry_health.groups_title", component=health_view.component_text(component)),
                       className="mb-1"),
               html.Small(t("telemetry_health.groups_subtitle"), className="text-muted d-block mb-3")]
@@ -388,7 +404,6 @@ def render_groups(component, unit, client, navigation_state):
         {"name": t("telemetry_health.col_out_of_normal"), "id": "out"},
         {"name": t("telemetry_health.col_minutes_over"), "id": "minutes"},
         {"name": t("telemetry_health.col_priority"), "id": "priority"},
-        {"name": t("telemetry_health.col_check"), "id": "check"},
     ]
     # Row tint first: the later rules win, so the status cell keeps its own colors.
     conditional = [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"'},
@@ -399,9 +414,9 @@ def render_groups(component, unit, client, navigation_state):
     table = dash_table.DataTable(
         id="telemetry-detail-group-table",
         columns=columns,
-        data=rows,
+        data=shown,
         row_selectable="single",
-        selected_rows=[[r["group"] for r in rows].index(chosen)] if chosen else [],
+        selected_rows=[[r["group"] for r in shown].index(chosen)] if chosen in [r["group"] for r in shown] else [],
         sort_action="none",
         style_table={"overflowX": "auto"},
         style_header={"backgroundColor": "#343a40", "color": "white", "fontWeight": "bold", "textAlign": "center"},
@@ -409,13 +424,32 @@ def render_groups(component, unit, client, navigation_state):
                     "height": "auto"},
         style_cell_conditional=[
             {"if": {"column_id": "name"}, "textAlign": "left", "fontWeight": "600"},
-            {"if": {"column_id": "check"}, "textAlign": "left", "minWidth": "220px"},
         ],
         style_data_conditional=conditional,
     )
-    blocks.extend([html.Div(table, className="mt-3"),
-                   html.Small(t("telemetry_health.groups_footnote"), className="text-muted d-block mt-2")])
+    blocks.append(html.Div(table, className="mt-3"))
+    if hidden or (is_open and len(rows) > len(health_view.visible_groups(rows, False, chosen))):
+        label = (t("telemetry_health.groups_hide_others") if is_open else
+                 t("telemetry_health.groups_show_other_one") if hidden == 1 else
+                 t("telemetry_health.groups_show_others", count=hidden))
+        blocks.append(dbc.Button(label, id="telemetry-detail-groups-toggle", color="link", size="sm",
+                                 className="px-0 mt-1"))
+    blocks.append(html.Small(t("telemetry_health.groups_footnote"), className="text-muted d-block mt-2"))
     return dbc.Card(dbc.CardBody(blocks), className="shadow-sm mb-4"), chosen
+
+
+@callback(
+    Output('telemetry-detail-groups-expanded', 'data'),
+    Input('telemetry-detail-groups-toggle', 'n_clicks'),
+    [State('telemetry-detail-unit-selector', 'value'), State('telemetry-detail-component', 'data'),
+     State('telemetry-detail-groups-expanded', 'data')],
+    prevent_initial_call=True,
+)
+def toggle_groups(clicks, unit, component, expanded):
+    if not clicks:
+        raise PreventUpdate
+    here = {"unit": unit, "component": component}
+    return None if expanded == here else here
 
 
 @callback(
@@ -433,19 +467,22 @@ def choose_group(selected_rows, rows):
 # --- Evidence of the chosen group: its signals and the daily chart (mockup "3 · Evidencia") ---
 
 @callback(
-    [Output('telemetry-evidence-group', 'children'), Output('telemetry-detail-signal', 'data')],
+    [Output('telemetry-evidence-group', 'children'), Output('telemetry-evidence-signals', 'children'),
+     Output('telemetry-evidence-group-card', 'style'), Output('telemetry-detail-signal', 'data')],
     [Input('telemetry-detail-group', 'data'), Input('telemetry-detail-component', 'data'),
      Input('telemetry-detail-unit-selector', 'value')],
     State('client-selector', 'value'),
 )
 def render_group_evidence(group, component, unit, client):
+    """The chosen group: its status and what to review, then (after the chosen signal's text) its signals."""
+    hide = {"display": "none"}
     if not unit or not client or not group:
-        return None, None
+        return None, None, hide, None
     snapshot = load_health_snapshot(client)
     header = health_view.group_header(snapshot, unit, component, group)
     rows = health_view.signal_rows(snapshot, unit, component, group)
     if header is None:
-        return None, None
+        return None, None, hide, None
     chosen = health_view.default_signal(rows, None)
     blocks = [
         html.Div([html.H5(header["name"], className="mb-0 me-3"), _status_pill(header["status"])],
@@ -456,40 +493,38 @@ def render_group_evidence(group, component, unit, client):
         blocks.append(html.Div([
             html.Span(t("telemetry_health.checks_title"), className="small fw-bold text-uppercase text-muted me-2"),
             html.Span(header["check"]),
-        ], className="p-2 rounded mb-3", style={"background": "#f4f6fb", "borderLeft": "4px solid #2563eb"}))
-    if rows:
-        conditional = [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"'},
-                        "backgroundColor": background} for status, background in (("ABNORMAL", "#fdf3f4"),
-                                                                                   ("WARNING", "#fffaf0"))]
-        conditional += [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"',
-                                "column_id": "status"}, **health_view.STATUS_SOLID[status], "fontWeight": "700"}
-                        for status in health_view.STATUSES]
-        blocks.append(dash_table.DataTable(
-            id="telemetry-evidence-signal-table",
-            columns=[
-                {"name": t("telemetry_health.col_signal"), "id": "name"},
-                {"name": t("fleet_overview.col_status"), "id": "status"},
-                {"name": t("telemetry_health.col_why"), "id": "why"},
-                {"name": t("telemetry_health.col_minutes_over"), "id": "minutes"},
-                {"name": t("telemetry_health.col_median_fleet"), "id": "median"},
-            ],
-            data=rows,
-            row_selectable="single",
-            selected_rows=[[r["signal"] for r in rows].index(chosen)] if chosen else [],
-            sort_action="none",
-            style_table={"overflowX": "auto"},
-            style_header={"backgroundColor": "#343a40", "color": "white", "fontWeight": "bold", "textAlign": "center"},
-            style_cell={"textAlign": "center", "padding": "8px 10px", "fontSize": "13px", "whiteSpace": "normal",
-                        "height": "auto"},
-            style_cell_conditional=[
-                {"if": {"column_id": "name"}, "textAlign": "left", "fontWeight": "600"},
-                {"if": {"column_id": "why"}, "textAlign": "left", "minWidth": "240px"},
-            ],
-            style_data_conditional=conditional,
-        ))
-    else:
-        blocks.append(dbc.Alert(t("telemetry_health.no_signals"), color="info"))
-    return dbc.Card(dbc.CardBody(blocks), className="shadow-sm mb-4"), chosen
+        ], className="p-2 rounded mb-2", style={"background": "#f4f6fb", "borderLeft": "4px solid #2563eb"}))
+    if not rows:
+        return blocks, dbc.Alert(t("telemetry_health.no_signals"), color="info"), {}, None
+    conditional = [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"'},
+                    "backgroundColor": background} for status, background in (("ABNORMAL", "#fdf3f4"),
+                                                                               ("WARNING", "#fffaf0"))]
+    conditional += [{"if": {"filter_query": f'{{status}} = "{health_view.status_text(status)}"',
+                            "column_id": "status"}, **health_view.STATUS_SOLID[status], "fontWeight": "700"}
+                    for status in health_view.STATUSES]
+    table = dash_table.DataTable(
+        id="telemetry-evidence-signal-table",
+        columns=[
+            {"name": t("telemetry_health.col_signal"), "id": "name"},
+            {"name": t("fleet_overview.col_status"), "id": "status"},
+            {"name": t("telemetry_health.col_why"), "id": "why"},
+            {"name": t("telemetry_health.col_median_fleet"), "id": "median"},
+        ],
+        data=rows,
+        row_selectable="single",
+        selected_rows=[[r["signal"] for r in rows].index(chosen)] if chosen else [],
+        sort_action="none",
+        style_table={"overflowX": "auto"},
+        style_header={"backgroundColor": "#343a40", "color": "white", "fontWeight": "bold", "textAlign": "center"},
+        style_cell={"textAlign": "center", "padding": "8px 10px", "fontSize": "13px", "whiteSpace": "normal",
+                    "height": "auto"},
+        style_cell_conditional=[
+            {"if": {"column_id": "name"}, "textAlign": "left", "fontWeight": "600"},
+            {"if": {"column_id": "why"}, "textAlign": "left", "minWidth": "280px"},
+        ],
+        style_data_conditional=conditional,
+    )
+    return blocks, html.Div(table, className="mt-2"), {}, chosen
 
 
 @callback(

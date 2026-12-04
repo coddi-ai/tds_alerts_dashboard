@@ -33,6 +33,7 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
 | 3 | Evidencia del grupo elegido: señales con su motivo, gráfico diario de `signal_daily` y cuatro cifras de respaldo | Hecha |
 | 4 | Resumen lee las tablas nuevas; fuentes de datos de la página; se retira el código del pipeline anterior | Hecha |
 | 5 | Ajustes tras la primera prueba: sin modelo de equipo, nota de IA una sola vez, leyenda y lectura del gráfico, tendencia que se corta, días parciales, eje ajustado | Hecha |
+| 6 | Narrativa de grupos y evidencia: lado del límite según la señal, grupos fuera de normal primero, texto de la señal antes de sus señales | Hecha |
 
 ## Vista de Flota
 
@@ -55,6 +56,16 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
   (`max_exceedance_ratio` × 2 %, o 4 % si la señal tiene riesgo hacia ambos lados), prioridad y qué revisar.
   El grupo elegido queda en `telemetry-detail-group` para la evidencia (fase 3).
 - El detalle anterior (sistemas, señales y gráfico por minuto) se retiró. Las fases 1 a 3 se despliegan juntas.
+
+## Grupos y evidencia: narrativa
+
+- Los grupos fuera de normal van primero; los normales y sin datos quedan tras "Ver los otros N grupos"
+  (el grupo elegido siempre se ve). Un grupo sin datos muestra "—" en señales fuera de normal, no "0 de N".
+- "Qué revisar" se muestra en la caja de la unidad y en el encabezado del grupo, no como columna.
+- El lado del límite sale de `direction` de la señal: "sobre" (ABOVE), "bajo" (BELOW) o "fuera del" (BOTH).
+  Una presión de refrigerante se activa bajo su límite.
+- La tabla de señales no repite el tiempo sobre el marginal: "Por qué" ya dice la regla que la activó.
+- El texto de la señal elegida va bajo el encabezado del grupo, antes de sus señales.
 
 ## Evidencia
 

@@ -67,7 +67,7 @@ def test_components_have_30_days_and_the_group_that_explains_them(snapshot):
 def test_groups_read_as_time_over_the_marginal_limit(snapshot):
     rows = view.group_rows(snapshot, "T_12", "ENGINE")
     assert [r["group"] for r in rows] == ["COOLING", "OIL_PRESSURE"]
-    cooling = rows[0]
+    cooling = rows[0]                                                      # out of normal first
     assert cooling["status"] == "Anormal" and cooling["out"] == "1 de 1"
     assert cooling["minutes"] == "42 %" and cooling["usual"] == "2 %"      # 21 × the healthy 2 %
     assert cooling["check"] == "Revisar el radiador." and rows[1]["out"] == "0 de 1"
@@ -93,7 +93,7 @@ def test_callbacks_render_the_unit(snapshot):
     table = cb.render_components("ENGINE", "T_12", "cda")
     assert "Refrigeración" in str(table) and "telemetry-component-row" in str(table)
     assert "redactado por IA" in str(why)                        # the note on AI texts: once, under the unit
-    groups, chosen = cb.render_groups("ENGINE", "T_12", "cda", {})
+    groups, chosen = cb.render_groups("ENGINE", "T_12", None, "cda", {}, None)
     assert chosen == "COOLING" and "telemetry-detail-group-table" in str(groups)
     assert "Motor abnormal por refrigeración." in str(groups) and "redactado por IA" not in str(groups)
     assert cb.choose_group([1], view.group_rows(snapshot, "T_12", "ENGINE")) == "OIL_PRESSURE"
@@ -116,3 +116,37 @@ def test_the_component_comes_from_the_fleet_click_or_the_unit(snapshot):
 
     with patch.object(cb, "ctx", _Click()):
         assert cb.choose_component("T_12", [0, 1], "cda", {}) == "TRANSMISSION"
+
+
+def _find_table(component):
+    if isinstance(component, dash_table.DataTable):
+        return component
+    children = getattr(component, "children", None)
+    for child in children if isinstance(children, list) else [children]:
+        if child is not None and not isinstance(child, str):
+            found = _find_table(child)
+            if found is not None:
+                return found
+    return None
+
+
+def test_groups_out_of_normal_come_first_and_the_others_wait_behind_a_button(snapshot):
+    from dashboard.callbacks import telemetry_callbacks as cb
+
+    rows = view.group_rows(snapshot, "T_15", "ENGINE")
+    assert [r["group"] for r in rows] == ["OIL_PRESSURE", "COOLING"]        # the warning before the normal one
+    assert [r["group"] for r in view.visible_groups(rows, False)] == ["OIL_PRESSURE"]
+    assert len(view.visible_groups(rows, True)) == 2
+    assert len(view.visible_groups(rows, False, chosen="COOLING")) == 2      # the chosen group stays visible
+    normal = view.group_rows(snapshot, "T_11", "ENGINE")
+    assert len(view.visible_groups(normal, False)) == 2                       # nothing out of normal: all of them
+    assert view.group_rows(snapshot, "T_10", "ENGINE")[0]["out"] == "—"       # no data is not "0 of N"
+
+    closed, _ = cb.render_groups("ENGINE", "T_15", None, "cda", {}, None)
+    table = _find_table(closed)
+    assert [c["id"] for c in table.columns] == ["name", "status", "out", "minutes", "priority"]  # no check column
+    assert [r["group"] for r in table.data] == ["OIL_PRESSURE"] and "Ver el otro grupo" in str(closed)
+    opened, _ = cb.render_groups("ENGINE", "T_15", {"unit": "T_15", "component": "ENGINE"}, "cda", {}, None)
+    assert "Ocultar los grupos normales" in str(opened)
+    assert cb.toggle_groups(1, "T_15", "ENGINE", None) == {"unit": "T_15", "component": "ENGINE"}
+    assert cb.toggle_groups(2, "T_15", "ENGINE", {"unit": "T_15", "component": "ENGINE"}) is None

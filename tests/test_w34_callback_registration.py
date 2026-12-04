@@ -247,7 +247,8 @@ KNOWN_DYNAMIC_IDS = {
     "alert-signals-toggle-labels",
     "telemetry-fleet-status-table",  # _fleet_table (telemetry-fleet-table-container)
     "telemetry-detail-group-table",  # render_groups (telemetry-detail-groups)
-    "telemetry-evidence-signal-table",  # render_group_evidence (telemetry-evidence-group)
+    "telemetry-evidence-signal-table",  # render_group_evidence (telemetry-evidence-signals)
+    "telemetry-detail-groups-toggle",  # render_groups (telemetry-detail-groups)
 }
 
 

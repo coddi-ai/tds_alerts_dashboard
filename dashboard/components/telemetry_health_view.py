@@ -319,7 +319,8 @@ def group_rows(snapshot: HealthSnapshot, unit_id: str, component: Optional[str])
     groups = snapshot.groups
     if groups.empty or not component:
         return []
-    rows = groups[groups["unit_id"].eq(unit_id) & groups["component"].eq(component)].sort_values("sort_order")
+    rows = _rank(groups[groups["unit_id"].eq(unit_id) & groups["component"].eq(component)]) \
+        .sort_values(["_p", "_s", "sort_order"])            # what needs attention first, then reference order
     out = []
     for row in rows.to_dict("records"):
         out_of_normal = int((row.get("n_signals_abnormal") or 0) + (row.get("n_signals_warning") or 0))
@@ -328,13 +329,21 @@ def group_rows(snapshot: HealthSnapshot, unit_id: str, component: Optional[str])
         pct = minutes_over_marginal(row.get("max_exceedance_ratio"), usual)
         out.append({"group": row["functional_group"], "name": row["display_name_es"],
                     "_status": row["health_status"], "status": status_text(row["health_status"]),
-                    "out": t("telemetry_health.signals_of", count=out_of_normal,
-                             total=int(available) if _present(available) and not pd.isna(available) else "—"),
+                    "out": "—" if row["health_status"] == "INSUFFICIENT_DATA" else
+                    t("telemetry_health.signals_of", count=out_of_normal,
+                      total=int(available) if _present(available) and not pd.isna(available) else "—"),
                     "minutes": f"{pct} %" if pct is not None else "—", "usual": f"{usual} %",
                     "_priority": row.get("review_priority") or "ROUTINE",
                     "priority": priority_text(row.get("review_priority")),
                     "check": row.get("check_es") if _present(row.get("check_es")) else ""})
     return out
+
+
+def visible_groups(rows: list[dict], expanded: bool, chosen: Optional[str] = None) -> list[dict]:
+    """The groups shown before "see the others": those out of normal (and the chosen one). All of them when
+    expanded, or when none is out of normal."""
+    attention = [r for r in rows if r["_status"] in NON_NORMAL or r["group"] == chosen]
+    return rows if expanded or not attention else attention
 
 
 def default_group(rows: list[dict], requested: Optional[str], dominant: Optional[str]) -> Optional[str]:
@@ -395,11 +404,19 @@ def state_text(state: str) -> str:
             "OFF": t("telemetry_health.state_off"), "ALL": t("telemetry_health.state_all")}.get(state, state)
 
 
+def side_text(direction: Optional[str]) -> str:
+    """Which side of the limit the signal is at risk on: "sobre" a high limit, "bajo" a low one, "fuera de"
+    either (``direction`` of signal_health_daily; a coolant pressure fires below its limit, not above)."""
+    return {"ABOVE": t("telemetry_health.side_above"), "BELOW": t("telemetry_health.side_below")}.get(
+        direction or "", t("telemetry_health.side_both"))
+
+
 def reason_text(signal: dict) -> str:
     """Why the signal is in its status: the rule that fired it, or why it has no status."""
     reason = signal.get("status_reason")
     if reason in ("HIGH_PRE_ALERT", "MEDIUM_PRE_ALERT") and _present(signal.get("trigger_fraction")):
-        return t("telemetry_health.reason_rule", level=level_text(signal.get("trigger_level")),
+        return t("telemetry_health.reason_rule", side=side_text(signal.get("direction")),
+                 level=level_text(signal.get("trigger_level")),
                  pct=round(float(signal["trigger_fraction"]) * 100),
                  window=window_text(signal.get("trigger_window_kind")),
                  threshold=round(float(signal.get("trigger_threshold") or 0) * 100))
@@ -486,6 +503,7 @@ def evidence_cards(signal: dict) -> list[dict]:
         cards.append({"title": t("telemetry_health.card_rule"),
                       "value": f"{round(float(signal['trigger_fraction']) * 100)} %",
                       "unit": t("telemetry_health.card_rule_unit", window=window_text(signal.get("trigger_window_kind")),
+                                side=side_text(signal.get("direction")).lower(),
                                 level=level_text(signal.get("trigger_level"))),
                       "note": t("telemetry_health.card_rule_note",
                                 threshold=round(float(signal.get("trigger_threshold") or 0) * 100), when=when)})

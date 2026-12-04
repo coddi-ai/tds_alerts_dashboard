@@ -13,6 +13,7 @@ def create_telemetry_unit_detail_layout() -> html.Div:
     return html.Div([
         dcc.Store(id="telemetry-detail-component"),
         dcc.Store(id="telemetry-detail-group"),
+        dcc.Store(id="telemetry-detail-groups-expanded"),
         dbc.Card([
             dbc.CardBody([
                 dbc.Row([
@@ -49,13 +50,17 @@ def create_telemetry_unit_detail_layout() -> html.Div:
 
         # Evidence of the chosen group (mockup "3 · Evidencia"): its signals, then the daily chart of one.
         dcc.Store(id="telemetry-detail-signal"),
-        dcc.Loading(html.Div(id="telemetry-evidence-group"), type="circle"),
+        dbc.Card(dbc.CardBody([
+            # The group (status, what to review), the chosen signal's text, then the group's signals.
+            dcc.Loading(html.Div(id="telemetry-evidence-group"), type="circle"),
+            html.Div(id="telemetry-evidence-text"),
+            html.Div(id="telemetry-evidence-signals"),
+        ]), id="telemetry-evidence-group-card", className="shadow-sm mb-4", style={"display": "none"}),
         dbc.Card([
             dbc.CardBody([
                 dbc.Row([
                     dbc.Col([
                         html.H5(id="telemetry-evidence-title", className="mb-1"),
-                        html.Div(id="telemetry-evidence-text"),
                     ], md=8),
                     dbc.Col([
                         html.Label(t("telemetry_health.state_label"), className="small fw-bold"),
@@ -75,7 +80,6 @@ def create_telemetry_unit_detail_layout() -> html.Div:
                 dcc.Loading(dcc.Graph(id="telemetry-evidence-graph", config={"displaylogo": False}), type="circle"),
                 html.Small(t("telemetry_health.chart_reading"), className="text-muted d-block"),
                 html.Div(id="telemetry-evidence-cards", className="mt-3"),
-                html.Small(t("telemetry_health.evidence_footnote"), className="text-muted d-block mt-2"),
             ]),
         ], className="shadow-sm mb-4"),
     ])

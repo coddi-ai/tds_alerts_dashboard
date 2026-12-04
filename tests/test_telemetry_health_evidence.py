@@ -39,10 +39,11 @@ def test_signals_say_why_with_the_rule_and_the_fleet(snapshot):
     rows = view.signal_rows(snapshot, "T_12", "ENGINE", "COOLING")
     assert len(rows) == 1
     row = rows[0]
-    assert row["status"] == "Anormal" and row["why"] == "Sobre crítico 68 % de una hora móvil (regla: 50 %)"
-    assert row["minutes"] == "42 %" and row["median"] == "92,3 °C · flota 85,4 °C"
+    assert row["status"] == "Anormal"
+    assert row["why"] == "Sobre el límite crítico el 68 % de una hora móvil (la regla exige 50 %)"
+    assert row["median"] == "92,3 °C · flota 85,4 °C"
     normal = view.signal_rows(snapshot, "T_12", "ENGINE", "OIL_PRESSURE")[0]
-    assert normal["why"] == "Sin pre-alertas activas" and normal["minutes"] == "1 %"
+    assert normal["why"] == "Sin pre-alertas activas"
     missing = view.signal_rows(snapshot, "T_10", "ENGINE", "COOLING")[0]
     assert missing["why"] == "Sin minutos evaluados ese día"
     assert view.default_signal(rows, None) == "EngCoolTemp"
@@ -52,7 +53,7 @@ def test_four_cards_back_the_status(snapshot):
     cards = view.evidence_cards(view.signal_detail(snapshot, "T_12", "EngCoolTemp"))
     assert [c["title"] for c in cards] == ["Regla que lo activó", "Frente a la flota", "Frente a su historia",
                                            "Calidad del dato"]
-    assert cards[0]["value"] == "68 %" and cards[0]["unit"] == "de una hora móvil sobre crítico"
+    assert cards[0]["value"] == "68 %" and cards[0]["unit"] == "de una hora móvil, sobre el límite crítico"
     assert cards[0]["note"] == "Exige 50 % · 17-10 14:00"
     assert cards[1]["value"] == "92,3 °C" and cards[1]["unit"] == "vs 85,4 °C en la flota"
     assert cards[2]["value"] == "+4,2 °C" and cards[3]["value"] == "90 %"
@@ -64,7 +65,8 @@ def test_four_cards_back_the_status(snapshot):
 def test_english_numbers_use_a_decimal_point(snapshot):
     with _english():
         row = view.signal_rows(snapshot, "T_12", "ENGINE", "COOLING")[0]
-        assert row["median"] == "92.3 °C · fleet 85.4 °C" and row["why"].startswith("Over critical 68 %")
+        assert row["median"] == "92.3 °C · fleet 85.4 °C"
+        assert row["why"] == "Above the critical limit 68 % of a rolling hour (the rule requires 50 %)"
 
 
 def test_operating_states_put_operation_first():
@@ -98,8 +100,10 @@ def test_chart_without_data_says_so():
 def test_callbacks_render_the_evidence(snapshot):
     from dashboard.callbacks import telemetry_callbacks as cb
 
-    group, signal = cb.render_group_evidence("COOLING", "ENGINE", "T_12", "cda")
-    assert signal == "EngCoolTemp" and "telemetry-evidence-signal-table" in str(group)
+    header, signals, style, signal = cb.render_group_evidence("COOLING", "ENGINE", "T_12", "cda")
+    assert signal == "EngCoolTemp" and "Refrigeración" in str(header) and style == {}
+    assert "telemetry-evidence-signal-table" in str(signals) and "Tiempo" not in str(signals)
+    assert cb.render_group_evidence(None, "ENGINE", "T_12", "cda")[2] == {"display": "none"}
     options, state = cb.update_state_options("EngCoolTemp", "T_12", "cda", None)
     assert state == "OPERATIONAL" and {o["value"] for o in options} == {"OPERATIONAL", "ALL"}
     title, text, figure, cards = cb.update_evidence("EngCoolTemp", "OPERATIONAL", 30, "T_12", "cda")
@@ -149,3 +153,12 @@ def test_the_legend_is_above_and_the_axis_fits_the_data_and_limits():
     assert figure.layout.legend.y > 1
     low, high = figure.layout.yaxis.range
     assert 250 < low < 290 and 400 < high < 420                            # not from 0; the limit at 400 fits
+
+
+def test_the_side_of_the_limit_follows_the_signal_direction():
+    base = {"status_reason": "MEDIUM_PRE_ALERT", "trigger_level": "CONDEMNING", "trigger_fraction": 0.49,
+            "trigger_threshold": 0.3, "trigger_window_kind": "LOCAL_DAY"}
+    assert view.reason_text(dict(base, direction="BELOW")) == \
+        "Bajo el límite condenatorio el 49 % del día (la regla exige 30 %)"      # a coolant pressure fires low
+    assert view.reason_text(dict(base, direction="BOTH")).startswith("Fuera del límite condenatorio")
+    assert view.evidence_cards(dict(base, direction="BELOW"))[0]["unit"] == "del día, bajo el límite condenatorio"
