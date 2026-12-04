@@ -80,3 +80,32 @@ def test_same_size_object_is_skipped_when_local_copy_matches_remote_time(tmp_pat
 
     assert stats["skipped"] == 1
     assert fake.downloads == 0
+
+
+class _FakeListing(_FakeS3):
+    def __init__(self, keys):
+        super().__init__(keys[0], b"x", datetime.now(timezone.utc))
+        self.keys = keys
+
+    def get_paginator(self, name):
+        return _Paginator([{"Key": k, "Size": 1, "LastModified": self.modified} for k in self.keys])
+
+    def download_file(self, bucket, key, target):
+        self.downloads += 1
+        Path(target).write_bytes(b"x")
+
+
+def test_signals_minute_is_not_mirrored_and_old_copies_go(tmp_path):
+    """The minute-level telemetry is for the alerts flow; the dashboard reads signal_daily."""
+    minute = "_prueba_modelo_v2/telemetry/capstone/silver/signals_minute/iso_year=2026/iso_week=47/part-0.parquet"
+    daily = "_prueba_modelo_v2/telemetry/capstone/gold/signal_daily/month=2026-11/part-0.parquet"
+    stale = tmp_path / "telemetry" / "cda" / "silver" / "signals_minute" / "iso_year=2026" / "part-0.parquet"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"old")
+    fake = _FakeListing([f"MultiTechnique Alerts/{minute}", f"MultiTechnique Alerts/{daily}"])
+
+    stats = _downloader(fake).download_folder("MultiTechnique Alerts/", tmp_path)
+
+    assert stats["excluded"] == 1 and stats["downloaded"] == 1
+    assert (tmp_path / daily).is_file() and not (tmp_path / minute).exists()
+    assert not stale.exists()

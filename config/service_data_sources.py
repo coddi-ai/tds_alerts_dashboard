@@ -29,10 +29,7 @@ SERVICE_DATA_SOURCES: dict[str, tuple[str, ...]] = {
     "monitoring-alerts": (
         "alerts_consolidated", "telemetry_alert_detail", "oil_classified", "oil_limits_four", "maintenance_weekly",
     ),
-    "monitoring-telemetry": (
-        "telemetry_unit_health", "telemetry_system_health", "telemetry_manifest", "telemetry_ai_comments",
-        "telemetry_deviation", "telemetry_trends", "telemetry_events", "telemetry_limits", "telemetry_silver_weekly",
-    ),
+    "monitoring-telemetry": ("telemetry_health_snapshot", "telemetry_signal_daily"),
     "monitoring-oil": ("oil_classified", "oil_machine_status", "oil_limits_four", "oil_component_hours"),
     # Predictivo reads the v2 long-format tables, not the legacy `<component>.csv` /
     # `analisis_inteligente.parquet`. The `predictive_*` ids below are those tables (resolved from
@@ -119,17 +116,15 @@ SOURCE_DATE_FIELDS: dict[str, DateField] = {
     "predictive_legacy_motor": DateField("Fecha"),
     "predictive_legacy_transmision": DateField("Fecha"),
     "data_freshness": DateField("Ultima Fecha de Actualizacion"),
-    "telemetry_unit_health": DateField("evaluation_timestamp", glob="**/*.parquet"),
-    "telemetry_system_health": DateField("evaluation_timestamp", glob="**/*.parquet"),
-    "telemetry_manifest": DateField("execution_timestamp"),
+    "telemetry_health_snapshot": DateField("date", glob="units/part-0.parquet"),
+    "telemetry_signal_daily": DateField("date", glob="month=*/part-0.parquet"),
     "maintenance_contract": DateField("reference_date", glob="query_10_equipment_status.parquet"),
 }
 
 
 # Listed sources with no single date column to read; their "Última actualización" is "—".
 NO_DATE_SOURCES = frozenset({
-    "maintenance_weekly", "telemetry_ai_comments", "telemetry_deviation", "telemetry_trends",
-    "telemetry_events", "telemetry_limits", "telemetry_silver_weekly",
+    "maintenance_weekly",
     "maintenance_query_1", "maintenance_query_2", "maintenance_query_3", "maintenance_query_4",
     "maintenance_query_5", "maintenance_query_6", "maintenance_query_7", "maintenance_query_8",
     "maintenance_query_9", "maintenance_summary", "oil_limits", "telemetry_machine_status",
@@ -144,7 +139,7 @@ PREDICTIVE_DATE_FIELD = DateField("Fecha", glob="*.parquet")
 # of the v2 `unit_status_summary` (dashboard/components/source_status.py::predictive_run_days).
 TECHNIQUE_SOURCE: dict[str, str] = {
     "alerts": "alerts_consolidated",
-    "telemetry": "telemetry_unit_health",
+    "telemetry": "telemetry_health_snapshot",
     "oil": "oil_classified",
     "maintenance": "maintenance_contract",
 }

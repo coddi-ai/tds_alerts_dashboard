@@ -212,10 +212,7 @@ def test_the_documented_lists_are_the_configured_lists():
     assert data_sources_for_service("monitoring-alerts") == (
         "alerts_consolidated", "telemetry_alert_detail", "oil_classified", "oil_limits_four", "maintenance_weekly",
     )
-    assert data_sources_for_service("monitoring-telemetry")[:3] == (
-        "telemetry_unit_health", "telemetry_system_health", "telemetry_manifest",
-    )
-    assert len(data_sources_for_service("monitoring-telemetry")) == 9
+    assert data_sources_for_service("monitoring-telemetry") == ("telemetry_health_snapshot", "telemetry_signal_daily")
     assert data_sources_for_service("monitoring-oil") == (
         "oil_classified", "oil_machine_status", "oil_limits_four", "oil_component_hours",
     )

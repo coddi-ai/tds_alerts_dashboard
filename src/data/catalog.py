@@ -158,22 +158,12 @@ def _with_data_first(candidates: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(sorted(candidates, key=lambda path: not _dir_has_files(path)))
 
 
-def _probe_ai_comments(client: str, telemetry_root: Path) -> SourceProbe:
-    """Telemetría's AI comments: one folder per level (`ai_<level>_comments`) with a legacy
-    `ai_comments` fallback. Fleet view needs unit and system; signal comments are detail only."""
-    levels = {level: telemetry_root / f"ai_{level}_comments" for level in ("unit", "system", "signal")}
-    legacy = telemetry_root / "ai_comments"
-    present = [level for level, path in levels.items() if _dir_has_files(path)]
-    candidates = tuple(str(path) for path in (*levels.values(), legacy))
-    base = dict(client=client.upper(), technique="telemetry", source="telemetry_ai_comments", candidates=candidates)
-    if _dir_has_files(legacy) or {"unit", "system"} <= set(present):
-        return SourceProbe(**base, status="available", path=str(telemetry_root))
-    if present:
-        return SourceProbe(
-            **base, status="partial", path=str(telemetry_root),
-            note=f"Comentarios de IA solo para: {', '.join(present)}.",
-        )
-    return SourceProbe(**base, status="missing", path=None)
+def telemetry_health_root_name() -> str:
+    """TELEMETRY_HEALTH_ROOT as src/data/telemetry_health.py reads it (imported here, not at the top:
+    that module imports src/data/loaders.py, which imports this one)."""
+    from src.data.telemetry_health import root_name
+
+    return root_name()
 
 
 def _probe_maintenance_weekly(client: str, root: Path) -> SourceProbe:
@@ -269,37 +259,18 @@ def _build_client_availability_uncached(
     file_probe("auxiliar", "data_freshness", "Data_Date_Last_Update.csv")
     file_probe("predictive", "predictive_ai", "analisis_inteligente.parquet")
 
-    telemetry_root = root_path / "telemetry" / "golden" / client_lower
-    result["telemetry_unit_health"] = _probe_partitioned(
-        client, "telemetry", "telemetry_unit_health",
-        (telemetry_root / "unit_health",),
-        note="Materialización requerida por Telemetría > Vista de Flota.",
+    # Monitoreo: Telemetría reads the telemetry health views below TELEMETRY_HEALTH_ROOT
+    # (src/data/telemetry_health.py): the snapshot of one day and the daily signal history.
+    health_name = telemetry_health_root_name()
+    health_gold = (root_path / health_name if health_name else root_path) / "telemetry" / client_lower / "gold"
+    result["telemetry_health_snapshot"] = _probe_partitioned(
+        client, "telemetry", "telemetry_health_snapshot", (health_gold / "health_snapshot",),
+        note="Vista de Flota y Detalle de Unidad de Telemetría; estado de Telemetría en Resumen.",
     )
-    result["telemetry_system_health"] = _probe_partitioned(
-        client, "telemetry", "telemetry_system_health",
-        (telemetry_root / "system_health",),
-        note="Materialización requerida por Telemetría > Vista de Flota.",
+    result["telemetry_signal_daily"] = _probe_partitioned(
+        client, "telemetry", "telemetry_signal_daily", (health_gold / "signal_daily",),
+        note="Gráfico de evidencia de Telemetría.",
     )
-    result["telemetry_manifest"] = _probe_file(
-        client, "telemetry", "telemetry_manifest",
-        (telemetry_root / "latest.json",),
-    )
-
-    # Sources Telemetría > Detalle de Unidad (and the AI comments of Vista de Flota) read
-    # through `load_telemetry_*` in src/data/loaders.py; the folder candidates mirror those
-    # loaders (data_sources_documentation_dashboard.md, section 4).
-    telemetry_silver = root_path / "telemetry" / "silver" / client_lower
-    for source, candidates, note in (
-        ("telemetry_deviation", (telemetry_root / "deviation_summary", telemetry_root / "technique_results" / "deviation"), ""),
-        ("telemetry_trends", (telemetry_root / "trend_results", telemetry_root / "technique_results" / "trend"), ""),
-        ("telemetry_events", (telemetry_root / "event_results", telemetry_root / "technique_results" / "events"), ""),
-        ("telemetry_limits", (telemetry_silver / "limits", telemetry_silver / "baselines"), "Límites; si faltan, se usan los baselines."),
-        ("telemetry_silver_weekly", (telemetry_silver / "Telemetry_Wide_With_States",), ""),
-    ):
-        result[source] = _probe_partitioned(
-            client, "telemetry", source, _with_data_first(candidates), note=note,
-        )
-    result["telemetry_ai_comments"] = _probe_ai_comments(client, telemetry_root)
 
     result["maintenance_weekly"] = _probe_maintenance_weekly(
         client, root_path / "mantentions" / "golden" / client_lower,
@@ -366,13 +337,15 @@ def _build_client_availability_cached(
     client: str,
     root: str,
     refresh_bucket: int,
+    health_root: str = "",
 ) -> dict[str, SourceProbe]:
     """Cache immutable source probes for a short refresh window.
 
     The catalog is rendered by several callbacks during a single client
     switch.  A bounded time bucket prevents each callback from recursively
     scanning EFS partitions while still making source changes visible without
-    restarting the process.
+    restarting the process. ``health_root`` (TELEMETRY_HEALTH_ROOT) is part of the key: it changes
+    where the telemetry health views are probed.
     """
 
     return _build_client_availability_uncached(client, root)
@@ -387,7 +360,7 @@ def build_client_availability(
     root_path = dashboard_data_root(root)
     refresh_bucket = int(time.monotonic() // _CATALOG_CACHE_TTL_SECONDS)
     return _build_client_availability_cached(
-        (client or "").upper(), str(root_path), refresh_bucket
+        (client or "").upper(), str(root_path), refresh_bucket, telemetry_health_root_name()
     )
 
 

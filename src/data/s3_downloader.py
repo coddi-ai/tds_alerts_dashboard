@@ -6,6 +6,7 @@ to the local data folder.
 """
 
 import os
+import re
 import boto3
 from pathlib import Path
 from typing import Optional
@@ -16,6 +17,16 @@ from dotenv import load_dotenv
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Keys the dashboard never reads and the mirror skips (and removes if a copy is already local).
+# signals_minute: the minute-level telemetry the telemetry ETL publishes for the alerts flow (evidence of
+# its pre-alerts, D-97). It is by far the heaviest folder of a telemetry root; the health views read
+# signal_daily instead.
+EXCLUDED_KEYS = (re.compile(r"(^|/)telemetry/[^/]+/silver/signals_minute/"),)
+
+
+def is_excluded(relative_path: str) -> bool:
+    return any(pattern.search(relative_path) for pattern in EXCLUDED_KEYS)
 
 
 class S3Downloader:
@@ -184,6 +195,7 @@ class S3Downloader:
         downloaded_count = 0
         skipped_count = 0
         failed_count = 0
+        excluded_count = 0
         remote_local_paths = set()
 
         for obj in tqdm(objects, desc="Syncing files"):
@@ -196,6 +208,10 @@ class S3Downloader:
             else:
                 # Flatten the structure (extract just the filename)
                 relative_path = os.path.basename(s3_key)
+
+            if is_excluded(relative_path):
+                excluded_count += 1
+                continue
 
             local_path = local_dir / relative_path
             remote_local_paths.add(local_path.resolve())
@@ -233,7 +249,8 @@ class S3Downloader:
             "downloaded": downloaded_count,
             "skipped": skipped_count,
             "deleted": deleted_count,
-            "failed": failed_count
+            "failed": failed_count,
+            "excluded": excluded_count,
         }
 
         logger.info(

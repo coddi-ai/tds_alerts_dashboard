@@ -6,10 +6,8 @@ See documentation/predictive/predictive_data_contracts.md for the full
 contract. This module only reads the local mirror - no live S3/AWS client
 is created here, matching the contract's "no runtime S3 dependency" rule.
 
-Partition reading mirrors the existing telemetry pattern in
-src/data/loaders.py (_latest_telemetry_partition / _telemetry_partition_generation
-/ _filter_latest_week) rather than pyarrow.dataset, so these readers behave
-like the rest of the loaders module.
+Partitions are read file by file (newest year=/week= folder first) rather than
+through pyarrow.dataset, as the former telemetry loaders of src/data/loaders.py did.
 """
 
 import json
