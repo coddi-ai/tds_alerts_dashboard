@@ -76,3 +76,20 @@ def test_signal_daily_window(data_root):
     assert len(short) <= 3 and short.date.min() >= date(2026, 10, 16)
     by_state = th.load_signal_daily("cda", "T_12", "EngCoolTemp", date(2026, 10, 18), state="OPERATIONAL")
     assert set(by_state.operating_state) <= {"OPERATIONAL"}
+
+
+def test_resumen_reads_each_unit_status_in_its_own_words(data_root):
+    from src.data.fleet_status import _telemetry_status_map
+
+    statuses, scores = _telemetry_status_map("cda")
+    assert statuses == {"T_10": "Sin Datos", "T_11": "Normal", "T_12": "Anormal", "T_15": "Alerta"}
+    assert scores == {}
+
+
+def test_equipment_models_come_from_the_registry(data_root):
+    folder = data_root / "telemetry" / "config" / "cda"
+    folder.mkdir(parents=True)
+    (folder / "equipment_registry.yaml").write_text(
+        "equipments:\n  - name: T_12\n    model: 789C\n  - model: 789D\n", encoding="utf-8")
+    assert th.equipment_models("cda") == {"T_12": "789C"}
+    assert th.equipment_models("capstone") == {}

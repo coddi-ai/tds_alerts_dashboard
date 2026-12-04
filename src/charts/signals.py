@@ -20,8 +20,7 @@ from src.i18n import VocabMapping
 
 
 # Signal code -> Spanish description. Kept in sync with
-# dashboard/components/telemetry_charts.py's SIGNAL_TRANSLATION and
-# dashboard/components/alerts_charts.py's FEATURE_NAMES_ES, which both re-export
+# dashboard/components/alerts_charts.py's FEATURE_NAMES_ES, which re-exports
 # this exact object (`is`, not just `==` — see
 # tests/test_campbell_ai_grounding.py::test_dashboard_and_agents_share_the_signal_catalogue)
 # as their single source of truth — do not let the two drift apart again.

@@ -321,6 +321,6 @@ def test_a_failing_resolver_is_not_available_instead_of_breaking_the_page(monkey
 def test_resumen_telemetria_and_aceite_keep_their_own_data_files_as_date_source():
     from config.service_data_sources import TECHNIQUE_SOURCE
 
-    assert TECHNIQUE_SOURCE["telemetry"] == "telemetry_unit_health"
+    assert TECHNIQUE_SOURCE["telemetry"] == "telemetry_health_snapshot"
     assert TECHNIQUE_SOURCE["oil"] == "oil_classified"
     assert "predictive" not in TECHNIQUE_SOURCE  # the documented exception: the v2 model run date

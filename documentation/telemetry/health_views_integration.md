@@ -31,7 +31,7 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
 | 1 | Vista de Flota: tarjetas por prioridad, una tabla en orden de revisión con columnas por componente y "lo explica", filtros modelo/estado, "Datos hasta" y aviso de feed pausado, clic al detalle | Hecha |
 | 2 | Detalle de Unidad: estado y prioridad de la unidad, por qué y qué revisar, componentes con franja de 30 días, grupos funcionales del componente elegido | Hecha |
 | 3 | Evidencia del grupo elegido: señales con su motivo, gráfico diario de `signal_daily` y cuatro cifras de respaldo | Hecha |
-| 4 | Resumen lee las tablas nuevas; se retira el código y las fuentes del pipeline anterior | Pendiente |
+| 4 | Resumen lee las tablas nuevas; fuentes de datos de la página; se retira el código del pipeline anterior | Hecha |
 
 ## Vista de Flota
 
@@ -67,6 +67,20 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
 - Cuatro cifras de `health_snapshot/signals`: la regla que la activó, frente a la flota, frente a su historia
   (28 días previos) y la calidad del dato.
 - El texto de la señal de `analyses` se muestra solo si lo redactó la IA.
+
+## Resumen y fuentes de datos
+
+- Resumen > General toma la columna Telemetría del estado de cada unidad en `health_snapshot/units`
+  (Anormal → Anormal, Advertencia → Alerta, Normal → Normal, Sin datos → Sin Datos). La frescura sigue
+  saliendo de `Data_Date_Last_Update.csv`, como antes.
+- El detalle de unidad de Resumen muestra una fila por componente con el grupo que lo explica.
+- El botón de fuentes de datos de la página lista dos fuentes: Vistas de Salud (`health_snapshot`, fechada
+  por `units.date`) y Historia Diaria de Señales (`signal_daily`). El catálogo las busca bajo
+  `TELEMETRY_HEALTH_ROOT`, que también es parte de su clave de caché.
+- Se retiraron `telemetry_report.py`, `telemetry_charts.py`, `telemetry_tables.py`, los lectores
+  `load_telemetry_{unit_health,system_health,manifest,ai_comments,deviation_results,events,trends}` y
+  `load_silver_telemetry_week`, sus fuentes en el catálogo y sus textos. Quedan `load_telemetry_limits` y
+  `load_telemetry_baselines`, que usa Alertas, y el detalle de telemetría de cada alerta.
 
 ## Idioma
 

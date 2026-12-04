@@ -1,7 +1,6 @@
 """Callbacks of Monitoreo: Telemetría on the telemetry health views (src/data/telemetry_health.py)."""
 
 from src.i18n import current_language, t
-from src.i18n.data_text import localized_value
 
 from datetime import date
 
@@ -10,10 +9,9 @@ from dash import ALL, callback, Input, Output, State, ctx, html, dash_table
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
-from src.data.telemetry_health import load_health_snapshot
+from src.data.telemetry_health import equipment_models as _load_equipment_models, load_health_snapshot
 from dashboard.components import telemetry_health_view as health_view
 from dashboard.components.telemetry_health_charts import LOADED_DAYS, VISIBLE_DAYS, build_evidence_figure
-from dashboard.components.telemetry_report import _load_equipment_models
 from dashboard.tabs.tab_telemetry_fleet import create_telemetry_fleet_layout
 from dashboard.tabs.tab_telemetry_unit_detail import create_telemetry_unit_detail_layout
 from dashboard.components.source_status import render_service_data_sources
@@ -582,16 +580,3 @@ def update_evidence(signal, state, window, unit, client):
     title = t("telemetry_health.evidence_title", signal=detail["display_name_es"])
     cards = dbc.Row([_evidence_card(card) for card in health_view.evidence_cards(detail)], className="g-2")
     return title, text, figure, cards
-
-
-def _text_value(row, *fields):
-    if row is None:
-        return None
-    for field in fields:
-        try:
-            value = localized_value(row, field, '')
-        except AttributeError:
-            value = ''
-        if value is not None and not pd.isna(value) and str(value).strip():
-            return str(value)
-    return None

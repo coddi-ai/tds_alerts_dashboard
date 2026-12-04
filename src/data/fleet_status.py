@@ -63,9 +63,9 @@ from src.data.loaders import (
     load_alerts_since,
     load_machine_status_for_client,
     load_maintenance_equipment_status,
-    load_telemetry_unit_health,
 )
 from src.data import unit_filter
+from src.data.telemetry_health import unit_status_map
 from src.data.unit_ids import normalize_unit_id, unit_key
 
 logger = logging.getLogger(__name__)
@@ -363,19 +363,10 @@ def _alerts_source_units(client: str) -> dict:
 # ── The other techniques' per-unit status ────────────────────────────────────
 
 def _telemetry_status_map(client: str) -> tuple[dict, dict]:
-    """Returns ({unit: status}, {unit: unit_score}) from Telemetry's unit health (§1.2)."""
-    df = load_telemetry_unit_health(client)
-    if df.empty:
-        return {}, {}
-    unit_col = "unit_id" if "unit_id" in df.columns else ("unit" if "unit" in df.columns else None)
-    if not unit_col or "overall_status" not in df.columns:
-        return {}, {}
-    status_map = dict(zip(df[unit_col].astype(str), df["overall_status"]))
-    value_map = (
-        dict(zip(df[unit_col].astype(str), df["unit_score"]))
-        if "unit_score" in df.columns else {}
-    )
-    return status_map, value_map
+    """Returns ({unit: status}, {}) from the telemetry health views: each unit's status on the snapshot
+    day (src/data/telemetry_health.py). Telemetry has no unit score: its status is decided by the
+    pre-alerts active in the last 7 days."""
+    return unit_status_map(client), {}
 
 
 def _oil_status_map(client: str) -> tuple[dict, dict]:

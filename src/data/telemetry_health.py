@@ -36,6 +36,7 @@ from typing import Optional
 
 import pandas as pd
 import pyarrow.dataset as ds
+import yaml
 
 from src.data import unit_filter
 from src.data.loaders import _data_path
@@ -55,10 +56,16 @@ STATUS_ORDER = {"ABNORMAL": 0, "WARNING": 1, "INSUFFICIENT_DATA": 2, "NORMAL": 3
 PRIORITY_ORDER = {"IMMEDIATE": 0, "SCHEDULE": 1, "WATCH": 2, "ROUTINE": 3}
 
 
+def root_name() -> str:
+    """The folder of TELEMETRY_HEALTH_ROOT below the data root; ``""`` for the production root."""
+    name = os.getenv(ROOT_ENV, DEFAULT_ROOT).strip().strip("/")
+    return "" if name in ("", ".") else name
+
+
 def health_root() -> Path:
     """The folder that holds ``telemetry/{client}/gold/...`` for the health views."""
-    name = os.getenv(ROOT_ENV, DEFAULT_ROOT).strip().strip("/")
-    return _data_path(name) if name not in ("", ".") else _data_path()
+    name = root_name()
+    return _data_path(name) if name else _data_path()
 
 
 def gold_dir(client: str) -> Path:
@@ -157,6 +164,33 @@ def load_health_snapshot(client: str) -> HealthSnapshot:
     key = "|".join(filter(None, ("/".join(sha for _, sha in versions), unit_filter.scope_token(normalized))))
     return HealthSnapshot(client=normalized, cache_key=key, snapshot_date=_first_date(units, "date"),
                           run_id=run_id, **frames)
+
+
+# The words of Resumen (config/estado_rules.py) for each health status.
+RESUMEN_STATUS = {"ABNORMAL": "Anormal", "WARNING": "Alerta", "NORMAL": "Normal", "INSUFFICIENT_DATA": "Sin Datos"}
+
+
+def unit_status_map(client: str) -> dict[str, str]:
+    """{unit: Resumen status} of the published snapshot: Telemetría's column in Resumen > General."""
+    units = load_health_snapshot(client).units
+    if units.empty:
+        return {}
+    return {str(unit): RESUMEN_STATUS.get(status, "Sin Datos")
+            for unit, status in zip(units["unit_id"], units["health_status"])}
+
+
+def equipment_models(client: str) -> dict[str, str]:
+    """{unit: model} from ``telemetry/config/{client}/equipment_registry.yaml`` below the data root
+    (the snapshot carries no model yet)."""
+    path = _data_path("telemetry", "config", (client or "").lower(), "equipment_registry.yaml")
+    if not path.is_file():
+        return {}
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as error:
+        logger.warning("Unreadable equipment registry %s: %s", path, error)
+        return {}
+    return {item["name"]: item.get("model", "N/D") for item in payload.get("equipments", []) if item.get("name")}
 
 
 def sort_fleet(units: pd.DataFrame) -> pd.DataFrame:

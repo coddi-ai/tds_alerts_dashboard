@@ -572,20 +572,20 @@ def test_the_hour_meter_panel_data_follows_the_filter(data_root, filtered, as_us
         assert len(hourmeter_reader.load_hours("capstone").frame) == len(EVERY_UNIT)
 
 
-def test_telemetry_snapshots_are_keyed_by_scope(monkeypatch, filtered, as_user):
-    from dashboard.components import telemetry_report
+def test_telemetry_health_snapshots_are_keyed_by_scope(tmp_path, monkeypatch, filtered, as_user):
+    from src.data import telemetry_health as th
+    from tests import telemetry_health_support as support
 
-    captured = []
-    monkeypatch.setattr(telemetry_report, "load_telemetry_manifest", lambda client: {"evaluation_week": 1})
-    monkeypatch.setattr(
-        telemetry_report, "_load_snapshot_cached",
-        lambda client, cache_key, include_detail=False: captured.append(cache_key) or cache_key,
-    )
+    support.publish(tmp_path / "_prueba_modelo_v2", client="capstone")
+    monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
+    monkeypatch.delenv(th.ROOT_ENV, raising=False)
+    th.reset_cache()
     with as_user(ADMIN):
-        telemetry_report.load_telemetry_snapshot("capstone")
+        admin = th.load_health_snapshot("capstone").cache_key
     with as_user(CLIENT_USER):
-        telemetry_report.load_telemetry_snapshot("capstone")
-    assert captured[0] != captured[1] and "unit-filter" in captured[1] and "unit-filter" not in captured[0]
+        client = th.load_health_snapshot("capstone").cache_key
+    th.reset_cache()
+    assert admin != client and "unit-filter" in client and "unit-filter" not in admin
 
 
 # --------------------------------------------------------------------------- the notice
