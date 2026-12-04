@@ -27,10 +27,10 @@ def _english():
     return Flask(__name__).test_request_context("/", headers={"Cookie": f"{LANGUAGE_COOKIE}=en"})
 
 
-def test_unit_selector_is_in_review_order_with_the_model(snapshot):
-    options = view.unit_options(snapshot, {"T_12": "789C"})
+def test_unit_selector_is_in_review_order_without_the_model(snapshot):
+    options = view.unit_options(snapshot)
     assert [o["value"] for o in options] == ["T_12", "T_15", "T_10", "T_11"]
-    assert options[0]["label"] == "T_12 · 789C" and options[1]["label"] == "T_15"
+    assert options[0]["label"] == "T_12"
 
 
 def test_summary_says_since_when_and_shows_the_text_without_its_check(snapshot):
@@ -92,8 +92,10 @@ def test_callbacks_render_the_unit(snapshot):
     assert "Revisar el radiador." in str(why) and "Qué revisar" in str(why)
     table = cb.render_components("ENGINE", "T_12", "cda")
     assert "Refrigeración" in str(table) and "telemetry-component-row" in str(table)
+    assert "redactado por IA" in str(why)                        # the note on AI texts: once, under the unit
     groups, chosen = cb.render_groups("ENGINE", "T_12", "cda", {})
     assert chosen == "COOLING" and "telemetry-detail-group-table" in str(groups)
+    assert "Motor abnormal por refrigeración." in str(groups) and "redactado por IA" not in str(groups)
     assert cb.choose_group([1], view.group_rows(snapshot, "T_12", "ENGINE")) == "OIL_PRESSURE"
 
 

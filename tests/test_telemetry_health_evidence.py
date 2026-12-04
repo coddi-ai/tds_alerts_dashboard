@@ -104,7 +104,48 @@ def test_callbacks_render_the_evidence(snapshot):
     assert state == "OPERATIONAL" and {o["value"] for o in options} == {"OPERATIONAL", "ALL"}
     title, text, figure, cards = cb.update_evidence("EngCoolTemp", "OPERATIONAL", 30, "T_12", "cda")
     assert title == "Evidencia · Temperatura de refrigerante" and "68 %" in str(text)
+    assert "redactado por IA" not in str(text)
     assert len(figure.data) > 3 and "Regla que lo activó" in str(cards)
     assert cb.choose_signal([0], [{"signal": "EngCoolTemp"}]) == "EngCoolTemp"
     empty_title, *_ = cb.update_evidence(None, None, 30, "T_12", "cda")
     assert empty_title.startswith("Seleccione")
+
+
+def _daily(values, n_valid=None, start=date(2026, 10, 9)):
+    days = pd.date_range(start, periods=len(values), freq="D")
+    frame = pd.DataFrame({"date": days.date, "p50": values, "p05": [v - 10 if v == v else None for v in values],
+                          "p95": [v + 10 if v == v else None for v in values], "marginal_above": 400.0})
+    if n_valid is not None:
+        frame["n_valid"] = n_valid
+    return frame.dropna(subset=["p50"])
+
+
+def _trace(figure, name):
+    return next(trace for trace in figure.data if trace.name == name)
+
+
+def test_the_trend_breaks_where_a_day_has_no_data():
+    nan = float("nan")
+    values = [300.0] * 4 + [nan] * 3 + [310.0] * 3
+    figure = build_evidence_figure(_daily(values), date(2026, 10, 18), "°C")
+    y = list(_trace(figure, "Tendencia (mediana móvil 7 días)").y)
+    assert all(v != v for v in y[-6:-3])                                   # no line over the three empty days
+    assert y[-1] == pytest.approx(310.0)                                   # median of 300, 310, 310, 310
+
+
+def test_days_with_few_minutes_are_hollow_and_left_out_of_the_trend():
+    values = [300.0] * 9 + [150.0]
+    figure = build_evidence_figure(_daily(values, n_valid=[600] * 9 + [80]), date(2026, 10, 18), "°C")
+    full = list(_trace(figure, "Mediana del día").y)
+    short = list(_trace(figure, "Día con pocas horas").y)
+    assert full[-1] != full[-1] and short[-1] == 150.0
+    assert list(_trace(figure, "Tendencia (mediana móvil 7 días)").y)[-1] == pytest.approx(300.0)
+    without = build_evidence_figure(_daily(values), date(2026, 10, 18), "°C")
+    assert "Día con pocas horas" not in [trace.name for trace in without.data]
+
+
+def test_the_legend_is_above_and_the_axis_fits_the_data_and_limits():
+    figure = build_evidence_figure(_daily([300.0] * 10), date(2026, 10, 18), "°C")
+    assert figure.layout.legend.y > 1
+    low, high = figure.layout.yaxis.range
+    assert 250 < low < 290 and 400 < high < 420                            # not from 0; the limit at 400 fits

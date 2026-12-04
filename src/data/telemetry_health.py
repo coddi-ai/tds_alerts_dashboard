@@ -36,7 +36,6 @@ from typing import Optional
 
 import pandas as pd
 import pyarrow.dataset as ds
-import yaml
 
 from src.data import unit_filter
 from src.data.loaders import _data_path
@@ -177,20 +176,6 @@ def unit_status_map(client: str) -> dict[str, str]:
         return {}
     return {str(unit): RESUMEN_STATUS.get(status, "Sin Datos")
             for unit, status in zip(units["unit_id"], units["health_status"])}
-
-
-def equipment_models(client: str) -> dict[str, str]:
-    """{unit: model} from ``telemetry/config/{client}/equipment_registry.yaml`` below the data root
-    (the snapshot carries no model yet)."""
-    path = _data_path("telemetry", "config", (client or "").lower(), "equipment_registry.yaml")
-    if not path.is_file():
-        return {}
-    try:
-        payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as error:
-        logger.warning("Unreadable equipment registry %s: %s", path, error)
-        return {}
-    return {item["name"]: item.get("model", "N/D") for item in payload.get("equipments", []) if item.get("name")}
 
 
 def sort_fleet(units: pd.DataFrame) -> pd.DataFrame:

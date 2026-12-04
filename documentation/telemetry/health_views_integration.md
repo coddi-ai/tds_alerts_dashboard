@@ -32,13 +32,14 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
 | 2 | Detalle de Unidad: estado y prioridad de la unidad, por qué y qué revisar, componentes con franja de 30 días, grupos funcionales del componente elegido | Hecha |
 | 3 | Evidencia del grupo elegido: señales con su motivo, gráfico diario de `signal_daily` y cuatro cifras de respaldo | Hecha |
 | 4 | Resumen lee las tablas nuevas; fuentes de datos de la página; se retira el código del pipeline anterior | Hecha |
+| 5 | Ajustes tras la primera prueba: sin modelo de equipo, nota de IA una sola vez, leyenda y lectura del gráfico, tendencia que se corta, días parciales, eje ajustado | Hecha |
 
 ## Vista de Flota
 
 - `dashboard/components/telemetry_health_view.py` arma las filas: orden por prioridad, estado, días en el
   estado, componente y grupo que lo explican. Los códigos crudos quedan en campos `_…` para filtros, estilos y
   navegación; lo que se lee pasa por i18n (`telemetry_health.*`).
-- El modelo sale de `telemetry/config/{cliente}/equipment_registry.yaml`, como antes; si falta, del snapshot.
+- La pestaña no muestra el modelo de equipo (ni columna, ni filtro, ni en el selector de unidad).
 - Un clic en una celda de componente abre el detalle con ese componente; en cualquier otra celda, con el
   componente que explica el estado de la unidad.
 - Los nombres de grupos y señales vienen de las referencias del ETL, en español.
@@ -66,7 +67,12 @@ publica para el flujo de alertas (evidencia de sus pre-alertas) y el dashboard n
   Se cargan 90 días, se ven 30 (o 90) y el selector de rango los recorre.
 - Cuatro cifras de `health_snapshot/signals`: la regla que la activó, frente a la flota, frente a su historia
   (28 días previos) y la calidad del dato.
-- El texto de la señal de `analyses` se muestra solo si lo redactó la IA.
+- El texto de la señal de `analyses` se muestra solo si lo redactó la IA. La nota de que los textos los
+  redacta la IA aparece una sola vez, bajo el texto de la unidad.
+- Un día con menos de la mitad de los minutos válidos habituales (`n_valid` frente a la mediana de los 90
+  días) se dibuja hueco y no entra en la tendencia; la tendencia se corta en los días sin datos. La leyenda va
+  sobre el gráfico (debajo la tapaba el selector de rango), una línea explica cómo leerlo y el eje vertical se
+  ajusta a los datos y los límites.
 
 ## Resumen y fuentes de datos
 

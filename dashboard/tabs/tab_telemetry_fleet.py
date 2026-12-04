@@ -8,7 +8,7 @@ from dashboard.components.telemetry_health_view import STATUSES, status_text
 
 
 def create_telemetry_fleet_layout() -> html.Div:
-    """Filters, the priority cards and one table ordered by review priority."""
+    """The status filter, the priority cards and one table ordered by review priority."""
     return html.Div([
         dbc.Card([
             dbc.CardBody([
@@ -18,15 +18,6 @@ def create_telemetry_fleet_layout() -> html.Div:
                         html.Div(id="telemetry-fleet-subtitle", className="small text-muted"),
                     ], md=6),
                     dbc.Col([
-                        html.Label(t("tab_telemetry_fleet.modelo_de_equipo"), className="small fw-bold"),
-                        dcc.Dropdown(
-                            id="telemetry-fleet-model-filter",
-                            placeholder=t("tab_telemetry_fleet.todos_los_modelos"),
-                            clearable=True,
-                            options=[],
-                        ),
-                    ], md=3),
-                    dbc.Col([
                         html.Label(t("tab_telemetry_fleet.estado"), className="small fw-bold"),
                         dcc.Dropdown(
                             id="telemetry-fleet-status-filter",
@@ -34,7 +25,7 @@ def create_telemetry_fleet_layout() -> html.Div:
                             multi=True,
                             options=[{"label": status_text(code), "value": code} for code in STATUSES],
                         ),
-                    ], md=3),
+                    ], md=6),
                 ], className="g-3 align-items-end"),
                 html.Div(id="telemetry-fleet-priority-cards", className="mt-3"),
                 dcc.Loading(

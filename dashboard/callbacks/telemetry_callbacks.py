@@ -9,7 +9,7 @@ from dash import ALL, callback, Input, Output, State, ctx, html, dash_table
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
-from src.data.telemetry_health import equipment_models as _load_equipment_models, load_health_snapshot
+from src.data.telemetry_health import load_health_snapshot
 from dashboard.components import telemetry_health_view as health_view
 from dashboard.components.telemetry_health_charts import LOADED_DAYS, VISIBLE_DAYS, build_evidence_figure
 from dashboard.tabs.tab_telemetry_fleet import create_telemetry_fleet_layout
@@ -73,17 +73,6 @@ def render_telemetry_health_tab(active_tab):
     return html.Div(t("telemetry_callbacks.seleccion_invalida"))
 
 
-@callback(
-    Output('telemetry-fleet-model-filter', 'options'),
-    [Input('telemetry-health-tabs', 'value'), Input('client-selector', 'value')],
-)
-def populate_fleet_filters(active_tab, client):
-    if active_tab != 'fleet-overview' or not client:
-        raise PreventUpdate
-    models = health_view.model_options(load_health_snapshot(client), _load_equipment_models(client.lower()))
-    return [{'label': model, 'value': model} for model in models]
-
-
 def _priority_cards(counts: dict) -> dbc.Row:
     """How many units per review priority (mockup: "Revisar ahora", "Programar revisión"...)."""
     cards = []
@@ -106,7 +95,6 @@ def _fleet_table(rows: list[dict], components: list[str]):
     data = [dict(row, why_cell=f"**{row['why']}**" + (f"  \n{row['since']}" if row['since'] else "")) for row in rows]
     columns = [
         {"name": t("alerts_general.filter_unit"), "id": "unit"},
-        {"name": t("health_index_callbacks.modelo"), "id": "model"},
         *[{"name": health_view.component_text(code), "id": code} for code in components],
         {"name": t("fleet_overview.col_status"), "id": "status"},
         {"name": t("telemetry_health.col_priority"), "id": "priority"},
@@ -143,7 +131,6 @@ def _fleet_table(rows: list[dict], components: list[str]):
                     'whiteSpace': 'normal', 'height': 'auto'},
         style_cell_conditional=[
             {"if": {"column_id": "unit"}, "textAlign": "left", "fontWeight": "700", "minWidth": "70px"},
-            {"if": {"column_id": "model"}, "textAlign": "left"},
             {"if": {"column_id": "priority"}, "textAlign": "left", "whiteSpace": "nowrap"},
             {"if": {"column_id": "why_cell"}, "textAlign": "left", "minWidth": "240px"},
         ],
@@ -161,16 +148,15 @@ def _fleet_table(rows: list[dict], components: list[str]):
     [
         Input('telemetry-health-tabs', 'value'),
         Input('client-selector', 'value'),
-        Input('telemetry-fleet-model-filter', 'value'),
         Input('telemetry-fleet-status-filter', 'value'),
     ],
 )
-def update_fleet_overview(active_tab, client, model, statuses):
+def update_fleet_overview(active_tab, client, statuses):
     if active_tab != 'fleet-overview' or not client:
         raise PreventUpdate
     try:
         snapshot = load_health_snapshot(client)
-        rows = health_view.fleet_rows(snapshot, _load_equipment_models(client.lower()), model, statuses)
+        rows = health_view.fleet_rows(snapshot, statuses)
         subtitle = t("telemetry_health.fleet_subtitle", count=len(rows))
         return (_fleet_table(rows, health_view.fleet_components(snapshot)),
                 _priority_cards(health_view.priority_counts(rows)), subtitle)
@@ -245,7 +231,7 @@ def _ai_note(by_ai: bool) -> list:
 def populate_unit_selector(active_tab, client, navigation_state, current_value):
     if active_tab != 'unit-detail' or not client:
         raise PreventUpdate
-    options = health_view.unit_options(load_health_snapshot(client), _load_equipment_models(client.lower()))
+    options = health_view.unit_options(load_health_snapshot(client))
     values = [item['value'] for item in options]
     for candidate in ((navigation_state or {}).get('unit'), current_value):
         if candidate in values:
@@ -391,9 +377,8 @@ def render_groups(component, unit, client, navigation_state):
     blocks = [html.H5(t("telemetry_health.groups_title", component=health_view.component_text(component)),
                       className="mb-1"),
               html.Small(t("telemetry_health.groups_subtitle"), className="text-muted d-block mb-3")]
-    if summary["text"]:
+    if summary["text"]:      # the note on AI texts is shown once, under the unit's text
         blocks.append(html.P(summary["text"], className="mb-1"))
-        blocks.extend(_ai_note(summary["by_ai"]))
     if not rows:
         blocks.append(dbc.Alert(t("telemetry_health.no_groups"), color="info", className="mt-3"))
         return dbc.Card(dbc.CardBody(blocks), className="shadow-sm mb-4"), None
@@ -576,7 +561,7 @@ def update_evidence(signal, state, window, unit, client):
     analysis = snapshot.analysis("SIGNAL", unit, signal_id=signal)
     text = []
     if analysis and analysis.get("ai_status") == "OK" and analysis.get("generated_by") == "LLM":
-        text = [html.P(health_view.split_text(analysis.get("text")), className="mb-1"), *_ai_note(True)]
+        text = [html.P(health_view.split_text(analysis.get("text")), className="mb-1")]
     title = t("telemetry_health.evidence_title", signal=detail["display_name_es"])
     cards = dbc.Row([_evidence_card(card) for card in health_view.evidence_cards(detail)], className="g-2")
     return title, text, figure, cards

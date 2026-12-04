@@ -139,9 +139,8 @@ def since_text(unit: dict, snapshot_day: Optional[date]) -> str:
     return t("telemetry_health.since_days", status=status_text(status).lower(), count=days)
 
 
-def fleet_rows(snapshot: HealthSnapshot, models: dict, model: Optional[str] = None,
-               statuses: Optional[Iterable[str]] = None) -> list[dict]:
-    """One row per unit, in review order. ``model`` and ``statuses`` (raw codes) filter the rows."""
+def fleet_rows(snapshot: HealthSnapshot, statuses: Optional[Iterable[str]] = None) -> list[dict]:
+    """One row per unit, in review order. ``statuses`` (raw codes) filter the rows."""
     if not snapshot.available:
         return []
     by_unit: dict[str, dict] = {}
@@ -151,12 +150,9 @@ def fleet_rows(snapshot: HealthSnapshot, models: dict, model: Optional[str] = No
     rows = []
     for unit in sort_fleet(snapshot.units).to_dict("records"):
         unit_id = unit["unit_id"]
-        unit_model = models.get(unit_id) or (unit.get("model") if _present(unit.get("model")) else None)
-        if model and unit_model != model:
-            continue
         if wanted and unit["health_status"] not in wanted:
             continue
-        row = {"unit": unit_id, "model": unit_model or "—", "_status": unit["health_status"],
+        row = {"unit": unit_id, "_status": unit["health_status"],
                "status": status_text(unit["health_status"]), "_priority": unit["review_priority"],
                "priority": priority_text(unit["review_priority"]), "why": explanation(snapshot, unit),
                "since": since_text(unit, snapshot.snapshot_date),
@@ -173,13 +169,6 @@ def priority_counts(rows: list[dict]) -> dict[str, int]:
     for row in rows:
         counts[row["_priority"] if row["_priority"] in counts else "ROUTINE"] += 1
     return counts
-
-
-def model_options(snapshot: HealthSnapshot, models: dict) -> list[str]:
-    if not snapshot.available:
-        return []
-    found = {models.get(u) or m for u, m in zip(snapshot.units["unit_id"], snapshot.units.get("model", [None] * len(snapshot.units)))}
-    return sorted(m for m in found if _present(m))
 
 
 def data_until(snapshot: HealthSnapshot) -> Optional[date]:
@@ -211,16 +200,11 @@ def _unit(snapshot: HealthSnapshot, unit_id: str) -> Optional[dict]:
     return None if rows.empty else rows.iloc[0].to_dict()
 
 
-def unit_options(snapshot: HealthSnapshot, models: dict) -> list[dict]:
-    """The unit selector, in review order: "T_15 · 789C"."""
+def unit_options(snapshot: HealthSnapshot) -> list[dict]:
+    """The unit selector, in review order."""
     if not snapshot.available:
         return []
-    options = []
-    for unit in sort_fleet(snapshot.units).to_dict("records"):
-        model = models.get(unit["unit_id"]) or (unit.get("model") if _present(unit.get("model")) else None)
-        options.append({"label": f"{unit['unit_id']} · {model}" if model else unit["unit_id"],
-                        "value": unit["unit_id"]})
-    return options
+    return [{"label": unit, "value": unit} for unit in sort_fleet(snapshot.units)["unit_id"]]
 
 
 def split_text(text: Optional[str]) -> str:
