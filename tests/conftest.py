@@ -25,6 +25,13 @@ def _unit_filter_off(tmp_path_factory):
     unit_filter.reset_cache()
 
 
+@pytest.fixture(autouse=True)
+def _page_view_capture_off(monkeypatch):
+    """Page-view capture is ON by default in the app; no test may start recording (and flushing, even at exit)
+    to whatever storage `.env` points at. The tests of the capture itself set AUTH_EVENTS_PAGE_VIEWS=1."""
+    monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", "0")
+
+
 @pytest.fixture
 def unit_filter_config(tmp_path):
     """Write a unit-filter config for the test and return a callable that (re)writes it.

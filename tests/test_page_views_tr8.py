@@ -50,6 +50,19 @@ def _view(when, event_id, path="/monitoring/alerts", tab="general", page_id="mon
                                  moment=datetime.fromisoformat(when.replace("Z", "+00:00")), event_id=event_id)
 
 
+# --- the switch ----------------------------------------------------------------------------------
+
+def test_capture_is_on_unless_explicitly_turned_off(monkeypatch):
+    monkeypatch.delenv("AUTH_EVENTS_PAGE_VIEWS", raising=False)
+    assert settings.page_views_enabled() is True
+    for value in ("", "1", "true", "on", "yes", "anything"):
+        monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", value)
+        assert settings.page_views_enabled() is True, value
+    for value in ("0", "false", "OFF", " no "):
+        monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", value)
+        assert settings.page_views_enabled() is False, value
+
+
 # --- diagnostics (item 3) -------------------------------------------------------------------------
 
 def test_startup_log_says_capture_is_enabled_with_the_flush_values(store, monkeypatch, caplog):
@@ -63,7 +76,7 @@ def test_startup_log_says_capture_is_enabled_with_the_flush_values(store, monkey
 
 
 def test_startup_log_warns_loudly_when_capture_is_off(store, monkeypatch, caplog):
-    monkeypatch.delenv("AUTH_EVENTS_PAGE_VIEWS")
+    monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", "off")
     with caplog.at_level(logging.INFO):
         assert pageviews.log_startup_config() is False
     (record,) = [r for r in caplog.records if "Page-view capture" in r.getMessage()]
@@ -76,7 +89,7 @@ def test_registering_the_hook_logs_the_startup_state(monkeypatch, caplog):
 
     from dashboard import page_view_capture as hook
 
-    monkeypatch.delenv("AUTH_EVENTS_PAGE_VIEWS", raising=False)
+    monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", "0")
 
     class _App:
         server = Flask(__name__)

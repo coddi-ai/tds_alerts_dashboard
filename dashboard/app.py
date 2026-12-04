@@ -92,7 +92,7 @@ from dashboard.callbacks.predictive_pages_callbacks import register_predictive_p
 from dashboard.callbacks.admin_callbacks import register_admin_callbacks
 from dashboard.callbacks.mailing_callbacks import register_mailing_callbacks
 
-# Page-view capture (TR-6): Flask hook on the callback endpoint; inert unless AUTH_EVENTS_PAGE_VIEWS is on
+# Page-view capture (TR-6): Flask hook on the callback endpoint; on by default, AUTH_EVENTS_PAGE_VIEWS=0 turns it off
 from dashboard.page_view_capture import register_page_view_capture
 
 # Import the centralized route guard (role + client-service route protection)

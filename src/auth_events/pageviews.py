@@ -16,7 +16,7 @@ lookup, no JSON) and returns. A background thread does everything that can be sl
   * the buffer is capped: past `buffer_cap` records the oldest are dropped, with an ERROR.
 
 Capture is best-effort. Nothing here raises into the caller, and with `AUTH_EVENTS_PAGE_VIEWS`
-off (the default) nothing is recorded and no thread is started.
+turned off (0/false/off/no; it is on by default) nothing is recorded and no thread is started.
 """
 
 import atexit
@@ -249,15 +249,15 @@ def describe_config() -> str:
 def log_startup_config() -> bool:
     """Log once per process whether page-view capture is on (TR-8 item 3). Returns the switch.
 
-    A disabled capture is a WARNING on purpose: it is the default, and the Actividad de Usuarios
-    page-view views stay empty until `AUTH_EVENTS_PAGE_VIEWS` is turned on.
+    A disabled capture is a WARNING on purpose: the Actividad de Usuarios page-view views stay empty
+    while `AUTH_EVENTS_PAGE_VIEWS` is turned off.
     """
     if settings.page_views_enabled():
         logger.info("Page-view capture ENABLED (AUTH_EVENTS_PAGE_VIEWS on): %s", describe_config())
         return True
-    logger.warning("Page-view capture DISABLED: AUTH_EVENTS_PAGE_VIEWS is not on (set it to 1/true/on/yes), "
-                   "so no page view is recorded and the page-view views of Actividad de Usuarios stay empty. "
-                   "Configured flush values would be: %s", describe_config())
+    logger.warning("Page-view capture DISABLED: AUTH_EVENTS_PAGE_VIEWS is set to %r. No page view is recorded and "
+                   "the page-view views of Actividad de Usuarios stay empty; unset it (or set 1) to turn capture on. "
+                   "Configured flush values would be: %s", os.getenv("AUTH_EVENTS_PAGE_VIEWS", ""), describe_config())
     return False
 
 
