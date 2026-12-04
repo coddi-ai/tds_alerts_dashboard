@@ -59,6 +59,7 @@ DIRECT_READERS = {
     "src/data/maintenance_repository.py": "reads only through src/data/loaders.py; keyed by scope",
     "src/data/predictive_v2.py": "its loaders are decorated (unit_filter.scoped)",
     "src/data/source_freshness.py": "freshness DATE of a source: file metadata, not unit data (documented limit)",
+    "src/data/telemetry_health.py": "load_health_snapshot / load_signal_daily narrow (restrict_frame, is_unit_visible)",
     "src/data/telemetry_partition_builder.py": "pipeline (partitioner): never filtered",
     "src/data/telemetry_partitions.py": "partition reader, used through src/data/loaders.py",
     "src/informe_falla/curva.py": "report of ONE unit, which service.iniciar / validar_disponibilidad check",
@@ -133,6 +134,7 @@ def test_the_caches_of_derived_data_are_the_known_ones():
         "src/data/fleet_status.py",
         "src/data/maintenance_repository.py",
         "src/data/predictive_v2.py",
+        "src/data/telemetry_health.py",
         "src/informe_falla/aceite.py",
         "src/informe_falla/mantenciones.py",
     ]
