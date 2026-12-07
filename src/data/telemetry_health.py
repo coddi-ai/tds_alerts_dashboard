@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from functools import lru_cache
@@ -50,6 +51,10 @@ SNAPSHOT_FILES = ("units", "components", "groups", "signals", "freshness", "anal
 UNIT_COLUMN = {"units": "unit_id", "components": "unit_id", "groups": "unit_id", "signals": "unit_id",
                "analyses": "unit_id"}
 ALL_STATES = "ALL"          # signal_daily's row over every evaluable minute of the day
+# The state the evidence card draws readings and limits in (spec v3 R4): the first of these that has rows for the
+# signal. Limits belong to an operating state, so the card never asks the reader to choose one. The values are the
+# ones signal_daily publishes: Operación of CDA, Potencia of Capstone (O11).
+OPERATING_STATE_PRIORITY = ("OPERATIONAL", "POTENCIA")
 
 STATUS_ORDER = {"ABNORMAL": 0, "WARNING": 1, "INSUFFICIENT_DATA": 2, "NORMAL": 3}
 PRIORITY_ORDER = {"IMMEDIATE": 0, "SCHEDULE": 1, "WATCH": 2, "ROUTINE": 3}
@@ -198,7 +203,7 @@ def _months(start: date, end: date) -> list[str]:
     return months
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=512)
 def _read_signal_daily(client: str, unit_id: str, signal_id: str, start: date, end: date, state: str,
                        versions: tuple) -> pd.DataFrame:
     base = gold_dir(client) / "signal_daily"
@@ -231,7 +236,155 @@ def load_signal_daily(client: str, unit_id: str, signal_id: str, end: date, days
     return _read_signal_daily(normalized, unit_id, signal_id, start, end, state, versions).copy()
 
 
+# --- D6: the readings of one signal (Tendencia and Distribución) ---------------------------------------------------
+#
+# The ETL publishes no separate series table. The readings come from the weekly silver files,
+# ``telemetry/silver/{client}/Telemetry_Wide_With_States/Week{ww}Year{yyyy}.parquet`` (ISO week; one row per unit and
+# minute, one column per signal, plus the operating-state columns). The dashboard reads one unit and one signal at a
+# time (column projection and a unit filter) and bins the minutes to ``SERIES_BUCKET_MINUTES`` (median).
+
+SILVER_FOLDER = "Telemetry_Wide_With_States"
+SERIES_COLUMNS = ("unit_id", "signal_id", "ts", "value", "operating_state")
+SERIES_BUCKET_MINUTES = 10
+# The silver column that carries the operating state, and how its values read in signal_daily.
+STATE_COLUMN = {"capstone": "EstadoMaquina"}
+DEFAULT_STATE_COLUMN = "Estado"
+# The coarse ``Estado`` column (CDA) is written in Spanish in silver and in English in signal_daily; the machine-state
+# column of Capstone keeps its names (POTENCIA, TRANSICION, RALENTI, ALTA_EN_VACIO).
+STATE_ALIASES = {"OPERACIONAL": "OPERATIONAL", "RALENTI": "IDLE", "ND": "UNKNOWN"}
+GATE_COLUMN = "AlertGatePassed"   # signal_daily's ALL row counts the minutes that passed the gate, when the file has it
+
+
+def silver_dir(client: str) -> Path:
+    return _data_path("telemetry", "silver", (client or "").lower(), SILVER_FOLDER)
+
+
+def _state_key(value, aliases: Optional[dict] = None) -> str:
+    """The operating state as signal_daily names it: accents off, upper case, spaces as underscores."""
+    if value is None or (isinstance(value, float) and value != value):
+        return "UNKNOWN"
+    text = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode("ascii")
+    key = "_".join(text.upper().split())
+    return (aliases or {}).get(key, key or "UNKNOWN")
+
+
+def _series_weeks(start: date, end: date) -> list[tuple[int, int]]:
+    """The ISO (year, week) pairs that touch ``start`` to ``end``."""
+    weeks: list[tuple[int, int]] = []
+    day = start
+    while day <= end:
+        iso = day.isocalendar()
+        if (iso[0], iso[1]) not in weeks:
+            weeks.append((iso[0], iso[1]))
+        day += timedelta(days=1)
+    return weeks
+
+
+def _series_files(client: str, start: date, end: date) -> tuple:
+    """The weekly files of the window with their (mtime, size): the cache key of the parsed readings."""
+    base = silver_dir(client)
+    found = []
+    for year, week in _series_weeks(start - timedelta(days=1), end + timedelta(days=2)):
+        path = base / f"Week{week:02d}Year{year}.parquet"
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        found.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(found)
+
+
+def series_published(client: str, end: date, days: int = 90) -> bool:
+    """Whether the weekly silver files cover the loaded window for the client (any week of it)."""
+    normalized = (client or "").lower()
+    return bool(_series_files(normalized, end - timedelta(days=days - 1), end))
+
+
+def _match_column(names: list[str], wanted: str) -> Optional[str]:
+    if wanted in names:
+        return wanted
+    folded = {name.lower(): name for name in names}
+    return folded.get(wanted.lower())
+
+
+@lru_cache(maxsize=32)
+def _read_minutes(client: str, unit_id: str, signal_id: str, files: tuple) -> pd.DataFrame:
+    """The minute readings of one unit and signal: ``ts`` (UTC), ``value``, ``state`` and ``gated``."""
+    state_column = STATE_COLUMN.get(client, DEFAULT_STATE_COLUMN)
+    aliases = STATE_ALIASES if state_column == DEFAULT_STATE_COLUMN else None
+    parts = []
+    for path, _, _ in files:
+        schema = ds.dataset(path, format="parquet").schema.names
+        signal = _match_column(schema, signal_id)
+        if signal is None or "Fecha" not in schema or "Unit" not in schema:
+            continue
+        wanted = ["Fecha", signal] + [c for c in (state_column, GATE_COLUMN) if c in schema]
+        table = ds.dataset(path, format="parquet").to_table(filter=ds.field("Unit") == unit_id, columns=wanted)
+        part = table.to_pandas()
+        if part.empty:
+            continue
+        frame = pd.DataFrame({
+            "ts": pd.to_datetime(part["Fecha"], utc=True),          # a timestamp without a zone is UTC (as in CDA)
+            "value": pd.to_numeric(part[signal], errors="coerce"),
+            "state": part[state_column].map(lambda v: _state_key(v, aliases)) if state_column in part else "UNKNOWN",
+            "gated": part[GATE_COLUMN].fillna(False).astype(bool) if GATE_COLUMN in part else True,
+        })
+        parts.append(frame)
+    if not parts:
+        return pd.DataFrame(columns=["ts", "value", "state", "gated"])
+    frame = pd.concat(parts, ignore_index=True).dropna(subset=["value"])
+    return frame.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+
+
+def _bucketed(minutes: pd.DataFrame, unit_id: str, signal_id: str) -> pd.DataFrame:
+    if minutes.empty:
+        return pd.DataFrame(columns=list(SERIES_COLUMNS))
+    bucket = minutes["ts"].dt.floor(f"{SERIES_BUCKET_MINUTES}min").rename("bucket")
+    median = minutes["value"].groupby(bucket).median()
+    counts = minutes.groupby([bucket, "state"]).size().reset_index(name="n")      # the state of most minutes of the bucket
+    dominant = counts.sort_values(["bucket", "n"], ascending=[True, False]).drop_duplicates("bucket").set_index("bucket")["state"]
+    frame = pd.DataFrame({"unit_id": unit_id, "signal_id": signal_id, "ts": median.index,
+                          "value": median.to_numpy(), "operating_state": dominant.reindex(median.index).to_numpy()})
+    return frame[list(SERIES_COLUMNS)].reset_index(drop=True)
+
+
+def load_signal_series(client: str, unit_id: str, signal_id: str, end: date, days: int = 90,
+                       state: str = ALL_STATES) -> pd.DataFrame:
+    """The readings (``ts`` UTC, ``value``, ``operating_state``) of one signal for the days that end on ``end``.
+
+    Ten-minute medians of the silver minute data. "ALL" keeps the minutes that passed the alert gate when the file
+    has the gate (as signal_daily's ALL row does); a state keeps the minutes of that state. Lazy, for the selected
+    signal only. An empty frame when there are no weekly files, the unit is out of the viewer's scope or the signal
+    has no readings in that state."""
+    normalized = (client or "").lower()
+    if not unit_filter.is_unit_visible(normalized, unit_id):
+        return pd.DataFrame(columns=list(SERIES_COLUMNS))
+    start = end - timedelta(days=days - 1)
+    files = _series_files(normalized, start, end)
+    if not files:
+        return pd.DataFrame(columns=list(SERIES_COLUMNS))
+    minutes = _read_minutes(normalized, unit_id, signal_id, files)
+    if minutes.empty:
+        return pd.DataFrame(columns=list(SERIES_COLUMNS))
+    low = pd.Timestamp(start, tz="UTC") - pd.Timedelta(days=1)       # the local day can start the evening before
+    high = pd.Timestamp(end, tz="UTC") + pd.Timedelta(days=2)
+    minutes = minutes[(minutes["ts"] >= low) & (minutes["ts"] < high)]
+    if state and state != ALL_STATES:
+        minutes = minutes[minutes["state"] == state]
+    else:
+        minutes = minutes[minutes["gated"]]
+    return _bucketed(minutes, unit_id, signal_id)
+
+
+def fixed_state(states) -> Optional[str]:
+    """The fixed operating state of a signal: the first of ``OPERATING_STATE_PRIORITY`` among the states that have
+    rows (readings or daily rows); ``None`` when there is none. There is no fallback to ``ALL``."""
+    present = {str(state) for state in states if state is not None and state == state}
+    return next((state for state in OPERATING_STATE_PRIORITY if state in present), None)
+
+
 def reset_cache() -> None:
     """Forget the parsed files (tests)."""
     _read_snapshot.cache_clear()
     _read_signal_daily.cache_clear()
+    _read_minutes.cache_clear()

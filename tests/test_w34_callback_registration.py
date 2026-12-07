@@ -125,8 +125,8 @@ def test_key_alerts_callbacks_are_registered(registered_app):
 def test_key_telemetry_callbacks_are_registered(registered_app):
     ids = _all_output_ids()
     for expected in (
-        "telemetry-detail-unit-header", "telemetry-detail-components", "telemetry-detail-groups",
-        "telemetry-fleet-table-container",
+        "telemetry-detail-unit-header", "telemetry-detail-tree", "telemetry-evidence-group",
+        "telemetry-fleet-sections", "telemetry-fleet-tiles", "telemetry-evidence-chart",
     ):
         assert expected in ids
 
@@ -220,7 +220,7 @@ def _combined_layout_ids() -> set[str]:
         "alerts-tab-content", "telemetry-health-tabs", "telemetry-health-tab-content",
         "telemetry-navigation-state", "telemetry-reference-date",
         "telemetry-availability-notice", "telemetry-source-status",
-        "telemetry-fleet-status-filter",
+        "telemetry-feed-banner", "telemetry-page-subtitle",     # tab_telemetry (the page shell)
     })
     return found
 
@@ -245,10 +245,11 @@ KNOWN_DYNAMIC_IDS = {
     "alert-signals-toggle",          # create_signal_evidence (only with signals beyond the visible N)
     "alert-signals-collapse",
     "alert-signals-toggle-labels",
-    "telemetry-fleet-status-table",  # _fleet_table (telemetry-fleet-table-container)
-    "telemetry-detail-group-table",  # render_groups (telemetry-detail-groups)
-    "telemetry-evidence-signal-table",  # render_group_evidence (telemetry-evidence-signals)
-    "telemetry-detail-groups-toggle",  # render_groups (telemetry-detail-groups)
+    # Monitor de Telemetría: pattern-matching ids (tiles, section toggles, fleet rows, tree rows, signal radios) are
+    # skipped by this check; these two literal ids are rendered by the tree callback (telemetry-detail-tree).
+    "telemetry-detail-groups-toggle",
+    "telemetry-detail-components-toggle",
+    "telemetry-signals-toggle",         # the group list's "other signals" line (render_group_and_verdict)
 }
 
 

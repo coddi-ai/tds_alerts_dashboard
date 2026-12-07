@@ -35,6 +35,7 @@
   "CAPSTONE": {
     "overview-general": {"display": true, "dummy": false},
     "monitoring-alerts": {"display": true, "dummy": false},
+    "monitoring-telemetry": {"display": true, "dummy": false},
     "monitoring-oil": {"display": true, "dummy": false},
     "monitoring-mantenciones": {"display": true, "dummy": false},
     "predictive-motor": {"display": true, "dummy": false},

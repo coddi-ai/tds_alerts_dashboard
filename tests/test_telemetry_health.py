@@ -24,7 +24,7 @@ def data_root(tmp_path, monkeypatch):
 def test_snapshot_reads_the_published_day(data_root):
     snap = th.load_health_snapshot("CDA")
     assert snap.available and snap.snapshot_date == date(2026, 10, 18)
-    assert len(snap.units) == 4 and set(snap.units.date.astype(str)) == {"2026-10-18"}
+    assert len(snap.units) == 5 and set(snap.units.date.astype(str)) == {"2026-10-18"}
     assert not snap.components.empty and not snap.groups.empty and not snap.signals.empty
     assert len(snap.freshness) == 1 and snap.run_id
     assert snap.cache_key == th.load_health_snapshot("cda").cache_key
@@ -65,7 +65,7 @@ def test_unit_filter_narrows_every_frame(data_root, unit_filter_config):
         assert th.load_signal_daily("cda", "T_10", "EngCoolTemp", date(2026, 10, 18)).empty
     with unit_filter.viewing_as(admin=True):
         admin = th.load_health_snapshot("cda")
-    assert len(admin.units) == 4 and admin.cache_key != snap.cache_key     # never shared between scopes
+    assert len(admin.units) == 5 and admin.cache_key != snap.cache_key     # never shared between scopes
 
 
 def test_signal_daily_window(data_root):
@@ -82,5 +82,5 @@ def test_resumen_reads_each_unit_status_in_its_own_words(data_root):
     from src.data.fleet_status import _telemetry_status_map
 
     statuses, scores = _telemetry_status_map("cda")
-    assert statuses == {"T_10": "Sin Datos", "T_11": "Normal", "T_12": "Anormal", "T_15": "Alerta"}
+    assert statuses == {"T_10": "Sin Datos", "T_11": "Normal", "T_12": "Anormal", "T_13": "Alerta", "T_15": "Alerta"}
     assert scores == {}

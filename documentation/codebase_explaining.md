@@ -125,8 +125,26 @@ the actual `dash_table.DataTable` for each feature's main "general table" is bui
 the callback file, not in the sibling `_tables.py`:
 - Oil's fleet heatmap table (`fleet-heatmap-table`) is built in
   `dashboard/callbacks/machines_callbacks.py` (`update_fleet_heatmap_table`)
-- Telemetría's fleet status table (`telemetry-fleet-status-table`) is built in
-  `dashboard/callbacks/telemetry_callbacks.py` (`_fleet_status_table` / `update_fleet_overview`)
+- Monitor de Telemetría (2026-12 redesign) no longer uses a `dash_table.DataTable`: the fleet tiles and the
+  "Requieren Atención" table are plain HTML built in `dashboard/components/telemetry_health_ui.py` from the
+  pure view model `telemetry_health_view.fleet_model`; `update_fleet_overview` in
+  `dashboard/callbacks/telemetry_callbacks.py` only wires them
+- Monitor de Telemetría, Detalle de Unidad, evidence v2 (spec `telemetry_health_redesign_spec/req2`): the group card
+  (signal list + 14-day matrix) and the three evidence tabs (Tendencia, % Fuera del Límite, Distribución) are pure
+  functions in `dashboard/components/telemetry_health_evidence.py`, drawn by `telemetry_health_ui.py` and wired by
+  `render_group_and_verdict` / `update_evidence`. Zone percentages come only from `signal_daily` (D1, total over
+  total); the readings (D6: 10-minute medians of the weekly silver files
+  `telemetry/silver/{client}/Telemetry_Wide_With_States/Week{ww}Year{yyyy}.parquet`, read lazily for one unit and
+  one signal by `load_signal_series`) feed only the readings, the rolling median and the weekly ridgeline. Without D6 the
+  Tendencia tab is the v1.0 daily chart and Distribución is not offered
+- Evidence v3 (spec `telemetry_health_redesign_spec/telemetry_evidence_v3_spec`) corrects v2: there is no operating
+  state control. `fixed_state` (`src/data/telemetry_health.py`, priority `OPERATIONAL` then `POTENCIA`, never `ALL`)
+  picks the one state whose readings, limits and zones are drawn, because limits exist only on per-state
+  `signal_daily` rows. The `ALL` rows feed the percentages, the 14-day matrix, the strip, the "Datos recibidos" badge
+  and the right-hand columns of Distribución. Colours have two levels (Alerta = marginal only; Crítico = condemning +
+  critical). A day without minutes is never a zero: `dashboard/components/telemetry_health_nodata.py` turns runs of
+  such days into grey bands, the completeness row and the badge. Windows are 14/30/60/90 days; Distribución has a row
+  per day for 14 days and per week otherwise
 
 `dashboard/components/telemetry_tables.py` is dead code as of 2026-08 — its functions
 (`build_fleet_priority_table`, `build_system_risk_table`, `build_signal_overview_table`,
