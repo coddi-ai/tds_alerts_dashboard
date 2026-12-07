@@ -88,7 +88,7 @@ def test_categoria_estructurada_y_registros_cercanos(fuente):
     assert r["detenciones_previas"][0]["tipo"] == "Correctiva"
 
 
-def test_rellenos_se_cuentan_y_no_van_a_la_tabla(fuente):
+def test_rellenos_quedan_fuera_del_informe(fuente):
     fuente(_base() + [
         # Capstone rotula los rellenos de aceite como "Bomba de Aceite de Motor".
         _accion("r-rel1", "2025-09-01", tipo="Relleno", componentes=("Bomba de Aceite de Motor",),
@@ -97,9 +97,20 @@ def test_rellenos_se_cuentan_y_no_van_a_la_tabla(fuente):
                 subsistema="Sistema de Enfriamiento", detalle="Se rellena refrigerante."),
     ])
     r = m.antecedentes_mantencion("CAPSTONE", "CA-30", FECHA)
-    assert r["detenciones_previas"] == []
-    rellenos = r["antecedentes_mantencion"]["rellenos"]
-    assert (rellenos["aceite"]["n"], rellenos["refrigerante"]["n"]) == (1, 1)
+    assert r["detenciones_previas"] == [] and "rellenos" not in r["antecedentes_mantencion"]
+    assert r["antecedentes_mantencion"]["resumen_ventana"]["total"] == 0
+    assert "detencion_actual" not in r
+
+
+def test_resumen_de_la_ventana_cuenta_todas_las_intervenciones(fuente):
+    previas = [_accion(f"r{i}", f"2025-09-{i + 1:02d}", detalle=f"Fuga {i}.") for i in range(10)]
+    previas.append(_accion("r-pm", "2025-09-20", categoria="Mant. Programada", tipo="Inspección",
+                           subsistema="Sistema de Lubricación", detalle="Toma de muestra de aceite."))
+    fuente(_base() + previas)
+    rv = m.antecedentes_mantencion("CAPSTONE", "CA-30", FECHA)["antecedentes_mantencion"]["resumen_ventana"]
+    assert rv["total"] == 11 and rv["por_tipo"]["Correctiva"]["n"] == 10 and rv["por_tipo"]["Programada"]["n"] == 1
+    assert rv["por_tipo"]["Correctiva"]["subsistemas"][0]["subsistema"] == "Sistema de Combustible"
+    assert len(rv["por_tipo"]["Correctiva"]["subsistemas"][0]["fechas"]) == 10
 
 
 def test_recurrencia_y_tope_de_filas(fuente):
@@ -123,6 +134,55 @@ def test_otros_sistemas_y_sin_contenido_se_omiten(fuente):
     assert r["detenciones_previas"] == []
     omitidos = r["antecedentes_mantencion"]["omitidos"]
     assert (omitidos["otros_sistemas"], omitidos["sin_contenido"]) == (1, 1)
+
+
+@pytest.mark.parametrize("detalle", [
+    "Mantenimiento programado del motor diésel; no se especifican operaciones ni hallazgos.",
+    "Se registró mantenimiento no programado por motor diesel; no se especificó la operación técnica ejecutada.",
+    "Mantenimiento programado del motor diésel.",
+])
+def test_registros_sin_operacion_ni_hallazgo_se_omiten(fuente, detalle):
+    fuente(_base() + [_accion("r-vacio", "2025-09-21", subsistema="Sistema de Motor Básico", componentes=("Cigüeñal",),
+                              detalle=detalle)])
+    r = m.antecedentes_mantencion("CAPSTONE", "CA-30", FECHA)
+    assert r["detenciones_previas"] == [] and r["antecedentes_mantencion"]["omitidos"]["sin_contenido"] == 1
+
+
+def test_un_hallazgo_sin_reparacion_registrada_se_queda(fuente):
+    fuente(_base() + [_accion("r-fuga", "2025-09-21", subsistema="Sistema de Enfriamiento", componentes=("Radiador",),
+                              detalle="Se detectó fuga de refrigerante; no se especifica la reparación realizada.")])
+    [p] = m.antecedentes_mantencion("CAPSTONE", "CA-30", FECHA)["detenciones_previas"]
+    # El texto no nombra el radiador: el componente por defecto del etiquetador no se muestra ni relaciona modos.
+    assert p["componentes"] == "" and p["componentes_sin_respaldo"] == "Radiador"
+    assert {"modo": "coolant_contamination_risk", "por": "componente"} in p["modos_relacionados"]   # "refrigerante"
+
+
+def test_componente_por_defecto_no_relaciona_modos(fuente):
+    """Un registro de ruido catalogado como Cigüeñal no se relaciona con desgaste de cojinetes por el componente."""
+    fuente(_base() + [_accion("r-ruido", "2025-09-21", subsistema="Sistema de Motor Básico", componentes=("Cigüeñal",),
+                              detalle="Se evaluaron ruidos del motor diésel reportados en el turno anterior.")])
+    [p] = m.antecedentes_mantencion("CAPSTONE", "CA-30", FECHA)["detenciones_previas"]
+    assert p["componentes"] == "" and "Componentes:" not in report_html._bloque_detenciones(
+        {"consulta": {"unidad": "CA-30", "fecha": FECHA}, "ventanas": {"periodo_desde": "2025-07-01"},
+         "detenciones_previas": [p], "antecedentes_mantencion": {}, "cobertura_mantenciones": {}}, {})
+    assert {"modo": "bearing_wear_risk", "por": "subsistema"} in p["modos_relacionados"]
+    assert not any(x["por"] == "componente" for x in p["modos_relacionados"])
+
+
+def test_cada_accion_con_su_subsistema_y_sin_notas_de_mapeo(fuente):
+    fuente(_base() + [
+        _accion("r-mix", "2025-09-21", subsistema="Sistema Eléctrico y de Partida", componentes=("Sensores",),
+                tipo="Reemplazo", detalle="Se cambia el sensor de nivel de refrigerante, mapeado al componente "
+                                          "catalogado Sensores."),
+        _accion("r-mix", "2025-09-21", subsistema="Sistema de Enfriamiento", componentes=("Tanque de Refrigerante",),
+                tipo="Inspección", detalle="Se reporta bajo nivel de refrigerante en el tanque."),
+    ])
+    [p] = m.antecedentes_mantencion("CAPSTONE", "CA-30", FECHA)["detenciones_previas"]
+    assert [(x["subsistema"], x["componentes"], x["texto"]) for x in p["acciones"]] == [
+        ("Sistema Eléctrico y de Partida", ["Sensores"], "Se cambia el sensor de nivel de refrigerante."),
+        ("Sistema de Enfriamiento", ["Tanque de Refrigerante"], "Se reporta bajo nivel de refrigerante en el tanque."),
+    ]
+    assert "catalogado" not in p["descripcion"] and "mapeado" not in str(p)
 
 
 def test_nombres_de_unidad_equivalentes(fuente):

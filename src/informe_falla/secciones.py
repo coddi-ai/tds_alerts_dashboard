@@ -1,8 +1,8 @@
 """
-Informe preliminar de falla: la IA redacta el diagnostico y la causa probable de cada seccion y el Resumen.
+Informe preliminar de falla: la IA redacta el diagnostico y la causa probable de Detenciones y el Resumen.
+(Los de Aceite salen sin IA de los datos del laboratorio: aceite.observaciones_laboratorio.)
 
-Tres llamadas, cada una sobre lo que se muestra en su seccion:
-  - Aceite (aceite.observaciones_laboratorio): las muestras de laboratorio de los 3 meses previos.
+Dos llamadas, cada una sobre lo que se muestra en su seccion:
   - Detenciones (redactar_detenciones): las intervenciones de mantencion del sistema (mantenciones.py).
   - Resumen (redactar_resumen): SOLO lo que el cliente lee en Aceite, Monitoreo de riesgo (el analisis publicado,
     analisis_unidad, y las frases de respuesta de la seccion: desde cuando estaba fuera de lo normal, los modos
@@ -12,7 +12,7 @@ Tres llamadas, cada una sobre lo que se muestra en su seccion:
 
 Todas siguen los lineamientos de mensajes del prompt del informe (agent.prompt_informe: Principios y Lenguaje) y
 pasan por los mismos controles (vocabulario prohibido, terminos internos, afirmaciones que los registros no
-permiten, largo). Aceite y Detenciones tienen un limite mas amplio que el Resumen (c.LIMITES_SECCION).
+permiten, largo). Detenciones tiene un limite mas amplio que el Resumen (c.LIMITES_SECCION).
 """
 
 from __future__ import annotations
@@ -24,13 +24,13 @@ from typing import List, Optional
 from src.informe_falla import catalog as c
 from src.informe_falla.agent import (_AFIRMACIONES_PROHIBIDAS, _LENGUAJE_PROHIBIDO, _LISTA_TEXTO, _TERMINOS_INTERNOS,
                                      _TEXTO, LlmFn, _enum, _frases, _obj, _palabras, prompt_informe, validar_esquema)
-from src.informe_falla.report_html import _textos_predictivo, frases_monitoreo
+from src.informe_falla.report_html import _fecha_corta, _textos_predictivo, frases_monitoreo
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 # Cambia cada vez que cambian los prompts o los esquemas de este modulo o de aceite.py; queda en el registro.
-PROMPT_VERSION = "secciones-2"
+PROMPT_VERSION = "secciones-5"
 
 _VALOR = re.compile(r"\d+(?:[.,]\d+)?\s*(?:ppm|%|cSt)\b", re.IGNORECASE)
 
@@ -39,11 +39,8 @@ SIN_REGISTROS = {"diagnostico": "No hay registros de mantención de la unidad pa
                  "causa_probable": "Las detenciones no permiten orientar la causa."}
 
 
-def esquema_diagnostico_causa(nombre: str) -> dict:
-    return {"name": nombre, "strict": True, "schema": _obj({"diagnostico": _TEXTO, "causa_probable": _TEXTO})}
-
-
-ESQUEMA_DETENCIONES = esquema_diagnostico_causa("detenciones_diagnostico_causa")
+# Detenciones: el diagnostico lo compone el codigo (diagnostico_detenciones); la IA escribe solo la causa probable.
+ESQUEMA_DETENCIONES = {"name": "detenciones_causa", "strict": True, "schema": _obj({"causa_probable": _TEXTO})}
 
 
 # =============================================================================
@@ -53,6 +50,34 @@ def lineamientos(perfil: dict) -> str:
     """Principios y Lenguaje del prompt del informe: las mismas reglas de redaccion en todas las secciones."""
     p = prompt_informe(perfil)
     return p[p.index("Principios"):p.index("Diagnóstico (máximo")] + p[p.index("Lenguaje\n"):p.index("Casos especiales")]
+
+
+def estilo_redaccion() -> str:
+    """Como deben sonar el diagnostico y la causa probable de Aceite y Detenciones: prosa natural y conectada.
+
+    Va despues de los lineamientos y prima sobre su "frases cortas": en estas secciones el texto telegrafico (una
+    frase suelta por dato) se lee robotico."""
+    return """REDACCIÓN (prima sobre "frases cortas" de los lineamientos):
+- Escribe como un ingeniero con experiencia que le explica la situación a un supervisor de mantención: un párrafo
+  natural y fluido, no una lista de datos convertida en frases. Une las ideas con conectores ("porque", "y", "aunque",
+  "así que", "lo que indica") y explica qué significa cada dato para el equipo, no solo cuál es.
+- Cada texto es una pequeña historia: qué se observó y qué quiere decir (diagnóstico); qué lo explica mejor y por qué
+  (causa probable). Si dos datos están relacionados, ponlos en la misma frase.
+- Varía la forma; no uses moldes repetidos como "salió en alerta: hay señales de…" ni empieces todo con "El
+  laboratorio…". Las expresiones que se dan como ejemplo en estas instrucciones son ejemplos, no frases para copiar.
+- No escribas lo que no aporta ni cómo razonaste: nada de "el monitoreo de riesgo no destacó un modo relacionado" o
+  "no hubo trabajos en los días previos" si eso no cambia la lectura.
+- La causa probable no repite el diagnóstico ni las acciones recomendadas (cambiar el lubricante, tomar muestras de
+  seguimiento, inspeccionar): las acciones van en el Resumen.
+
+Ejemplo de tono (un caso inventado; no copies sus palabras ni sus datos):
+  Robótico: "La última muestra, del 14 may, salió anormal: el cobre estaba muy sobre el límite. El laboratorio
+  sospecha desgaste. El laboratorio recomienda cambiar el lubricante."
+  Natural: "La muestra más reciente, del 14 may, salió anormal porque el cobre y el plomo estaban muy por encima del
+  límite, lo que indica que piezas internas del motor se están gastando más rápido de lo esperable." / "Lo más
+  probable es un desgaste de cojinetes: esos dos metales suelen subir juntos cuando los cojinetes trabajan con poca
+  lubricación, y coincide con lo que el monitoreo de riesgo venía marcando."
+"""
 
 
 def formato_seccion() -> str:
@@ -94,67 +119,145 @@ def pedir(llm_fn: LlmFn, prompt: str, entrada: dict, esquema: dict) -> dict:
 # =============================================================================
 # Detenciones
 # =============================================================================
+REPETIDO_DESDE = 3   # desde estas intervenciones en un mismo sistema, se dice la frecuencia en vez de las fechas
+MAX_SISTEMAS_POR_TIPO = 3
+_TIPOS = (("Correctiva", "no programada", "no programadas"), ("Programada", "programada", "programadas"),
+          ("Sin clasificar", "sin clasificar", "sin clasificar"))
+
+
+def _y(nombres: List[str]) -> str:
+    return " y ".join([", ".join(nombres[:-1]), nombres[-1]]) if len(nombres) > 1 else "".join(nombres)
+
+
+def _en_sistema(nombre: str) -> str:
+    nombre = nombre.lower()
+    return f"en el {nombre}" if nombre.startswith("sistema") else f"en {nombre}"
+
+
+def _cuando(n: int, fechas: List[str]) -> str:
+    """Las fechas de las intervenciones de un sistema, o su frecuencia si se repite (n cuenta intervenciones; dos el
+    mismo dia son dos)."""
+    if n >= REPETIDO_DESDE and len(fechas) > 1:
+        return f"{n} veces entre el {_fecha_corta(fechas[0])} y el {_fecha_corta(fechas[-1])}"
+    dias = _y([f"el {_fecha_corta(f)}" for f in fechas])
+    return dias if n == len(fechas) else f"{n} veces, {dias}"
+
+
+def diagnostico_detenciones(evid: dict, sistema: str) -> Optional[str]:
+    """Cuantas intervenciones programadas y no programadas hubo sobre el sistema en la ventana, y en que sistemas
+    (con sus fechas, o su frecuencia si se repiten). Sale de los datos, sin IA; None sin resumen de la ventana
+    (registros antiguos)."""
+    rv = (evid.get("antecedentes_mantencion") or {}).get("resumen_ventana")
+    if not rv or not rv["total"]:
+        return None
+    presentes = [(rv["por_tipo"][t], sing, plur) for t, sing, plur in _TIPOS if rv["por_tipo"][t]["n"]]
+    if len(presentes) == 1:
+        d, sing, plur = presentes[0]
+        frases = [f"En los 3 meses previos hubo {d['n']} {'intervención ' + sing if d['n'] == 1 else 'intervenciones ' + plur}"
+                  f" sobre el {sistema}."]
+    else:
+        partes = _y([f"{d['n']} {sing if d['n'] == 1 else plur}" for d, sing, plur in presentes])
+        frases = [f"En los 3 meses previos hubo {rv['total']} intervenciones sobre el {sistema}: {partes}."]
+    for d, sing, plur in presentes:
+        subs = d["subsistemas"]
+        lugares = [f"{_en_sistema(x['subsistema'])} ({_cuando(x.get('n', len(x['fechas'])), x['fechas'])})"
+                   for x in subs[:MAX_SISTEMAS_POR_TIPO]]
+        if len(subs) > MAX_SISTEMAS_POR_TIPO:
+            resto = len(subs) - MAX_SISTEMAS_POR_TIPO
+            lugares.append(f"en {resto} {'sistema' if resto == 1 else 'sistemas'} más")
+        sujeto = f"La {sing} fue" if d["n"] == 1 else f"Las {plur} fueron"
+        frases.append(f"{sujeto} {_y(lugares)}.")
+    return " ".join(frases)
+
+
 def entrada_detenciones(evid: dict, perfil: dict, sistema: str) -> dict:
     a = evid.get("antecedentes_mantencion") or {}
     destacados = [r["modo"] for r in evid.get("ranking_modos", []) if r["nivel"] in ("alto", "medio")]
     return {
-        "sistema": sistema, "equipo": perfil["equipo"], "fecha_detencion": evid["consulta"]["fecha"],
+        "sistema": sistema, "equipo": perfil["equipo"], "fecha_de_analisis": evid["consulta"]["fecha"],
         "ventana": {"desde": evid["ventanas"]["periodo_desde"], "hasta": evid["ventanas"]["periodo_hasta"]},
+        "diagnostico_de_la_seccion": diagnostico_detenciones(evid, sistema),
         "modos_destacados": [c.NOMBRE_MODO.get(m, m) for m in destacados],
+        # Cada intervencion con sus acciones: cada observacion junto al subsistema al que pertenece y solo los
+        # componentes que su texto nombra, lo mismo que el cliente lee en el detalle de la seccion.
         "intervenciones": [{
-            "fecha": p["fecha"], "dias_antes": p["dias_antes"], "tipo": p["tipo"], "subsistema": p["subsistema"],
-            "componentes": p["componentes"], "descripcion": p["descripcion"], "sin_cierre": p["sin_cierre"],
-            "dias_previos_a_la_detencion": p["cerca_de_la_detencion"],
-            "modos_relacionados": sorted({c.NOMBRE_MODO.get(r["modo"], r["modo"]) for r in p.get("modos_relacionados", [])}),
+            "fecha": p["fecha"], "dias_antes": p["dias_antes"], "tipo": p["tipo"], "sin_cierre": p["sin_cierre"],
+            "dias_previos_a_la_fecha_de_analisis": p["cerca_de_la_detencion"],
+            "acciones": [{"subsistema": x["subsistema"], "que_se_hizo": x["accion"], "componentes": x["componentes"],
+                          "registro": x["texto"]} for x in p.get("acciones") or []]
+            or [{"subsistema": p["subsistema"], "componentes": p["componentes"], "registro": p["descripcion"]}],
+            "modos_que_nombra_el_registro": _modos_por(p, "componente"),
+            "modos_del_mismo_subsistema": _modos_por(p, "subsistema"),
         } for p in evid.get("detenciones_previas") or []],
-        "ultimo_mantenimiento_programado": a.get("ultimo_pm"),
-        "recurrencias": a.get("recurrencia", []),
-        "rellenos": {k: v["n"] for k, v in (a.get("rellenos") or {}).items()},
+        "ultimo_mantenimiento_programado_180_dias": a.get("ultimo_pm"),
+        "correctivas_repetidas_por_subsistema_180_dias": a.get("recurrencia", []),
     }
 
 
-def prompt_detenciones(perfil: dict, sistema: str) -> str:
-    return f"""Eres un ingeniero de confiabilidad. Recibes las intervenciones de mantención del {sistema} de una unidad
-({perfil["equipo"]}) en los 3 meses previos a una detención, ya filtradas a ese sistema: fecha, tipo (correctiva o
-programada), subsistema, componentes, descripción, si quedaron sin cierre, si fueron en los días previos a la detención
-y los modos de falla con que se relacionan. También recibes el último mantenimiento programado, las recurrencias por
-subsistema, los rellenos de aceite y refrigerante y los modos de falla que el monitoreo de riesgo destacó.
+def _modos_por(p: dict, por: str) -> List[str]:
+    return sorted({c.NOMBRE_MODO.get(r["modo"], r["modo"]) for r in p.get("modos_relacionados", []) if r.get("por") == por})
 
-Escribe dos mensajes para la sección Detenciones de un informe preliminar de falla dirigido al cliente:
-- diagnostico: las intervenciones más relevantes para esta detención: qué subsistema o componente se intervino,
-  cuántas veces y cuándo. Primero las correctivas recientes y las relacionadas con los modos destacados. No las
-  enumeres una por una.
-- causa_probable: un análisis de esos antecedentes, no una repetición del diagnóstico: si un mismo problema se repitió
-  o quedó sin cerrar, si hubo trabajos en los días previos a la detención, qué origen se vuelve más probable y con qué
-  modo destacado concuerda. Es probable, nunca confirmado. Si las intervenciones no orientan la causa, dilo en una
-  frase.
-{formato_seccion()}
+
+def prompt_detenciones(perfil: dict, sistema: str) -> str:
+    _, (k_frases, k_palabras) = (c.LIMITES_SECCION[k] for k in ("diagnostico", "causa_probable"))
+    return f"""Eres un ingeniero de confiabilidad. Recibes las intervenciones de mantención del {sistema} de una unidad
+({perfil["equipo"]}) en los 3 meses previos a la fecha de análisis de un informe preliminar de falla, ya filtradas a
+ese sistema. Cada intervención trae su fecha, su tipo (correctiva = no programada, o programada), si quedó sin cierre,
+si fue en los días previos a la fecha de análisis y sus acciones: cada acción con su subsistema, qué se hizo, los
+componentes que nombra y el texto del registro. También recibes el último mantenimiento programado y las correctivas
+repetidas por subsistema (los dos de los últimos 180 días), los modos de falla que el monitoreo de riesgo destacó y
+el diagnóstico de la sección, ya escrito: cuántas intervenciones programadas y no programadas hubo y en qué sistemas.
+
+Escribe SOLO la causa probable de la sección Detenciones ("causa_probable", máximo {k_frases} frases, unas {k_palabras}
+palabras): qué sugieren las intervenciones sobre el origen de la falla, sin repetir el diagnóstico (no vuelvas a
+contar las intervenciones ni a listar sistemas y fechas). Mira si un mismo problema se repitió en un sistema, si quedó
+sin cierre o si hubo trabajos justo antes de la fecha de análisis; di qué origen se vuelve más probable y con qué modo
+destacado concuerda. Es probable, nunca confirmado. Si las intervenciones no orientan la causa (por ejemplo, solo
+trabajos programados), dilo en una frase.
+
+Lo que NO va:
+- Lo que el registro no dice: nada de "no quedó registrada una reparación", "no se anotaron mediciones", "sin causa
+  confirmada", "no se especificó el componente". Esas frases ensucian el mensaje; si un registro no trae el dato,
+  simplemente no lo uses.
+- Lo que pasó en la fecha de análisis o después: no hay información de eso.
+
+Coherencia con los registros:
+- Cada afirmación sale del texto ("registro") de una acción, con el subsistema de ESA acción. No atribuyas lo que dice
+  una acción a otro subsistema ni a otra intervención.
+- Nombra solo componentes que el registro menciona.
+- Relaciona una intervención con un modo destacado solo si ese modo está en modos_que_nombra_el_registro. Los
+  modos_del_mismo_subsistema solo indican la misma zona del motor: puedes decir "en la misma zona", nunca que la
+  intervención se relaciona con ese modo.
+- Las correctivas repetidas y el último mantenimiento programado cubren 180 días: si los mencionas, di "en los últimos
+  seis meses".
 
 Reglas:
-- Usa solo lo que dicen los registros. No afirmes que una reparación falló, que causó la detención ni que algo quedó
-  "confirmado por los registros".
+- No afirmes que una reparación falló, que causó la falla ni que algo quedó "confirmado por los registros".
 - Fechas como "29 oct". Al sistema que destaca los modos llámalo "el monitoreo de riesgo".
-- No menciones fuentes que no recibes (análisis de aceite, gráficos del monitoreo de riesgo): habla solo de las
-  intervenciones y de los modos destacados.
-- Si el registro usa una sigla que no está explicada (por ejemplo "UF"), no la expandas ni la adivines: nombra el
-  componente que sí describe el registro (por ejemplo, "la válvula de escape").
+- No menciones fuentes que no recibes (análisis de aceite, gráficos del monitoreo de riesgo).
+- Si el registro usa una sigla o un código que no está explicado (por ejemplo "UF", "7313"), no lo expandas ni lo
+  adivines: nombra el componente o el síntoma que sí describe el registro.
 {lineamientos(perfil)}
+{estilo_redaccion()}
 Devuelve SOLO JSON con la estructura pedida."""
 
 
 def redactar_detenciones(evid: dict, perfil: dict, sistema: str, llm_fn: LlmFn) -> dict:
-    """Diagnostico y causa probable de Detenciones. Sin registros que leer, o sin intervenciones del sistema en la
-    ventana, un texto fijo (`fijo`: True) y sin IA."""
+    """Diagnostico (de los datos, diagnostico_detenciones) y causa probable (la IA) de Detenciones. Sin registros que
+    leer, o sin intervenciones del sistema en la ventana, textos fijos (`fijo`: True) y sin IA."""
     previas = evid.get("detenciones_previas")
     if previas is None:
         return {**SIN_REGISTROS, "origen": "fijo", "fijo": True, "controles": []}
     if not previas:
-        return {"diagnostico": f"No hubo intervenciones del {sistema} en los 3 meses previos a la detención.",
-                "causa_probable": "Las detenciones no orientan la causa de esta detención.",
+        return {"diagnostico": f"No hubo intervenciones del {sistema} en los 3 meses previos a la fecha de análisis.",
+                "causa_probable": "Las detenciones no orientan la causa de la falla.",
                 "origen": "fijo", "fijo": True, "controles": []}
-    dc = pedir(llm_fn, prompt_detenciones(perfil, sistema), entrada_detenciones(evid, perfil, sistema), ESQUEMA_DETENCIONES)
-    return {"diagnostico": dc["diagnostico"].strip(), "causa_probable": dc["causa_probable"].strip(), "origen": "ia",
-            "fijo": False, "controles": controles_diagnostico_causa(dc)}
+    diagnostico = diagnostico_detenciones(evid, sistema) or (
+        f"En los 3 meses previos hubo {len(previas)} intervenciones sobre el {sistema}.")
+    r = pedir(llm_fn, prompt_detenciones(perfil, sistema), entrada_detenciones(evid, perfil, sistema), ESQUEMA_DETENCIONES)
+    causa = r["causa_probable"].strip()
+    return {"diagnostico": diagnostico, "causa_probable": causa, "origen": "ia", "fijo": False,
+            "controles": controles_diagnostico_causa({"diagnostico": "", "causa_probable": causa})}
 
 
 # =============================================================================
@@ -218,6 +321,9 @@ probable: Aceite (las muestras de laboratorio), Monitoreo de riesgo (el análisi
 Detenciones (las intervenciones de mantención). Las recibes tal como las lee el cliente, más el techo de confianza
 que permiten los datos, sus advertencias y las verificaciones sugeridas para los modos destacados. A veces llega un
 relato del cliente (contexto_cliente) que nadie verificó.
+
+Aceite describe la última muestra antes de la detención (y un antecedente solo cuando cambia esa lectura): úsala con
+esa misma lectura. Si la última salió normal, no digas que el aceite estaba mal salvo que la sección lo diga.
 
 Monitoreo de riesgo trae además las frases que el cliente lee en esa sección: desde_cuando (desde cuándo la unidad
 estaba fuera de lo normal), modos_frente_a_la_flota (los modos más altos frente a la flota, ya en palabras del
