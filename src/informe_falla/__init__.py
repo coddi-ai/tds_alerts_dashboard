@@ -13,10 +13,11 @@ Flujo (cada paso en su modulo):
                          la semana previa (unit_failure_analisis).
      curva.py          - el estado del ciclo de vida del motor (cumulative_risk_curve).
      mantenciones.py   - las intervenciones de mantencion previas del sistema (sin la cabina).
-     aceite.py         - las muestras de aceite del sistema en los 3 meses previos y el diagnostico y la
-                         causa probable de las recomendaciones del laboratorio (con la IA si se puede).
+     aceite.py         - las muestras de aceite del sistema en los 3 meses previos y, sin IA, el diagnostico
+                         (ultima muestra, "Diagnóstico:" del laboratorio y recurrencia) y las posibles causas
+                         (elementos de breached_essays de las muestras fuera de lo normal).
   2. secciones.py      - la IA redacta el diagnostico y la causa probable de Detenciones y el Resumen,
-                         este SOLO desde lo que dicen las secciones; aceite.py redacta el de Aceite. Los
+                         este SOLO desde lo que dicen las secciones; aceite.py compone el de Aceite. Los
                          lineamientos de mensajes y los controles vienen de agent.py.
   3. report_html.py / pdf.py - el informe para el cliente, como HTML y luego PDF.
   4. service.py        - orquesta lo anterior desde el dashboard: carga los datos, corre el
