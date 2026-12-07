@@ -18,8 +18,12 @@ documentation/mantentions/VISTAS_MANTENCIONES.md):
   codigo unicamente el rotulo de la categoria (Capstone); el resto no se lee ni viaja;
 - horas: `query_7.intervention_hours` de la unidad el dia de inicio del record (hora del
   equipo-dia, no del record);
-- modos relacionados: por subsistema y por componente, con la tabla del catalogo marcada
-  como propuesta sin validar.
+- modos relacionados: por componente (lo que nombra el registro) y por subsistema (solo el area),
+  con la tabla del catalogo marcada como propuesta sin validar;
+- coherencia entre lo que dice el registro y su sistema: cada accion conserva su subsistema y su texto
+  (`acciones`); un componente que el texto no nombra (el etiquetador pone uno por defecto) no se muestra ni
+  relaciona modos (`componentes_sin_respaldo`); las notas de mapeo del etiquetador se quitan del texto; un
+  registro que no dice que se hizo ni trae un hallazgo se cuenta como sin contenido.
 
 Uso: antecedentes_mantencion("CAPSTONE", "CA-30", "2025-09-30", modos=["combustion_risk"])
 """
@@ -29,6 +33,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+import unicodedata
 from datetime import date, timedelta
 from typing import Iterable, List, Optional
 
@@ -48,7 +53,7 @@ DIAS_EXTENDIDO = 180                   # antecedentes agregados
 DIAS_CERCA = 2                         # registros de los dias previos: posiblemente la misma detencion
 MAX_FILAS_TABLA = 8
 MAX_PUNTOS_LINEA = 4                   # correctivas recientes + el ultimo PM
-MAX_DETALLE = 220
+MAX_DETALLE = 360                      # el detalle de la tabla: lo mismo que lee la IA, para que no diga mas
 
 TIPO_CORRECTIVA, TIPO_PROGRAMADA, TIPO_SIN_CLASIFICAR = "Correctiva", "Programada", "Sin clasificar"
 
@@ -62,9 +67,68 @@ _CORRECTIVA_RE = re.compile(
     r"\b(?:falla|fuera de servicio|alarma|advertencia|c[oó]digo|fuga|filtraci[oó]n|da[ñn]ad|roto|rotura|cortad"
     r"|baja potencia|bajo nivel|ruido|humo|sobrecalent|reparaci[oó]n|repar[aó]|no programad|mnp\b|correctiv)",
     re.IGNORECASE)
-# Registros que no dicen que se hizo.
-_SIN_CONTENIDO_RE = re.compile(r"no especifica (?:la )?operaci[oó]n|no se informa (?:la|el) (?:operaci|trabajo)"
-                               r"|sin detalle", re.IGNORECASE)
+# Registros que no dicen que se hizo ("no se especifica la operación", "sin descripción de inspección...") ni traen
+# un hallazgo: se cuentan, pero no van a la tabla ni a la IA.
+_SIN_CONTENIDO_RE = re.compile(
+    r"no (?:se )?(?:especific|document|detall|describ|inform|indic)(?:a|an|o|ó|aron)\b[^.;]*?\b(?:operaci|intervenci|trabajo|tarea)"
+    r"|operaci[oó]n (?:espec[ií]fica|t[eé]cnica) no fue (?:indicada|especificada|documentada)"
+    r"|sin descripci[oó]n de|sin describir una operaci|sin detalle"
+    r"|^\s*mantenimiento (?:no )?programado (?:del|al|asociado al|por) motor di[eé]sel\s*\.?\s*$", re.IGNORECASE)
+# Lo que convierte un registro escueto en un antecedente: un sintoma, un hallazgo o un trabajo concreto.
+_HALLAZGO_RE = re.compile(
+    r"falla|alarma|c[oó]digo|evento|fuga|filtraci|ruido|humo|temperatura|presi[oó]n|potencia|partida|sobrecalent"
+    r"|nivel|da[ñn]|rot[ou]|cortad|se cambi|cambio de|reemplaz|repar|ajust|limpi|culata|sensor|muestra"
+    r"|p[eé]rdida|propulsi|rpm|vibraci|consumo|advertencia",
+    re.IGNORECASE)
+# Notas del etiquetador sobre su propio mapeo ("se mapea al componente catalogado Bomba...", "con correspondencia
+# catalogada al componente Cilindros"): no son parte de lo que se hizo y no van al cliente ni a la IA.
+_NOTA_MAPEO_RE = re.compile(
+    r"[,;]\s*[^,;.]*?\b(?:mapead[oa]s?|se mape(?:a|ó|o)|catalogad[oa]s?|correspondencia)\b[^.;]*"
+    r"|(?:^|(?<=[.;]))[^.;,]*\b(?:se mape(?:a|ó|o)|mapead[oa]s?)\b[^.;]*[.;]?"
+    r"|\s*(?:mediante|seg[uú]n) la referencia catalogada\b[^.;]*",
+    re.IGNORECASE)
+
+
+def _limpiar(texto) -> str:
+    """El texto de una accion sin las notas de mapeo del etiquetador, en una linea."""
+    limpio = _NOTA_MAPEO_RE.sub("", str(texto or ""))
+    limpio = re.sub(r"\s+([.;,])", r"\1", " ".join(limpio.split())).strip(" ;,")
+    limpio = re.sub(r"(^|\.\s)([a-záéíóúñ])", lambda m: m.group(1) + m.group(2).upper(), limpio)
+    if limpio and limpio[-1] not in ".…":
+        limpio += "."
+    return limpio
+
+
+def _sin_contenido(texto: str) -> bool:
+    return bool(_SIN_CONTENIDO_RE.search(texto)) and not _HALLAZGO_RE.search(_SIN_CONTENIDO_RE.sub("", texto))
+
+
+# El etiquetador asigna un componente por defecto cuando el texto no nombra ninguno ("Mantenimiento programado del
+# motor diésel" queda como Cigüeñal, una alarma de presión de aceite como Bomba de Aceite). Un componente solo vale si
+# el texto de su accion lo nombra: si no, no se muestra, no va a la IA y no relaciona modos.
+_PALABRAS_GENERICAS = {"motor", "sistema", "aceite", "aire", "agua", "lineas", "linea", "tanque", "switches"}
+_SINONIMOS_COMPONENTE = {
+    "cableado y switches": ("arnes", "cable", "conector", "switch", "interruptor", "circuito"),
+    "controlador electronico de motor": ("ecm", "modulo", "controlador", "computador"),
+    "carter – respiradero": ("carter", "respirader", "blow"),
+    "cilindros": ("cilindro", "culata", "piston", "camisa"),
+    "turbocargador": ("turbo",),
+    "lineas de aceite del turbocargador": ("turbo",),
+    "regulador de temperatura": ("termostato", "regulador"),
+}
+
+
+def _normal(texto: str) -> str:
+    """Minusculas y sin tildes, para comparar textos del registro con nombres del catalogo."""
+    return unicodedata.normalize("NFKD", (texto or "").lower()).encode("ascii", "ignore").decode()
+
+
+def _respaldado(componente: str, texto: str) -> bool:
+    """True si el texto de la accion nombra el componente (o un sinonimo)."""
+    nombre, texto = _normal(componente), _normal(texto)
+    claves = [w[:5] for w in re.findall(r"[a-z]{4,}", nombre) if w not in _PALABRAS_GENERICAS]
+    claves += list(_SINONIMOS_COMPONENTE.get(nombre, ()))
+    return any(k in texto for k in claves)
 # Trabajo que quedo abierto.
 _SIN_CIERRE_RE = re.compile(r"pendiente|queda en observaci[oó]n|sin soluci[oó]n|no se logr[oó]|se deriva",
                             re.IGNORECASE)
@@ -131,6 +195,19 @@ def _recortar(texto: str) -> str:
     return texto if len(texto) <= MAX_DETALLE else texto[:MAX_DETALLE - 1].rstrip() + "…"
 
 
+def _acciones_visibles(acciones: List[dict]) -> List[dict]:
+    """Las acciones del record recortadas al mismo largo que su detalle en la tabla (MAX_DETALLE en total): la IA
+    lee lo mismo que el cliente, con cada texto junto a su subsistema."""
+    salida, restante = [], MAX_DETALLE
+    for x in acciones:
+        if restante < 30:
+            break
+        texto = x["texto"] if len(x["texto"]) <= restante else x["texto"][:restante - 1].rstrip() + "…"
+        salida.append({**x, "texto": texto})
+        restante -= len(x["texto"]) + 1
+    return salida
+
+
 def _tipo(categorias: Iterable, textos: Iterable[str]) -> str:
     rotulo = next((str(x) for x in categorias if isinstance(x, str) and x), "")
     if rotulo:
@@ -144,56 +221,69 @@ def _tipo(categorias: Iterable, textos: Iterable[str]) -> str:
     return TIPO_SIN_CLASIFICAR
 
 
-def _fluido(fila) -> str:
-    texto = (fila["action_detail_clean"] or "").lower() + " " + " ".join(fila["componentes"]).lower()
-    if "refrigerante" in texto or "agua" in texto:
-        return "refrigerante"
-    if "aceite" in texto:      # incluye los rellenos rotulados "Bomba de Aceite de Motor" (son aceite)
-        return "aceite"
-    return "otro"
-
-
-def _modos_relacionados(cliente: str, subsistemas: List[str], componentes: List[str]) -> list:
+def _modos_relacionados(cliente: str, subsistemas: List[str], componentes: List[str], textos: List[str] = ()) -> list:
+    """Modos relacionados con un record: "componente" cuando lo que dice el registro (su texto y los componentes
+    que el texto respalda) nombra una pieza clave del modo; "subsistema" cuando solo comparte el area."""
     relacionados = []
+    texto = _normal(" ".join([*componentes, *textos]))
+    for modo, claves in c.COMPONENTES_CLAVE_POR_MODO.items():
+        if any(_normal(k) in texto for k in claves):
+            relacionados.append({"modo": modo, "por": "componente"})
     tabla = c.SUBSISTEMAS_POR_MODO.get((cliente or "").upper(), {})
     for modo, subs in tabla.items():
-        if set(subs) & set(subsistemas):
+        if set(subs) & set(subsistemas) and not any(r["modo"] == modo for r in relacionados):
             relacionados.append({"modo": modo, "por": "subsistema"})
-    texto = " ".join(componentes).lower()
-    for modo, claves in c.COMPONENTES_CLAVE_POR_MODO.items():
-        if any(k in texto for k in claves) and not any(r["modo"] == modo for r in relacionados):
-            relacionados.append({"modo": modo, "por": "componente"})
     return relacionados
 
 
-def _records(acciones: pd.DataFrame, cliente: str, horas: pd.DataFrame, fecha: pd.Timestamp) -> tuple:
-    """(records del sistema, rellenos). Un record por OT, con sus acciones del sistema."""
+def _records(acciones: pd.DataFrame, cliente: str, horas: pd.DataFrame, fecha: pd.Timestamp) -> list:
+    """Un record por OT, con sus acciones del sistema. Los rellenos de fluidos no son intervenciones: quedan fuera
+    del informe (una OT que solo tiene rellenos no aparece)."""
     horas_dia = {(k, d): h for k, d, h in horas[["unidad_key", "dia", "intervention_hours"]].itertuples(index=False)}
-    records, rellenos = [], []
+    records = []
     for record_id, g in acciones.groupby("record_id", sort=False):
         inicio, fin = g["dia"].min(), g["dia"].max()
         no_relleno = g[g["action_type_name"] != "Relleno"]
-        for _, fila in g[g["action_type_name"] == "Relleno"].iterrows():
-            rellenos.append({"fecha": fila["dia"], "fluido": _fluido(fila)})
         if no_relleno.empty:
             continue
-        textos = [t for t in no_relleno["action_detail_clean"].fillna("") if t]
-        subsistemas = sorted({s for s in no_relleno["action_subsystem_name"].dropna() if s})
-        componentes = sorted({x for lista in no_relleno["componentes"] for x in lista})
+        # Cada accion con su propio subsistema, sus componentes respaldados por su texto y su texto: la IA lee la
+        # observacion junto al sistema al que pertenece, no una mezcla de todo el record. Las acciones sin contenido
+        # (no dicen que se hizo ni traen hallazgo) se descartan si el record tiene otras con contenido.
+        acciones_record = []
+        for _, fila in no_relleno.iterrows():
+            texto = _limpiar(fila["action_detail_clean"])
+            acciones_record.append({
+                "accion": fila["action_type_name"], "subsistema": fila["action_subsystem_name"] or "",
+                "componentes": [x for x in fila["componentes"] if _respaldado(x, texto)],
+                "sin_respaldo": [x for x in fila["componentes"] if not _respaldado(x, texto)],
+                "texto": texto, "sin_contenido": not texto or _sin_contenido(texto),
+            })
+        con_contenido = [x for x in acciones_record if not x["sin_contenido"]]
+        usadas = con_contenido or acciones_record
+        textos = list(dict.fromkeys(x["texto"] for x in usadas if x["texto"]))
+        subsistemas = sorted({x["subsistema"] for x in usadas if x["subsistema"]})
+        componentes = sorted({k for x in usadas for k in x["componentes"]})
+        vistas, unicas = set(), []
+        for x in usadas:                       # una accion por texto (el etiquetador repite acciones)
+            if x["texto"] and x["texto"] not in vistas:
+                vistas.add(x["texto"])
+                unicas.append({k: x[k] for k in ("accion", "subsistema", "componentes", "texto")})
         records.append({
             "record_id": str(record_id),
             "inicio": inicio, "fin": fin,
             "tipo": _tipo(g["categoria"].dropna() if "categoria" in g else [], textos),
             "subsistemas": subsistemas,
             "componentes": componentes,
-            "descripcion": _recortar(" ".join(dict.fromkeys(textos))),
+            "componentes_sin_respaldo": sorted({k for x in usadas for k in x["sin_respaldo"]} - set(componentes)),
+            "acciones": unicas,
+            "descripcion": _recortar(" ".join(textos)),
             "sin_cierre": any(_SIN_CIERRE_RE.search(t) for t in textos),
             "horas_dia": horas_dia.get((g["unidad_key"].iloc[0], inicio)),
-            "modos_relacionados": _modos_relacionados(cliente, subsistemas, componentes),
+            "modos_relacionados": _modos_relacionados(cliente, subsistemas, componentes, textos),
             # No dice que se hizo: no va a la tabla, solo se cuenta.
-            "sin_contenido": not textos or all(_SIN_CONTENIDO_RE.search(t) for t in textos),
+            "sin_contenido": not con_contenido,
         })
-    return records, rellenos
+    return records
 
 
 def _publico(r: dict, fecha: pd.Timestamp) -> dict:
@@ -206,6 +296,9 @@ def _publico(r: dict, fecha: pd.Timestamp) -> dict:
         "tipo": r["tipo"],
         "subsistema": ", ".join(r["subsistemas"]),
         "componentes": ", ".join(r["componentes"]),
+        # Lo que el etiquetador asigno sin que el texto lo nombre: queda en el registro del informe, no se muestra.
+        "componentes_sin_respaldo": ", ".join(r["componentes_sin_respaldo"]),
+        "acciones": _acciones_visibles(r["acciones"]),
         "descripcion": r["descripcion"],
         "horas_dia": round(float(r["horas_dia"]), 1) if r["horas_dia"] is not None and not pd.isna(r["horas_dia"]) else None,
         "sin_cierre": bool(r["sin_cierre"]),
@@ -249,17 +342,21 @@ def cobertura(cliente: str, unidad: str, fecha, semanas: int = SEMANAS_VENTANA) 
     return _cobertura(acciones, presente, fecha - pd.Timedelta(weeks=semanas), fecha - pd.Timedelta(days=1), cliente)
 
 
-def _detencion_actual(propias: pd.DataFrame, fecha: pd.Timestamp) -> Optional[dict]:
-    """Cuantos dias estuvo detenida la unidad segun los registros: las OT con algun registro entre el dia antes y
-    dos dias despues de la fecha, hasta su ultimo dia. Solo se muestra junto a la marca de la detencion; nunca va a
-    la IA ni cuenta como evidencia (es posterior a la detencion). None si no hay registros cerca de la fecha."""
-    if propias.empty or "record_id" not in propias.columns:
-        return None
-    cerca = propias[(propias["dia"] >= fecha - pd.Timedelta(days=1)) & (propias["dia"] <= fecha + pd.Timedelta(days=2))]
-    if cerca.empty:
-        return None
-    hasta = max(propias.loc[propias["record_id"].isin(cerca["record_id"].unique()), "dia"].max(), fecha)
-    return {"hasta": hasta.date().isoformat(), "dias": int((hasta - fecha).days) + 1}
+def resumen_ventana(records: List[dict]) -> dict:
+    """Cuantas intervenciones hubo en la ventana por tipo y, por tipo, en que subsistemas y en que fechas (todas las
+    de la ventana, no solo las de la tabla). Un record con dos subsistemas cuenta en ambos."""
+    por_tipo = {}
+    for tipo in (TIPO_CORRECTIVA, TIPO_PROGRAMADA, TIPO_SIN_CLASIFICAR):
+        propios = [r for r in records if r["tipo"] == tipo]
+        subsistemas: dict = {}
+        for r in propios:
+            for s in r["subsistemas"] or ["Sin subsistema"]:
+                subsistemas.setdefault(s, []).append(r["inicio"].date().isoformat())
+        # Primero el sistema con mas intervenciones; a igual cantidad, el intervenido mas recientemente.
+        por_tipo[tipo] = {"n": len(propios), "subsistemas": sorted(
+            ({"subsistema": s, "n": len(f), "fechas": sorted(set(f))} for s, f in subsistemas.items()),
+            key=lambda x: (-x["n"], [-ord(ch) for ch in x["fechas"][-1]]))}
+    return {"total": len(records), "por_tipo": por_tipo}
 
 
 def _orden_tabla(r: dict) -> tuple:
@@ -300,7 +397,7 @@ def antecedentes_mantencion(cliente: str, unidad: str, fecha, sistema: str = c.C
     fuera_del_sistema = (set(del_sistema.loc[es_fuera & en_ventana, "record_id"])
                          - set(del_sistema.loc[~es_fuera & en_ventana, "record_id"]))
     del_sistema = del_sistema[~es_fuera]
-    records, rellenos = _records(del_sistema, cliente, horas, fecha)
+    records = _records(del_sistema, cliente, horas, fecha)
 
     # Sin fugas: solo records cerrados antes de la fecha (un record abierto en la fecha puede ser la detencion).
     cerrados = [r for r in records if r["fin"] < fecha]
@@ -308,7 +405,6 @@ def antecedentes_mantencion(cliente: str, unidad: str, fecha, sistema: str = c.C
     previos = [r for r in cerrados if not r["sin_contenido"]]
     en_ventana = [r for r in previos if r["inicio"] >= desde]
     extendidos = [r for r in previos if r["inicio"] >= desde_ext]
-    rellenos_ventana = [x for x in rellenos if desde <= x["fecha"] < fecha]
 
     programadas = sorted((r for r in extendidos if r["tipo"] == TIPO_PROGRAMADA), key=lambda r: r["inicio"])
     ultimo_pm = programadas[-1] if programadas else None
@@ -342,11 +438,8 @@ def antecedentes_mantencion(cliente: str, unidad: str, fecha, sistema: str = c.C
         "ultima_intervencion_por_modo": ultima_modo,
         "recurrencia": [{"subsistema": s, "correctivas": len(f), "fechas": sorted(f)}
                         for s, f in sorted(recurrencia.items()) if len(f) >= 2],
-        "rellenos": {fluido: {"n": len(fs), "fechas": sorted({x["fecha"].date().isoformat() for x in fs})}
-                     for fluido in ("aceite", "refrigerante", "otro")
-                     for fs in [[x for x in rellenos_ventana if x["fluido"] == fluido]]},
+        "resumen_ventana": resumen_ventana(en_ventana),
         "omitidos": {
-            "rellenos": len(rellenos_ventana),
             "sin_contenido": sin_contenido,
             "otros_sistemas": int(otros_sistemas[(otros_sistemas["dia"] >= desde) & (otros_sistemas["dia"] < fecha)]
                                   ["record_id"].nunique()),
@@ -357,4 +450,4 @@ def antecedentes_mantencion(cliente: str, unidad: str, fecha, sistema: str = c.C
         "ventana_extendida_dias": dias_extendido,
     }
     return {"cobertura_mantenciones": cobertura, "detenciones_previas": publicos[:MAX_FILAS_TABLA],
-            "antecedentes_mantencion": antecedentes, "detencion_actual": _detencion_actual(propias, fecha)}
+            "antecedentes_mantencion": antecedentes}
