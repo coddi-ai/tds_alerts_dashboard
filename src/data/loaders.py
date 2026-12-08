@@ -557,6 +557,21 @@ def _enrich_emin_alerts(df: pd.DataFrame) -> pd.DataFrame:
 # returns into the normalized alerts frame.
 # ----------------------------------------
 
+def _alerts_v2_active(client: str) -> bool:
+    """Does ``client`` read the V2 alerts? One question, answered by ``config/alerts_v2.yaml`` (the page
+    is released and the client has an alert set). While it is not released every reader below keeps
+    reading today's partitions, byte for byte."""
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    return alerts_v2_config.active(client)
+
+
+def _alerts_v2():
+    from src.data.alerts_v2 import readers
+
+    return readers
+
+
 def _alert_client_dir(client: str) -> Path:
     return alert_store.client_dir(client, os.getenv("DASHBOARD_DATA_ROOT", "data"))
 
@@ -592,6 +607,8 @@ def load_alerts_for_scope(client: str, *, units=None, start_date=None, end_date=
     filter on what was read. The weeks are whole: callers trim to the exact range with their
     usual row filters. A week without a partition is simply absent.
     """
+    if _alerts_v2_active(client):
+        return _alerts_v2().alerts_for_scope(client, units=units, start_date=start_date, end_date=end_date)
     directory = _alert_client_dir(client)
     lower, upper = _utc_bounds(start_date, end_date)
     weeks = alert_store.select_weeks(directory, lower, upper)
@@ -624,6 +641,8 @@ def load_alerts_since(client: str, since_utc) -> pd.DataFrame:
     "the client has no alerts" (`client_has_alert_partitions`) and the caller's column
     accesses must keep working. A client with no partitions at all gets ``DataFrame()``.
     """
+    if _alerts_v2_active(client):
+        return _alerts_v2().alerts_since(client, since_utc)
     directory = _alert_client_dir(client)
     weeks = alert_store.select_weeks(directory, lower_utc=pd.Timestamp(since_utc))
     logger.info("Reading alert partitions for %s since %s: %d week(s)", client, since_utc, len(weeks))
@@ -650,6 +669,12 @@ def latest_alert_timestamp(client: str):
     ``NaT`` when it has some but no alert has a parseable timestamp (what ``Series.max()`` of
     the full frame would have returned in each case).
     """
+    if _alerts_v2_active(client):
+        restricted = None
+        if unit_filter.is_restricted(client):
+            visible = unit_filter.restrict_frame(_alerts_v2().all_alerts(client), client, "UnitId")
+            restricted = visible["UnitId"].unique().tolist()
+        return _alerts_v2().latest_timestamp(client, restricted_to=restricted)
     directory = _alert_client_dir(client)
     weeks = alert_store.list_weeks(directory)
     if not weeks:
@@ -678,6 +703,8 @@ def load_alert_units(client: str, *, dated_only: bool = False) -> list:
     ``dated_only`` leaves out units whose every alert has an unparseable timestamp (the
     ``undated`` week): the units a time-based count can see at all.
     """
+    if _alerts_v2_active(client):
+        return unit_filter.filter_units(_alerts_v2().alert_units(client), client)
     index = alert_store.read_alert_index(_alert_client_dir(client))
     if index.empty or 'UnitId' not in index.columns:
         return []
@@ -690,6 +717,8 @@ def load_alert_units(client: str, *, dated_only: bool = False) -> list:
 def load_alert_by_id(client: str, fusion_id) -> pd.DataFrame:
     """The one alert with this FusionID (a 0- or 1-row frame of normalized alert rows),
     read from its single week partition, wherever it falls in the history."""
+    if _alerts_v2_active(client):
+        return _alerts_v2().alert_by_id(client, fusion_id)
     directory = _alert_client_dir(client)
     week = alert_store.locate_alert(directory, fusion_id)
     if week is None:
@@ -710,6 +739,8 @@ def load_alert_by_id(client: str, fusion_id) -> pd.DataFrame:
 def load_alert_index(client: str) -> pd.DataFrame:
     """One light row per alert of the whole history (UnitId, sistema, Trigger_Var, ...), the
     source of the filter options. ``sistema`` is filled like `_normalize_alerts_frame`."""
+    if _alerts_v2_active(client):
+        return _alerts_v2().alert_index(client)
     index = alert_store.read_alert_index(_alert_client_dir(client))
     if not index.empty:
         index['sistema'] = index['sistema'].fillna('Desconocido')
@@ -718,10 +749,14 @@ def load_alert_index(client: str) -> pd.DataFrame:
 
 def alert_index_signature(client: str):
     """Changes whenever the partitions are regenerated; None when none exist."""
+    if _alerts_v2_active(client):
+        return _alerts_v2().index_signature(client)
     return alert_store.index_signature(_alert_client_dir(client))
 
 
 def client_has_alert_partitions(client: str) -> bool:
+    if _alerts_v2_active(client):
+        return _alerts_v2().has_alerts(client)
     return alert_store.has_partitions(_alert_client_dir(client))
 
 
@@ -989,9 +1024,12 @@ def _load_oil_classified_cached(
         return pd.DataFrame()
 
 
-@unit_filter.scoped("unitId")
-def load_oil_classified(client: str) -> pd.DataFrame:
-    """Return the current classified oil generation as a defensive copy."""
+def load_oil_classified_unscoped(client: str) -> pd.DataFrame:
+    """The classified oil generation for every unit, whoever is looking.
+
+    For values derived once and cached for every viewer (the Alerts V2 frame names the oil
+    compartment of its oil alerts); anything shown to a person goes through `load_oil_classified`.
+    """
     client_key = (client or '').lower()
     file_path = _data_path("oil", "golden", client_key, "classified.parquet")
     if not file_path.exists():
@@ -1000,6 +1038,12 @@ def load_oil_classified(client: str) -> pd.DataFrame:
     return _load_oil_classified_cached(
         client_key, str(file_path), stat.st_mtime_ns, stat.st_size
     ).copy(deep=True)
+
+
+@unit_filter.scoped("unitId")
+def load_oil_classified(client: str) -> pd.DataFrame:
+    """Return the current classified oil generation as a defensive copy."""
+    return load_oil_classified_unscoped(client)
 
 
 def get_model_run_date(client: str, component: str = None):

@@ -39,6 +39,10 @@ STATUS_TIERS = {
                 "badge_bg": "rgba(255,255,255,.16)", "badge_text": "#ffffff"},
     "critico": {"bg": "#b91c1c", "text": "#ffffff", "border": "#b91c1c",
                 "badge_bg": "rgba(255,255,255,.16)", "badge_text": "#ffffff"},
+    # Neutral, not a severity: a subject with no usable data (Monitor de Telemetría). It sits outside the
+    # normal/anormal/critico ladder so "no data" is never read as "healthy" nor as "worse than abnormal".
+    "sin_datos": {"bg": "#f1f5f9", "text": "#0f172a", "border": "#cbd5e1",
+                  "badge_bg": "#e2e8f0", "badge_text": "#475569"},
 }
 
 # The Oil status words (Normal / Alerta / Anormal) onto those tiers. The mapping was approved with

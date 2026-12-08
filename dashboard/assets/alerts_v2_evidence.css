@@ -1,0 +1,37 @@
+/* Alertas V2 > Evidencia de telemetría: controls (segmented), chips, badge, headline and small multiples.
+   Its own file so a cached alerts_detail.css can never leave these controls unstyled. */
+/* One segmented control for the view switch, "Ventana" and "Suavizado" (addendum, change 1). The markup also carries Bootstrap's
+   btn classes, so even without this file the options are a joined group of buttons with a visible selected one. */
+.ev-view { display: inline-flex; margin-bottom: 1rem; }
+.ev-view .ev-view__btn,
+.ev-seg .ev-seg__label {
+    min-height: 36px; padding: 0 1rem; margin: 0; font-size: 0.9rem; line-height: 34px; text-align: center; cursor: pointer;
+    background: #ffffff; color: #334155; border: 1px solid #cbd5e1; border-radius: 0; box-shadow: none;
+}
+.ev-seg .ev-seg__label { display: inline-block; min-width: 4.2rem; }
+.ev-view .ev-view__btn:hover, .ev-seg .ev-seg__label:hover { background: #f1f5f9; color: #334155; }
+.ev-view .ev-view__btn:first-child, .ev-seg .form-check:first-child .ev-seg__label { border-radius: 8px 0 0 8px; }
+.ev-view .ev-view__btn:last-child, .ev-seg .form-check:last-child .ev-seg__label { border-radius: 0 8px 8px 0; }
+.ev-view .ev-view__btn:not(:first-child), .ev-seg .form-check:not(:first-child) .ev-seg__label { margin-left: -1px; }
+.ev-view .ev-view__btn--on, .ev-seg .ev-seg__label--on, .ev-seg .btn-check:checked + .ev-seg__label {
+    background: #1d4ed8; color: #ffffff; border-color: #1d4ed8; font-weight: 600; position: relative;
+}
+.ev-view .ev-view__btn--on:hover, .ev-seg .ev-seg__label--on:hover { background: #1d4ed8; color: #ffffff; }
+.ev-view .ev-view__btn:focus-visible, .ev-seg .btn-check:focus-visible + .ev-seg__label, .ev-extra__body:focus-visible { outline: 2px solid #0f172a; outline-offset: 2px; z-index: 2; }
+
+.ev-seg { display: inline-flex; }
+.ev-seg .form-check { padding: 0; margin: 0; min-height: 0; }
+.ev-seg .btn-check { position: absolute; clip: rect(0, 0, 0, 0); pointer-events: none; }
+
+.ev-chip { display: inline-block; padding: 0.15rem 0.7rem; font-size: 0.85rem; background: #f1f5f9; color: #334155; border-radius: 999px; }
+.ev-badge { min-width: 12rem; }
+.ev-badge__label { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #64748b; }
+.ev-badge__value { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; color: #1e293b; line-height: 1.2; }
+.ev-badge__caption { font-size: 12px; color: #334155; }
+.ev-headline__value { font-size: 28px; font-weight: 700; line-height: 1.2; color: #1e293b; }
+.ev-headline__value--muted { color: #334155; }
+
+.ev-small-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); gap: 0.75rem; }
+.ev-small { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.75rem; min-width: 0; }
+.ev-extra__hide, [aria-expanded="true"] > .ev-extra__show { display: none; }
+[aria-expanded="true"] > .ev-extra__hide { display: inline; }

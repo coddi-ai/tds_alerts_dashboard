@@ -1,0 +1,87 @@
+# Which oil compartment an alert's component belongs to.
+#
+# The Vista Detallada of an alert always shows an "Análisis de aceite" section. When the alert
+# does not reference an oil sample, the section shows the unit's LAST sample of the compartment
+# this table gives for the alert's component (see src/data/alert_oil_sample.py). A pair that is
+# not here, or is set to null, has no compartment: the section says so and shows no sample.
+#
+# Shape:    <client>: { <sistema>: { <componente>: <oil compartment> | null } }
+#
+#   * <sistema> and <componente> are the values the alert stores (`sistema`, `componente` of
+#     alerts/golden/<client>/<week>/file.parquet). Case and accents are ignored, nothing else:
+#     NEVER add a row because two names look alike.
+#   * <oil compartment> is the `componentName` the oil report stores for it
+#     (oil/golden/<client>/classified.parquet), e.g. "MOTOR DIESEL", "transmision".
+#   * One alert component has ONE compartment. When it could belong to more than one, leave it
+#     null (or leave it out) and say why in a comment: a wrong sample is worse than none.
+#   * The table is read when the file changes: no restart needed.
+#
+# STATUS: for review by the requirement owner before release (Spec 1, change 4). Capstone is
+# complete; CDA is complete but three pairs are left unmapped on purpose; EMIN is partial and
+# is completed gradually (documentation/alerts_v2_dashboard_spec/oil_compartment_mapping_review.md
+# lists every pair with its alert count).
+
+# --------------------------------------------------------------------------- Capstone
+# One oil compartment (MOTOR DIESEL) and every one of the 19 alert components is an engine part.
+capstone:
+  motor:
+    admission_lbf: MOTOR DIESEL
+    admission_lbr: MOTOR DIESEL
+    admission_rbf: MOTOR DIESEL
+    admission_rbr: MOTOR DIESEL
+    cooling: MOTOR DIESEL
+    cylinder_01: MOTOR DIESEL
+    cylinder_02: MOTOR DIESEL
+    cylinder_03: MOTOR DIESEL
+    cylinder_05: MOTOR DIESEL
+    cylinder_10: MOTOR DIESEL
+    cylinder_11: MOTOR DIESEL
+    cylinder_14: MOTOR DIESEL
+    ecu: MOTOR DIESEL
+    engine: MOTOR DIESEL
+    engine_banks: MOTOR DIESEL
+    fan: MOTOR DIESEL
+    lubrication: MOTOR DIESEL
+    turbo: MOTOR DIESEL
+    turbo_banks: MOTOR DIESEL
+
+# --------------------------------------------------------------------------- CDA
+# 6 component values against 10 oil compartments. Each (sistema, componente) pair was checked
+# against the alerts that carry it (subsistema and trigger signal) before it was mapped.
+cda:
+  Motor:
+    MOTOR: motor
+  Tren de Fuerza:
+    TRANSMISION: transmision
+    CONVERTIDOR: convertidor
+    DIFERENCIAL TRASERO: diferencial trasero
+  # Unmapped on purpose (to confirm with the requirement owner):
+  #   * Frenos / MANDO FINAL TRASERO DERECHO and / MANDO FINAL TRASERO IZQUIERDO: the component
+  #     is a final drive, not a brake. The same component value is carried by alerts of the FRONT
+  #     brake (signals RtFBrkTemp, LtFBrkTemp; subsistema "Freno Delantero ...") and of the REAR
+  #     brake (RtRBrkTemp, LtRBrkTemp), so it cannot name one compartment: the rear final drive
+  #     ("mando final trasero ...") or the front wheel ("rueda delantera ...").
+  #   * Direccion / TRANSMISION: the alerts are steering alerts (subsistema "Direccion", signal
+  #     StrgOilTemp) recorded under the component TRANSMISION. It could be "transmision" (what the
+  #     component says) or "sistema de direccion" (what the alert is about).
+  Frenos:
+    MANDO FINAL TRASERO DERECHO: null
+    MANDO FINAL TRASERO IZQUIERDO: null
+  Direccion:
+    TRANSMISION: null
+
+# --------------------------------------------------------------------------- EMIN
+# 117 component values against 23 oil compartments. Only the components that NAME the fluid or
+# the part of one compartment are mapped; the rest wait for the owner (listed in the review file).
+emin:
+  Sistema de Motor:
+    Aceite Motor: motor
+    Nivel Aceite Motor: motor
+    Refrigerante: refrigerante
+  Tren de Fuerza:
+    Aceite Transmisión: transmision
+    Temperatura Aceite Transmisión: transmision
+    Sensor Temperatura Aceite Transmisión: transmision
+    Retardador: retardador
+  Sistema de Frenado:
+    Freno Estacionamiento: freno de estacionamiento

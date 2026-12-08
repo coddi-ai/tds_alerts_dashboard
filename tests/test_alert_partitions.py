@@ -415,6 +415,7 @@ def _legacy_general(client, start_date, end_date, active_filters):
         callbacks._filtered_alerts(prepared, start_date, end_date, filters, skip=("week",)),
         selected_week=filters.get("week"),
         week_range=(in_range["Timestamp"].min(), in_range["Timestamp"].max()),
+        show_legend=False,  # the treemap is the colour reference on Vista General
     )
     treemap = callbacks.create_system_signal_treemap(
         callbacks._filtered_alerts(prepared, start_date, end_date, filters, skip=("system", "trigger")),

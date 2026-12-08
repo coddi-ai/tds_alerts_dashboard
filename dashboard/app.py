@@ -50,6 +50,9 @@ from dashboard.components.language_selector import register_language_callbacks
 # Import alerts callbacks (uses @callback decorator, auto-registered on import)
 import dashboard.callbacks.alerts_callbacks
 
+# Alerts V2: detail sub-tab switch (the V2 page itself is released by config/alerts_v2.yaml)
+import dashboard.callbacks.alerts_v2_callbacks
+
 # Import telemetry health callbacks (uses @callback decorator, auto-registered on import)
 import dashboard.callbacks.telemetry_callbacks
 

@@ -123,7 +123,9 @@ def test_full_poc_detail_shows_event_and_maintenance_without_blank_oil_warning(t
 
     _write_case(tmp_path, monkeypatch)
     monkeypatch.setattr(callbacks, "load_telemetry_alert_detail_for_alert", lambda *args: pd.DataFrame())
-    monkeypatch.setattr(callbacks, "load_oil_classified", lambda *args: pytest.fail("Oil was queried without a reference"))
+    # The oil section is on every alert; this one has no reference, so it looks for the unit's last sample
+    # of the component's compartment (Refrigerante -> refrigerante) and the client has no oil data.
+    monkeypatch.setattr(callbacks, "load_oil_classified", lambda *args: pd.DataFrame())
     row = load_alerts_for_scope("emin").iloc[0]
     assert row.Trigger_type == "Mixto"
     assert row.has_maintenance and not row.has_tribology
@@ -143,6 +145,7 @@ def test_full_poc_detail_shows_event_and_maintenance_without_blank_oil_warning(t
     assert "baja presión" in detail
     assert "Resumen semanal de la unidad" in detail
     assert "Reporte no encontrado para muestra:" not in detail
+    assert "Análisis de Aceite" in detail and "Sin muestra" in detail  # shown for context, no sample to show
     assert "No se pudo atribuir" not in detail
     assert "Engrase general" not in detail
     table = create_alerts_report_table(pd.DataFrame([row]))
@@ -170,12 +173,13 @@ def test_mixed_source_label_is_preserved_when_some_evidence_is_unavailable(tmp_p
     assert "Reporte no encontrado" not in detail
 
 
-def test_direct_oil_call_without_reference_does_not_load_data_or_print_an_empty_sample(monkeypatch):
+def test_direct_oil_call_without_reference_or_compartment_does_not_load_data_or_print_an_empty_sample(monkeypatch):
     from dashboard.callbacks import alerts_callbacks as callbacks
 
     monkeypatch.setattr(callbacks, "load_oil_classified", lambda *args: pytest.fail("Empty sample must not query oil"))
-    detail = _visible(callbacks.create_oil_evidence_section(pd.Series(_case()), "emin"))
-    assert "no referencia ninguna muestra de aceite" in detail
+    unmapped = _case(componente="Bomba DEF")  # no oil compartment in config/alert_oil_compartments.yaml
+    detail = _visible(callbacks.create_oil_evidence_section(pd.Series(unmapped), "emin"))
+    assert "Sin muestra: componente sin compartimento de aceite asociado" in detail
     assert "Reporte no encontrado" not in detail
 
 

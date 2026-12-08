@@ -125,6 +125,7 @@ def filter_alert_rows(
     start_date: Optional[Any] = None,
     end_date: Optional[Any] = None,
     trigger: Optional[Iterable[str]] = None,
+    gatillo: Optional[Iterable[str]] = None,
 ) -> pd.DataFrame:
     """Apply report filters to existing alert records.
 
@@ -134,7 +135,7 @@ def filter_alert_rows(
     """
     return filter_prepared_rows(
         prepare_alert_rows(alerts_df), unit=unit, system=system, source=source,
-        evidence=evidence, start_date=start_date, end_date=end_date, trigger=trigger,
+        evidence=evidence, start_date=start_date, end_date=end_date, trigger=trigger, gatillo=gatillo,
     )
 
 
@@ -147,11 +148,16 @@ def filter_prepared_rows(
     start_date: Optional[Any] = None,
     end_date: Optional[Any] = None,
     trigger: Optional[Iterable[str]] = None,
+    gatillo: Optional[Iterable[str]] = None,
 ) -> pd.DataFrame:
     """`filter_alert_rows` over a frame that `prepare_alert_rows` already processed, so a
-    caller that filters the same alerts several ways prepares them once."""
+    caller that filters the same alerts several ways prepares them once.
+
+    ``gatillo`` (V2 alerts only) takes the stored trigger sources (``TELEMETRY`` / ``OIL``)."""
     if frame.empty:
         return frame
+    if gatillo and "trigger_source" in frame.columns:
+        frame = frame[frame["trigger_source"].isin(list(gatillo))]
     if unit:
         frame = frame[frame["UnitId"].isin(list(unit))]
     if system:

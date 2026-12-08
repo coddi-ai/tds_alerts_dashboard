@@ -313,7 +313,7 @@ def test_detail_explains_unattributable_maintenance_without_changing_type(tmp_pa
 
 @pytest.mark.parametrize("context", [True, False])
 @pytest.mark.parametrize("source_type,sections", [
-    ("Telemetria", ["telemetry", "maintenance"]),
+    ("Telemetria", ["telemetry", "oil", "maintenance"]),  # oil is shown on every alert
     ("Mixto", ["telemetry", "oil", "maintenance"]),
     ("Tribologia", ["oil", "maintenance"]),
 ])

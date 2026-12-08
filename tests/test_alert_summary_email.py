@@ -467,19 +467,38 @@ def test_unit_bars_are_navy_and_otras_is_gray():
     assert "#94a3b8" in unit_section  # the `Otras` row
 
 
-def test_system_bar_colors_follow_the_dashboard_palette():
-    from dashboard.components.alerts_charts import SISTEMA_COLORS
+def test_system_bar_colors_are_the_fixed_system_colors_of_the_dashboard():
+    from dashboard.components.alerts_charts import SISTEMA_COLORS, UNMAPPED_SYSTEM_COLOR
 
     names = ["Motor", "Tren de fuerza", "Frenos", "Dirección", "Sistema Raro", "Otro Más"]
     recs = sum((records_for({f"U{i}": 6 - i}, system=name) for i, name in enumerate(names)), [])
     colors = alert_summary.system_colors(names)
-    for known in ("Motor", "Tren de fuerza", "Frenos", "Dirección"):
-        assert colors[known] == SISTEMA_COLORS[known]
-    # unknown systems cycle the qualitative palette instead of all sharing one gray
-    assert colors["Sistema Raro"] != colors["Otro Más"]
+    # Known systems: the one colour the page draws them in (the table matches case and accents).
+    assert colors["Motor"] == SISTEMA_COLORS["Motor"] == "#257de0"
+    assert colors["Tren de fuerza"] == SISTEMA_COLORS["Tren de Fuerza"] == "#00b894"
+    assert colors["Frenos"] == SISTEMA_COLORS["Frenos"] == "#f47230"
+    assert colors["Dirección"] == SISTEMA_COLORS["Direccion"] == "#6a4ce2"
+    # A system the table does not list is light grey, always the same one (no cycling palette).
+    assert colors["Sistema Raro"] == colors["Otro Más"] == UNMAPPED_SYSTEM_COLOR
     html = render(recs).html
     for color in colors.values():
         assert color in html
+
+
+def test_system_colors_come_from_the_stored_system_not_the_label():
+    """EMIN's own names and a label in another language keep the colour of the stored value."""
+    names = ["Sistema de Motor", "Sistema de Frenado", "Powertrain", stats.MISSING]
+    colors = alert_summary.system_colors(names, {"Powertrain": "Tren de Fuerza"})
+    assert colors["Sistema de Motor"] == "#257de0"
+    assert colors["Sistema de Frenado"] == "#f47230"
+    assert colors["Powertrain"] == "#00b894"  # looked up by what the alert stores, not by the label
+    assert colors[stats.MISSING] == "#d0d5db"  # an alert without a system: the light grey of "not in the table"
+
+
+def test_the_mail_carries_the_stored_system_of_each_alert(page_alerts):
+    records = alert_summary.load_period_records("capstone", date(2026, 7, 1), date(2026, 7, 15))
+    assert records
+    assert {(record.system_key, record.system) for record in records} == {("motor", "Motor"), ("frenos", "Frenos")}
 
 
 def test_at_most_fifteen_unit_rows_plus_otras_in_the_html():

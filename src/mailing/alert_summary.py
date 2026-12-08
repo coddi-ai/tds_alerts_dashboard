@@ -49,13 +49,19 @@ _env = jinja2.Environment(
 # --------------------------------------------------------------------------- data
 
 
-def system_colors(names: List[str]) -> dict:
-    """Bar color per system label, exactly as the Alertas page assigns them: known systems keep
-    the shared `SISTEMA_COLORS`; any other (e.g. Emin's own names) cycles the dashboard's
-    qualitative palette in sorted-label order."""
-    from dashboard.components.alerts_charts import _treemap_root_colors
+def system_colors(names: List[str], stored: Optional[dict] = None) -> dict:
+    """Bar color per system label: the one fixed color the Alertas page gives that system
+    (`dashboard.components.alerts_charts.SYSTEM_COLOR_TABLE`).
 
-    return _treemap_root_colors(names)
+    The color is looked up from the system as the alert stores it (`stored` maps a label to its
+    stored `sistema` value, as `AlertRecord.system_key` carries it), ignoring case and accents. A
+    label without a stored value is looked up as written, which covers the Spanish labels this
+    e-mail always uses. A system the table does not list is light grey, as on the page."""
+    from dashboard.components.alerts_charts import system_color
+
+    stored = stored or {}
+    # An alert without a system is drawn under the "—" row: light grey, nothing to log.
+    return {name: system_color(None if name == stats.MISSING else stored.get(name) or name) for name in names}
 
 
 # Chile is at most 4 h from UTC, so one day of margin around a period would be enough; two also
@@ -161,6 +167,7 @@ def load_period_data(client: str, start: date, end: date) -> PeriodLoad:
             source=_text(row.get("source_display")),
             is_multi=str(row.get("Trigger_type", "")).strip() == "Mixto",
             diagnosis=_text(row.get("diagnosis_display")),
+            system_key=_text(row.get("sistema")),
         ))
     return PeriodLoad(records, loaded, in_window)
 
@@ -290,7 +297,10 @@ def render_alert_summary(
             {"name": r.name, "count": r.count, "bar_pct": r.bar_pct, "pct": r.pct, "color": ""}
             for r in stats.system_rows(records)
         ]
-        palette = system_colors([row["name"] for row in systems])
+        palette = system_colors(
+            [row["name"] for row in systems],
+            {record.system: record.system_key for record in records if record.system and record.system_key},
+        )
         for row in systems:
             row["color"] = palette[row["name"]]
         main = systems[0]

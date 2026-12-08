@@ -1,0 +1,50 @@
+# Alerts V2: which oil compartment (the `componentName` of the oil report) belongs to each
+# (component, position) of a V2 alert. It replaces the table of spec 1
+# (`alert_oil_compartments.yaml`) on the V2 page.
+#
+# Shape:   client -> V2 component code -> position -> compartment
+#   * `position` is the V2 position (`ALL`, or a wheel `FL` `FR` `RL` `RR`).
+#   * a name is the oil compartment, written as the oil report writes it (case and accents are
+#     ignored when it is matched).
+#   * `null` = the component has no oil compartment (or is not settled): the page shows
+#     "No aplica" for oil instead of guessing. A pair that is not listed reads the same.
+# Names are never compared for similarity: a compartment is here because someone put it here.
+#
+# For review by the requirement owner before release (see
+# documentation/alerts_v2_dashboard_spec/oil_compartment_mapping_review.md).
+
+capstone:
+  ENGINE:
+    ALL: MOTOR DIESEL
+
+cda:
+  ENGINE:
+    ALL: motor
+  TRANSMISSION:
+    ALL: transmision
+  TORQUE_CONVERTER:
+    ALL: convertidor
+  DIFFERENTIAL:
+    ALL: diferencial trasero
+  # The steering oil of a truck is its own compartment; the V2 alert names the component
+  # (STEERING) explicitly, unlike the legacy rows this was unclear for. Confirm with the owner.
+  STEERING:
+    ALL: sistema de direccion
+  # Brakes: the CDA compartments next to a wheel are `rueda delantera ...` and
+  # `mando final trasero ...`. Which of them holds the brake oil of FL / FR / RL / RR is not settled,
+  # so no wheel is mapped (the same decision as spec 1).
+  BRAKES:
+    FL: null
+    FR: null
+    RL: null
+    RR: null
+
+emin:
+  ENGINE:
+    ALL: motor
+  TRANSMISSION:
+    ALL: transmision
+  STEERING:
+    ALL: direccion
+  BRAKES:
+    ALL: null

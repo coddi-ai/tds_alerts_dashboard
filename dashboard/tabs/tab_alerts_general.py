@@ -31,6 +31,13 @@ TRIGGER_DROPDOWN_ID = "alerts-filter-trigger"
 TRIGGER_GROUP_PREFIX = "__group__"
 
 
+def _v2_page() -> bool:
+    """Is the V2 page released? The layout does not depend on the client, so it follows the one switch."""
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    return alerts_v2_config.enabled()
+
+
 def default_alert_dates() -> tuple[str, str]:
     """Rolling four-week window ending today: the initial value of the Desde / Hasta
     inputs and what "Restablecer últimas 4 semanas" puts back."""
@@ -160,6 +167,7 @@ def create_layout(initial_filters: dict | None = None) -> html.Div:
     `{"unit": ["CA-83"]}`): the controls and the "Filtros activos" bar show it like any filter the
     user sets, and it can be changed or cleared the same way."""
     start_date, end_date = default_alert_dates()
+    v2 = _v2_page()
     return html.Div([
         dcc.Store(id="alerts-selected-alert-id"),
         dcc.Store(id="alerts-general-active-filters", data=dict(initial_filters or {})),
@@ -185,9 +193,10 @@ def create_layout(initial_filters: dict | None = None) -> html.Div:
                         id=SYSTEM_DROPDOWN_ID, options=[], value=None, clearable=True,
                         placeholder=t("tab_alerts_general.todos_los_sistemas"), maxHeight=320,
                     )),
-                    _filter_field(t("alerts_general.filter_trigger"), dcc.Dropdown(
+                    _filter_field(t("alerts_v2.filter_trigger" if v2 else "alerts_general.filter_trigger"), dcc.Dropdown(
                         id=TRIGGER_DROPDOWN_ID, options=[], value=None, clearable=True,
-                        placeholder=t("tab_alerts_general.todas_las_senales"), maxHeight=320,
+                        placeholder=t("alerts_v2.all_signals_anomalies" if v2 else "tab_alerts_general.todas_las_senales"),
+                        maxHeight=320,
                     )),
                 ], className="alerts-filter-row"),
                 # Filled by a callback: stays empty (nothing rendered) while no filter is active.
@@ -199,6 +208,22 @@ def create_layout(initial_filters: dict | None = None) -> html.Div:
             t("tab_alerts_general.haga_clic_en_una_barra_o"),
             className="small text-muted mb-3",
         ),
+        # Distribución por sistema (the treemap) has a full row on top: it is the colour
+        # reference of the two bar charts below it, which carry no legend of their own.
+        dbc.Row([
+            dbc.Col([
+                dbc.Card([
+                    dbc.CardHeader([
+                        html.H5([html.I(className="fas fa-sitemap me-2"), t("tab_alerts_general.distribucion_por_sistema")], className="mb-0"),
+                        html.Small(t("alerts_v2.treemap_caption"), className="text-muted") if v2 else None,
+                    ], className="bg-light"),
+                    dbc.CardBody(
+                        dcc.Loading(dcc.Graph(id="alerts-system-distribution-chart", config={"displayModeBar": False}), type="circle"),
+                        style={"height": f"{ALERTS_CHART_CARD_BODY_HEIGHT}px", "overflow": "hidden"},
+                    ),
+                ], className="shadow-sm mb-4", style={"height": f"{ALERTS_CHART_CARD_HEIGHT}px"}),
+            ], lg=12),
+        ], className="g-3"),
         dbc.Row([
             dbc.Col([
                 dbc.Card([
@@ -211,7 +236,7 @@ def create_layout(initial_filters: dict | None = None) -> html.Div:
                         style={"height": f"{ALERTS_CHART_CARD_BODY_HEIGHT}px", "overflow": "hidden"},
                     ),
                 ], className="shadow-sm mb-4", style={"height": f"{ALERTS_CHART_CARD_HEIGHT}px"}),
-            ], lg=4),
+            ], lg=6),
             dbc.Col([
                 dbc.Card([
                     dbc.CardHeader(html.H5([html.I(className="fas fa-calendar-week me-2"), t("tab_alerts_general.evolucion_temporal")], className="mb-0"), className="bg-light"),
@@ -220,16 +245,7 @@ def create_layout(initial_filters: dict | None = None) -> html.Div:
                         style={"height": f"{ALERTS_CHART_CARD_BODY_HEIGHT}px", "overflow": "hidden"},
                     ),
                 ], className="shadow-sm mb-4", style={"height": f"{ALERTS_CHART_CARD_HEIGHT}px"}),
-            ], lg=4),
-            dbc.Col([
-                dbc.Card([
-                    dbc.CardHeader(html.H5([html.I(className="fas fa-sitemap me-2"), t("tab_alerts_general.distribucion_por_sistema")], className="mb-0"), className="bg-light"),
-                    dbc.CardBody(
-                        dcc.Loading(dcc.Graph(id="alerts-system-distribution-chart", config={"displayModeBar": False}), type="circle"),
-                        style={"height": f"{ALERTS_CHART_CARD_BODY_HEIGHT}px", "overflow": "hidden"},
-                    ),
-                ], className="shadow-sm mb-4", style={"height": f"{ALERTS_CHART_CARD_HEIGHT}px"}),
-            ], lg=4),
+            ], lg=6),
         ], className="g-3"),
         html.H4([html.I(className="fas fa-database me-2"), t("tab_alerts_general.listado_de_alertas")], className="text-primary mb-3 mt-4"),
         dbc.Card([
@@ -281,12 +297,17 @@ def _format_active_filter_value(key: str, value: str) -> str:
     if key == "trigger":
         # The filter holds the raw signal code; the chip shows the same label as the treemap.
         return trigger_label(value)
+    if key == "gatillo":
+        from dashboard.components.alerts_v2_general import gatillo_label
+
+        return gatillo_label(value)
     return str(value)
 
 
 def _active_filter_chip(key: str, value: str) -> html.Span:
     """One chip for one filter value; a multi-value filter (unit) gets one chip per value."""
-    label = t_or(f"alerts_general.filter_{key}", key.title())
+    label = t_or(f"alerts_v2.filter_{key}", None) if _v2_page() and key in ("trigger", "gatillo") else None
+    label = label or t_or(f"alerts_general.filter_{key}", key.title())
     return html.Span(
         [
             html.Span(

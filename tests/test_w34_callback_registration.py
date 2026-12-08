@@ -250,6 +250,28 @@ KNOWN_DYNAMIC_IDS = {
     "telemetry-detail-groups-toggle",
     "telemetry-detail-components-toggle",
     "telemetry-signals-toggle",         # the group list's "other signals" line (render_group_and_verdict)
+    # Alertas V2 > Evidencia de telemetría: the section is rendered per alert by the detail callback (alert-detail-content).
+    "alert-v2-ev-btn-long",
+    "alert-v2-ev-btn-moment",
+    "alert-v2-ev-crit-body",
+    "alert-v2-ev-crit-subtitle",
+    "alert-v2-ev-dots",
+    "alert-v2-ev-key",
+    "alert-v2-ev-long",
+    "alert-v2-ev-long-body",
+    "alert-v2-ev-long-more-btn",
+    "alert-v2-ev-long-title",
+    "alert-v2-ev-moment",
+    "alert-v2-ev-more-body",
+    "alert-v2-ev-more-btn",
+    "alert-v2-ev-smooth",
+    "alert-v2-ev-view",
+    "alert-v2-ev-window",
+    "alert-v2-ev-window-crit",
+    "alert-v2-ev-window-long",
+    "alert-v2-tel-selector",
+    "alert-v2-tel-trend",
+    "alert-v2-tel-window",
 }
 
 

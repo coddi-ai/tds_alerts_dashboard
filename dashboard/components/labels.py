@@ -162,6 +162,24 @@ def status_label(value: Any) -> str:
     return t_or(f"status.{key}", raw)
 
 
+# Colour (a `dbc.Badge` colour name) of an oil report status, matched ignoring case:
+# Normal green, Alerta amber, Anormal red. Anything else (including "no sample") is grey.
+_OIL_STATUS_BADGE_COLORS = {
+    "normal": "success",
+    "alerta": "warning",
+    "marginal": "warning",
+    "anormal": "danger",
+    "condenatorio": "danger",
+    "critico": "danger",
+    "crítico": "danger",
+}
+
+
+def oil_status_badge_color(status: Any) -> str:
+    """The badge colour of an oil report status (``Normal`` / ``Alerta`` / ``Anormal``)."""
+    return _OIL_STATUS_BADGE_COLORS.get(str(status or "").strip().casefold(), "secondary")
+
+
 def age_text(age: timedelta) -> str:
     """"2 h", "24 h", "40 días", "3 semanas": a threshold age the way a person says it."""
     if age >= timedelta(weeks=2) and age % timedelta(weeks=1) == timedelta(0):

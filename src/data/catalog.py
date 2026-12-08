@@ -245,10 +245,14 @@ def _build_client_availability_uncached(
     # newest dated week's file: it exists once the weekly run has partitioned the client, and its
     # Timestamp column dates the feed (the newest week holds the newest alert).
     alerts_dir = root_path / "alerts" / "golden" / client_lower
-    result["alerts_consolidated"] = _probe_file(
-        client, "alerts", "alerts_consolidated",
-        (alert_store.newest_partition(alerts_dir) or alert_store.index_path(alerts_dir),),
-    )
+    alerts_candidates = (alert_store.newest_partition(alerts_dir) or alert_store.index_path(alerts_dir),)
+    from src.data.alerts_v2 import config as alerts_v2_config, store as alerts_v2_store
+
+    if alerts_v2_config.active(client_lower):
+        # Alerts V2 (config/alerts_v2.yaml): the alerts are the V2 table; its newest file dates the feed.
+        v2_files = sorted(alerts_v2_store.alert_files(client_lower, alerts_v2_store.ALERTS), key=str)
+        alerts_candidates = (v2_files[-1],) if v2_files else (alerts_v2_config.alerts_dir(client_lower) / "alerts.parquet",)
+    result["alerts_consolidated"] = _probe_file(client, "alerts", "alerts_consolidated", alerts_candidates)
     # The telemetry of each alert is read from weekly partitions beside the alerts ones
     # (src/data/telemetry_partitions.py); their index is the probe: it exists once the weekly run
     # has partitioned the client's telemetry, and its Alert_TimeStart column dates the data.
@@ -256,6 +260,14 @@ def _build_client_availability_uncached(
         client, "telemetry", "telemetry_alert_detail",
         (root_path / "alerts" / "golden" / client_lower / TELEMETRY_INDEX_FILE,),
     )
+    if alerts_v2_config.active(client_lower):
+        # Alerts V2: the telemetry behind an alert is the V2 telemetry tables, not the per-alert wide partitions.
+        telemetry_v2 = alerts_v2_config.telemetry_root(client_lower)
+        result["telemetry_alert_detail"] = _probe_partitioned(
+            client, "telemetry", "telemetry_alert_detail",
+            (telemetry_v2 / "gold" / "component_status",) if telemetry_v2 is not None else (),
+            note="Tablas de telemetría de Alertas V2 (estado de componente, resúmenes diarios, eventos, minutos).",
+        )
     file_probe("auxiliar", "data_freshness", "Data_Date_Last_Update.csv")
     file_probe("predictive", "predictive_ai", "analisis_inteligente.parquet")
 

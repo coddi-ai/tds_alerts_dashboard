@@ -776,6 +776,9 @@ class DashboardDataRepository:
         # Resolved dataset paths, per (dataset, client). Bounded by the catalogue: eleven
         # datasets times the clients this process serves.
         self._path_cache: dict[tuple[str, str], Path] = {}
+        # Alerts V2 (config/alerts_v2.yaml): the folder of a client's V2 alert set -> the client. The
+        # alerts dataset of such a client is that folder, read through the V2 loaders, not the weekly partitions.
+        self._v2_alert_clients: dict[Path, str] = {}
         # Parsed manifest status, against the generation of the file it came from.
         self._manifest_cache: Optional[tuple[tuple, dict[str, Any]]] = None
         self.timezone = timezone or DEFAULT_TIMEZONE
@@ -819,6 +822,8 @@ class DashboardDataRepository:
             return cached
 
         path = (self.data_root / spec.path_template.format(client=normalized_client)).resolve()
+        if key == "alerts":
+            path = self._alerts_v2_path(normalized_client) or path
         try:
             path.relative_to(self.data_root)
         except ValueError as exc:
@@ -826,7 +831,45 @@ class DashboardDataRepository:
         self._path_cache[(key, normalized_client)] = path
         return path
 
+    def _alerts_v2_path(self, client: str) -> Path | None:
+        """The folder of ``client``'s V2 alert set when the V2 page is released for it, else None.
+
+        The alerts dataset of a V2 client has no weekly partitions: it is the V2 alert frame, the one the
+        dashboard shows (``src/data/alerts_v2``), so the assistant and the page always count the same alerts."""
+        from src.data.alerts_v2 import config as alerts_v2_config
+
+        if not alerts_v2_config.active(client):
+            return None
+        directory = alerts_v2_config.alerts_dir(client).resolve()
+        try:
+            directory.relative_to(self.data_root)
+        except ValueError:
+            return None
+        self._v2_alert_clients[directory] = client
+        return directory
+
+    def _read_alerts_v2(self, path: Path, client: str) -> pd.DataFrame:
+        from src.data.alerts_v2 import frame as alerts_v2_frame, store as alerts_v2_store
+
+        cache_key = (str(path), hash(alerts_v2_store.alerts_signature(client)))
+        cached = self._frames.get(cache_key)
+        if cached is not None:
+            return cached.copy(deep=False)
+        try:
+            frame = alerts_v2_frame.alert_frame(client)
+        except Exception as exc:  # noqa: BLE001 - same translation as the other readers
+            logger.warning("Campbell AI no pudo leer las alertas V2 de %s", client, exc_info=True)
+            raise CampbellDataError(
+                f"Las alertas de {client} existen pero no se pudieron leer ({type(exc).__name__})."
+            ) from exc
+        self._frames.invalidate_where(lambda key: key[0] == str(path) and key != cache_key)
+        self._frames.put(cache_key, frame)
+        return frame.copy(deep=False)
+
     def _read_frame(self, path: Path) -> pd.DataFrame:
+        v2_client = self._v2_alert_clients.get(path)
+        if v2_client is not None:
+            return self._read_alerts_v2(path, v2_client)
         if path.name == telemetry_store.INDEX_FILE:
             raise CampbellDataError(
                 "alerts_detail se lee por particiones semanales (alerts_detail_rows), no como un archivo"
@@ -942,6 +985,11 @@ class DashboardDataRepository:
         if path.name == alert_store.INDEX_FILE:
             # Same for the alerts: the index has six light columns, the partitions the CSV's.
             return alert_store.schema_columns(path.parent)
+        if path.is_dir():
+            # The folder of a V2 alert set (see `_alerts_v2_path`): the columns of the V2 alert frame.
+            from src.data.alerts_v2 import frame as alerts_v2_frame
+
+            return list(alerts_v2_frame.FRAME_COLUMNS)
         suffix = path.suffix.lower()
         if suffix == ".parquet":
             import pyarrow.parquet as pq
@@ -977,6 +1025,16 @@ class DashboardDataRepository:
         so the expensive read happens when a caller actually wants the number, once per file
         version, instead of on every session opening.
         """
+        v2_client = self._v2_alert_clients.get(path)
+        if v2_client is not None:
+            from src.data.alerts_v2 import frame as alerts_v2_frame, store as alerts_v2_store
+
+            rows = int(len(alerts_v2_frame.alert_frame(v2_client))) if count_rows else None
+            return {
+                "columns": list(alerts_v2_frame.FRAME_COLUMNS), "rows": rows,
+                "size_bytes": sum(file.stat().st_size for file in alerts_v2_store.alert_files(v2_client, alerts_v2_store.ALERTS)),
+                "columns_from": "alerts_v2",
+            }
         if path.name == telemetry_store.INDEX_FILE:
             return self._probe_telemetry(path)
         if path.name == alert_store.INDEX_FILE:

@@ -15,6 +15,7 @@ from pathlib import Path
 from config.settings import get_settings
 from src.data.loaders import load_oil_classified, load_essays_mapping, _data_path
 from src.data.loaders import load_stewart_limits_four
+from src.data.oil_limits_lookup import find_component_limits
 from dashboard.components.oil_charts import (
     get_essay_limits_four,
     build_oil_time_series_grid,
@@ -156,10 +157,11 @@ def calculate_breached_essays_from_data(sample, limits, client, machine, compone
                 break
 
     # Get limits for this specific component
-    if client not in limits or machine not in limits[client] or component_normalized not in limits[client][machine]:
+    match = find_component_limits(limits, client, machine, component_normalized)
+    if not match.found:
         return []
 
-    comp_limits = limits[client][machine][component_normalized]
+    comp_limits = match.limits
 
     # Get oil hour range from sample (v2.3)
     oil_hour_range = sample.get('oilHourRange', 'UNKNOWN')
@@ -1525,10 +1527,11 @@ def create_evidence_tables(sample, limits, df):
         component_normalized = sample.get('componentNameNormalized', component)
         client = sample.get('client', '')
 
-        if not (limits and client in limits and machine in limits[client] and component_normalized in limits[client][machine]):
+        match = find_component_limits(limits, client, machine, component_normalized)
+        if not match.found:
             return html.P(t("reports_callbacks.no_hay_limites_disponibles_para_tablas"), className="text-muted")
 
-        comp_limits = limits[client][machine][component_normalized]
+        comp_limits = match.limits
 
         # Get oil hour range from sample (v2.3)
         oil_hour_range = sample.get('oilHourRange', 'UNKNOWN')

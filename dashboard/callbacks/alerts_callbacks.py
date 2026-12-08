@@ -21,8 +21,10 @@ from src.data.emin_alert_evidence import (
     oil_report_reference,
 )
 
+from src.data import alert_oil_sample
 from src.data.alert_partitions import AlertPartitionError
 from src.data import unit_filter
+from src.data.oil_limits_lookup import FAILED_CLIENT, FAILED_MACHINE, find_component_limits
 from src.data.loaders import (
     alert_index_signature,
     client_has_alert_partitions,
@@ -108,6 +110,7 @@ from dashboard.tabs.tab_alerts_detail import (
     create_oil_status_display,
     create_layout as create_detail_layout
 )
+from dashboard.components.labels import oil_status_badge_color, status_label
 from dashboard.components.source_status import render_service_data_sources
 from src.utils.logger import get_logger
 from src.utils.date_utils import format_local, to_utc_naive
@@ -203,7 +206,15 @@ def update_alerts_source_status(client):
         return None
     return render_service_data_sources(client, "monitoring-alerts")
 
-GENERAL_FILTER_KEYS = ('unit', 'week', 'system', 'trigger')
+GENERAL_FILTER_KEYS = ('unit', 'week', 'system', 'trigger', 'gatillo')
+
+
+def _v2_page(client) -> bool:
+    """Does the Alertas page show the V2 layout for ``client``? One answer for the whole page, from
+    ``config/alerts_v2.yaml`` (never a per-client switch of the page itself)."""
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    return alerts_v2_config.active(client)
 
 
 def _normalise_filters(active_filters) -> dict:
@@ -217,7 +228,7 @@ def _normalise_filters(active_filters) -> dict:
     units = list(dict.fromkeys(unit for unit in units if unit))
     if units:
         filters['unit'] = units
-    for key in ('week', 'system', 'trigger'):
+    for key in ('week', 'system', 'trigger', 'gatillo'):
         if active_filters.get(key):
             filters[key] = active_filters[key]
     return filters
@@ -241,6 +252,7 @@ def _filtered_alerts(prepared: pd.DataFrame, start_date, end_date, filters: dict
         unit=active.get('unit'),
         system=[active['system']] if 'system' in active else None,
         trigger=[active['trigger']] if 'trigger' in active else None,
+        gatillo=[active['gatillo']] if 'gatillo' in active else None,
         start_date=start_date, end_date=end_date,
     )
     return _restrict_to_week(frame, active.get('week'))
@@ -335,11 +347,23 @@ def update_general_tab(client: str, start_date: str, end_date: str, active_filte
             _filtered_alerts(prepared, start_date, end_date, filters, skip=('week',)),
             selected_week=filters.get('week'),
             week_range=(in_range['Timestamp'].min(), in_range['Timestamp'].max()),
+            # The treemap above it is the colour reference; the hover names system and count.
+            show_legend=False,
         )
-        system_chart = create_system_signal_treemap(
-            _filtered_alerts(prepared, start_date, end_date, filters, skip=('system', 'trigger')),
-            selected_system=filters.get('system'), selected_trigger=filters.get('trigger'),
-        )
+        if _v2_page(client):
+            # V2: Gatillo -> Sistema -> Subsistema -> Señal / Tipo de anomalía; a trigger cell filters by trigger.
+            from dashboard.components.alerts_v2_general import create_v2_treemap
+
+            system_chart = create_v2_treemap(
+                _filtered_alerts(prepared, start_date, end_date, filters, skip=('gatillo', 'system', 'trigger')),
+                selected_gatillo=filters.get('gatillo'), selected_system=filters.get('system'),
+                selected_trigger=filters.get('trigger'),
+            )
+        else:
+            system_chart = create_system_signal_treemap(
+                _filtered_alerts(prepared, start_date, end_date, filters, skip=('system', 'trigger')),
+                selected_system=filters.get('system'), selected_trigger=filters.get('trigger'),
+            )
 
         summary = alert_summary(filtered_df, prepared=True)  # already prepared above
         stats = create_summary_stats_display(summary['total'], summary['units'], mixed_count=summary['mixed'])
@@ -348,7 +372,12 @@ def update_general_tab(client: str, start_date: str, end_date: str, active_filte
             table = dbc.Alert(t("alerts_callbacks.no_hay_datos_con_los_filtros"), color="info")
             filter_summary = t("alerts_callbacks.no_hay_alertas_para_los_filtros")
         else:
-            table = create_alerts_report_table(filtered_df)
+            if _v2_page(client):
+                from dashboard.components.alerts_v2_general import create_v2_alerts_table
+
+                table = create_v2_alerts_table(filtered_df)
+            else:
+                table = create_alerts_report_table(filtered_df)
             latest = format_local(summary['latest'])  # W34-06: local wall-clock time
             filter_summary = t("alerts_callbacks.mostrando_alertas_de_unidades_ultima_alert", summary_total=summary['total'], summary_units=summary['units'], latest=latest)
         logger.info(f"General tab updated successfully with {summary['total']} alerts")
@@ -600,6 +629,10 @@ def render_selected_alert_summary(active_cell, table_data):
     row = _active_alert_row(active_cell, table_data)
     if row is None:
         return html.Div()
+    if row.get('v2'):
+        from dashboard.components.alerts_v2_general import v2_selected_summary
+
+        return v2_selected_summary(row, _maintenance_context_summary(row))
     return dbc.Card([
         dbc.CardHeader([
             html.I(className='fas fa-bullseye me-2'),
@@ -692,7 +725,7 @@ def clear_date_range(_):
 
 
 def _filter_alerts(alerts_df, client, units=None, sistemas=None, start_date=None,
-                   source_filter=None, keep_alert_id=None):
+                   source_filter=None, keep_alert_id=None, gatillo=None, multi=None):
     """Apply the Detalle filter panel to the alerts frame.
 
     ``source_filter`` is the "Con Tribología" / "Con Multitécnica" segmented
@@ -700,6 +733,9 @@ def _filter_alerts(alerts_df, client, units=None, sistemas=None, start_date=None
     alone. ``keep_alert_id`` is an alert that stays selectable even when the
     filters would drop it, so jumping to a specific alert from the General tab is
     not undone by the control's default.
+
+    V2 page: "Con Tribología" is gone. ``gatillo`` (``TELEMETRY`` / ``OIL``, the alert's stored
+    trigger source) and ``multi`` ('yes' / 'no' on ``alert_type = MULTI_TECHNIQUE``) take its place.
     """
     filtered_df = alerts_df.copy()
 
@@ -735,7 +771,13 @@ def _filter_alerts(alerts_df, client, units=None, sistemas=None, start_date=None
         except (ValueError, TypeError):
             logger.warning(f"Fecha desde inválida, ignorando filtro: {start_date!r}")
 
-    if source_filter in (SOURCE_FILTER_YES, SOURCE_FILTER_NO):
+    if _v2_page(client):
+        if gatillo in ('TELEMETRY', 'OIL'):
+            filtered_df = filtered_df[filtered_df['trigger_source'] == gatillo]
+        if multi in (SOURCE_FILTER_YES, SOURCE_FILTER_NO):
+            is_multi = filtered_df['alert_type'].eq('MULTI_TECHNIQUE')
+            filtered_df = filtered_df[is_multi if multi == SOURCE_FILTER_YES else ~is_multi]
+    elif source_filter in (SOURCE_FILTER_YES, SOURCE_FILTER_NO):
         wants_source = source_filter == SOURCE_FILTER_YES
         if str(client or '').lower() == 'emin':
             # EMIN filters the published multi-technique type.
@@ -772,6 +814,10 @@ def _alert_dropdown_options(alerts_df) -> list:
         return []
     sorted_df = alerts_df.sort_values('Timestamp', ascending=False).copy()
     sorted_df['_fecha_local'] = format_local(sorted_df['Timestamp'], fmt='%Y-%m-%d %H:%M')
+    if 'trigger_source' in sorted_df.columns and 'alert_date' in sorted_df.columns:
+        # V2: an oil alert has a date, not a time (its sampling day).
+        oil = sorted_df['trigger_source'].astype(str).str.upper().eq('OIL')
+        sorted_df.loc[oil, '_fecha_local'] = pd.to_datetime(sorted_df.loc[oil, 'alert_date']).dt.strftime('%Y-%m-%d')
     options = []
     for _, row in sorted_df.iterrows():
         # W34-06: local wall-clock time in the dropdown label, matching
@@ -790,10 +836,12 @@ def _alert_dropdown_options(alerts_df) -> list:
         State('detail-filter-date-from', 'date'),
         State('detail-filter-tribology', 'value'),
         State('alerts-navigation-state', 'data'),
+        State('detail-filter-gatillo', 'value'),
+        State('detail-filter-multi', 'value'),
     ]
 )
 def initialize_alert_dropdown(client: str, units=None, sistemas=None, start_date=None,
-                              source_filter=SOURCE_FILTER_DEFAULT, nav_data=None):
+                              source_filter=SOURCE_FILTER_DEFAULT, nav_data=None, gatillo=None, multi=None):
     """
     Initialize alert selector dropdown.
 
@@ -820,7 +868,8 @@ def initialize_alert_dropdown(client: str, units=None, sistemas=None, start_date
         alerts_df = load_alerts_for_scope(client, units=units, start_date=start_date)
         keep_alert_id = (nav_data or {}).get('alert_id')
         options = _alert_dropdown_options(
-            _filter_alerts(alerts_df, client, units, sistemas, start_date, source_filter, keep_alert_id)
+            _filter_alerts(alerts_df, client, units, sistemas, start_date, source_filter, keep_alert_id,
+                           gatillo=gatillo, multi=multi)
         )
         logger.info(f"Dropdown initialized with {len(options)} alerts")
         return options
@@ -1023,10 +1072,15 @@ def populate_detail_filter_options(client: str):
         Input('detail-filter-tribology', 'value'),
         Input('client-selector', 'value')
     ],
-    [State('alert-selector-dropdown', 'value')],
+    [
+        State('alert-selector-dropdown', 'value'),
+        State('detail-filter-gatillo', 'value'),
+        State('detail-filter-multi', 'value'),
+    ],
     prevent_initial_call=True
 )
-def filter_alert_dropdown_by_criteria(units, sistemas, start_date, has_tribology, client, current_value):
+def filter_alert_dropdown_by_criteria(units, sistemas, start_date, has_tribology, client, current_value,
+                                      gatillo=None, multi=None):
     """
     Filter alert dropdown based on selected detail filters.
 
@@ -1055,7 +1109,7 @@ def filter_alert_dropdown_by_criteria(units, sistemas, start_date, has_tribology
     try:
         alerts_df = load_alerts_for_scope(client, units=units, start_date=start_date)
         options = _alert_dropdown_options(
-            _filter_alerts(alerts_df, client, units, sistemas, start_date, has_tribology)
+            _filter_alerts(alerts_df, client, units, sistemas, start_date, has_tribology, gatillo=gatillo, multi=multi)
         )
         logger.info(f"Filtered alerts: {len(options)} options")
         return options
@@ -1063,6 +1117,30 @@ def filter_alert_dropdown_by_criteria(units, sistemas, start_date, has_tribology
     except Exception as e:
         logger.error(f"Error filtering alert dropdown: {e}")
         return []
+
+
+@callback(
+    Output('alert-selector-dropdown', 'options', allow_duplicate=True),
+    [
+        Input('detail-filter-gatillo', 'value'),
+        Input('detail-filter-multi', 'value'),
+    ],
+    [
+        State('detail-filter-unit', 'value'),
+        State('detail-filter-sistema', 'value'),
+        State('detail-filter-date-from', 'date'),
+        State('client-selector', 'value'),
+        State('alert-selector-dropdown', 'value'),
+    ],
+    prevent_initial_call=True,
+)
+def filter_alert_dropdown_by_v2_criteria(gatillo, multi, units, sistemas, start_date, client, current_value):
+    """V2 page: the Gatillo and Multitécnica controls narrow the same list as the other filters."""
+    if not client or not _v2_page(client):
+        raise PreventUpdate
+    return filter_alert_dropdown_by_criteria(
+        units, sistemas, start_date, 'all', client, current_value, gatillo=gatillo, multi=multi,
+    )
 
 
 def _alert_case_header(row: pd.Series) -> html.Div:
@@ -1170,6 +1248,16 @@ def update_detail_view(dropdown_value, client, nav_data):
         return dbc.Alert(t("alerts_callbacks.alerta_no_encontrada", selected_fusion_id=selected_fusion_id), color="danger")
     
     alert_row = alert_row.iloc[0]
+
+    if _v2_page(client):
+        # Alerts V2: both evidence sections, the trigger's first (dashboard/components/alerts_v2_detail.py).
+        try:
+            from dashboard.components.alerts_v2_detail import build_v2_detail
+
+            return build_v2_detail(client, alert_row)
+        except Exception as e:
+            logger.error(f"Error creating V2 detail view: {e}", exc_info=True)
+            return dbc.Alert(t("alerts_callbacks.error_al_cargar_detalles", str_e=str(e)), color="danger")
     
     try:
         # Determine which evidence sections to show
@@ -1177,15 +1265,16 @@ def update_detail_view(dropdown_value, client, nav_data):
         # Normalize trigger type comparison (case-insensitive)
         trigger_lower = str(trigger_type).lower()
         show_telemetry = 'telemetria' in trigger_lower or 'mixto' in trigger_lower
-        show_oil = 'tribologia' in trigger_lower or 'oil' in trigger_lower or 'mixto' in trigger_lower
         show_maintenance = pd.notna(alert_row.get('Semana_Resumen_Mantencion'))
         if client.lower() == 'emin':
             # Published source data owns the type; maintenance is context.
             show_telemetry = evidence_flag(alert_row.get('has_telemetry'))
-            show_oil = evidence_flag(alert_row.get('has_tribology'))
             show_maintenance = True
-        
-        logger.info(f"Trigger type: {trigger_type}, Evidence sections - Telemetry: {show_telemetry}, Oil: {show_oil}, Maintenance: {show_maintenance}")
+
+        # The oil section is shown for every alert (see create_oil_evidence_section). Showing it for
+        # context does not change the alert's sources: Fuente, the evidence chips, the filters and
+        # the counts keep reading the alert's own data.
+        logger.info(f"Trigger type: {trigger_type}, Evidence sections - Telemetry: {show_telemetry}, Oil: always, Maintenance: {show_maintenance}")
         
         # Render the alert itself first. Evidence is appended only after the
         # identity and IA analysis are available, avoiding a graph-first state.
@@ -1194,9 +1283,8 @@ def update_detail_view(dropdown_value, client, nav_data):
         if show_telemetry:
             sections.append(create_telemetry_evidence_section(alert_row, client))
         
-        # 3. Oil Evidence (conditional)
-        if show_oil:
-            sections.append(create_oil_evidence_section(alert_row, client))
+        # 3. Oil Evidence (every alert: the referenced sample, else the unit's last sample)
+        sections.append(create_oil_evidence_section(alert_row, client))
         
         # 4. Maintenance Evidence (always if available)
         if show_maintenance:
@@ -1555,210 +1643,314 @@ def _build_oil_tendencia_view(history_full, comp_limits, oil_hour_range, start_d
     ]
 
 
+# The oil section of the Vista Detallada. Shown on EVERY alert: the sample the alert references
+# (``TribologyID``) when it has one, else the unit's last sample of the alert's oil compartment as
+# of the alert date (``src/data/alert_oil_sample.py``), else the reason there is none.
+
+_OIL_BADGE_STYLE = {'fontSize': '1rem'}
+
+
+def _oil_section_heading() -> html.H4:
+    return html.H4([
+        html.I(className="fas fa-flask me-2"),
+        t("alerts_callbacks.analisis_de_aceite")
+    ], className="text-warning mb-2")
+
+
+def _oil_date_text(value) -> str:
+    return pd.Timestamp(value).strftime('%d/%m/%Y')
+
+
+def _oil_days_before_alert_text(days) -> str:
+    if days is None or days < 0:
+        return ""
+    if days == 0:
+        return t("alerts_callbacks.oil_days_before_alert_zero")
+    if days == 1:
+        return t("alerts_callbacks.oil_days_before_alert_one")
+    return t("alerts_callbacks.oil_days_before_alert_many", days=days)
+
+
+def _oil_hours_badges(oil_report: pd.Series) -> list:
+    """Oil hours and oil-hour-range badges of a sample (the same for a referenced and a last sample)."""
+    oil_meter = oil_report.get('oilMeter', None)
+    oil_meter_display = f"{oil_meter:.1f}h" if pd.notna(oil_meter) else "N/A"
+    oil_hour_range = oil_report.get('oilHourRange', 'UNKNOWN')
+    oil_hour_range_colors = {
+        'LT_1000': 'success',  # Fresh oil - green
+        'GE_1000': 'warning',  # Aged oil - orange
+        'UNKNOWN': 'secondary'  # Unknown - gray
+    }
+    oil_hour_range_labels = {
+        'LT_1000': t("alerts_callbacks.aceite_fresco_1000h"),
+        'GE_1000': t("alerts_callbacks.aceite_envejecido_1000h"),
+        'UNKNOWN': t("alerts_callbacks.edad_de_aceite_desconocida")
+    }
+    return [
+        dbc.Badge(
+            t("alerts_callbacks.horas_aceite", oil_meter_display=oil_meter_display),
+            color="dark",
+            className="me-2",
+            style=_OIL_BADGE_STYLE
+        ),
+        dbc.Badge(
+            oil_hour_range_labels.get(oil_hour_range, oil_hour_range),
+            color=oil_hour_range_colors.get(oil_hour_range, 'secondary'),
+            className="mb-3",
+            style=_OIL_BADGE_STYLE,
+            title=t("alerts_callbacks.limites_estratificados_v2_3_basados_en")
+        ),
+    ]
+
+
+def _oil_section_header(status_badge: dbc.Badge, sample_id, oil_report: pd.Series, dated_badges=()) -> dbc.Row:
+    """Heading plus the badges of the sample: status, ID, [sampling / report dates], hours, hour range."""
+    return dbc.Row([
+        dbc.Col([
+            _oil_section_heading(),
+            html.Div([
+                status_badge,
+                dbc.Badge(
+                    t("alerts_callbacks.id_muestra", tribology_id=sample_id),
+                    color="info",
+                    className="me-2",
+                    style=_OIL_BADGE_STYLE
+                ),
+                *dated_badges,
+                *_oil_hours_badges(oil_report),
+            ], className="mb-3")
+        ])
+    ])
+
+
+def _oil_no_sample_section(reason: str) -> html.Div:
+    """The section of an alert with no sample to show: a grey "Sin muestra" badge and the reason."""
+    message = {
+        alert_oil_sample.UNMAPPED: t("alerts_callbacks.oil_no_sample_unmapped"),
+        alert_oil_sample.NOT_REPORTED: t("alerts_callbacks.oil_no_sample_not_reported"),
+    }.get(reason, t("alerts_callbacks.no_hay_datos_de_tribologia_disponibles"))
+    return html.Div([
+        _oil_section_heading(),
+        html.Div(
+            dbc.Badge(t("alerts_callbacks.oil_no_sample_badge"), color="secondary", style=_OIL_BADGE_STYLE),
+            className="mb-3",
+        ),
+        dbc.Alert(message, color="secondary"),
+    ], className="mb-5")
+
+
+def oil_limits_message(match, machine, component, client) -> str:
+    """"Límites no disponibles para camion/transmision: ..." naming the step of the lookup that failed (the client,
+    the machine or the component), so a missing limit can be told from a lookup that did not match."""
+    key = {
+        FAILED_CLIENT: "alerts_callbacks.oil_limits_no_client",
+        FAILED_MACHINE: "alerts_callbacks.oil_limits_no_machine",
+    }.get(match.failed, "alerts_callbacks.oil_limits_no_component")
+    return t(key, machine=machine, component=component, client=str(client or "").upper())
+
+
+def _oil_charts(oil_classified: pd.DataFrame, oil_report: pd.Series, client: str, extend_to=None):
+    """Tendencia / Último ensayo of ``oil_report`` (its unit and compartment), or the one warning
+    that says why they cannot be drawn. Only the charts carry that warning: the sample's details
+    above them are shown either way.
+
+    ``extend_to``: the sample's own date. When that is older than the default Tendencia range
+    (the latest 12 months of the compartment's history) the range starts there instead, so the
+    sample being shown is in the chart.
+    """
+    essays_file = _data_path("oil", "essays_elements.xlsx")
+    if not essays_file.exists():
+        return dbc.Alert(t("reports_callbacks.archivo_essays_elements_xlsx_no_encontrado"), color="warning")
+
+    essays_df = load_essays_mapping(essays_file)
+
+    # Four-limit Stewart limits (LIC/LIM/LSM/LSC, data contract v2.8)
+    from src.data.loaders import load_stewart_limits_four
+    from config.settings import get_settings
+    settings = get_settings()
+    limits_file = settings.get_stewart_limits_four_path(client)
+    limits = load_stewart_limits_four(limits_file) if limits_file.exists() else None
+
+    if not limits:
+        return dbc.Alert(t("alerts_callbacks.limites_stewart_no_disponibles"), color="warning")
+
+    # Get limits for this component
+    machine = oil_report.get('machineName', '')
+    component_normalized = oil_report.get('componentNameNormalized', oil_report.get('componentName', ''))
+
+    # One lookup for every screen that reads these limits: it ignores case, accents and spaces (the client selector
+    # holds "cda", the file "CDA") and, when a limit really does not exist, names the key that failed.
+    match = find_component_limits(limits, client, machine, [component_normalized, oil_report.get('componentName', '')])
+    if not match.found:
+        return dbc.Alert(oil_limits_message(match, machine, component_normalized, client), color="warning")
+
+    comp_limits = match.limits
+
+    # Get sample's oil hour range for v2.3 stratified limits
+    sample_oil_hour_range = oil_report.get('oilHourRange', 'UNKNOWN')
+    logger.info(f"Sample oilHourRange: {sample_oil_hour_range}")
+
+    # ── Tendencia: same equipment/component history, shared grid builder ──
+    # Scoped to a date-range filter on the oil REPORT date (sampleDate),
+    # defaulting to this equipment/component's own latest 12 months of
+    # history. This filter is isolated to the Tendencia chart below - it
+    # does not affect the alerts list/table/KPIs elsewhere in Monitoring >
+    # Alertas.
+    unit_id = oil_report.get('unitId')
+    oil_component_name = oil_report.get('componentName')
+    tendencia_history_full = oil_classified[
+        (oil_classified['unitId'] == unit_id) & (oil_classified['componentName'] == oil_component_name)
+    ].copy()
+    if not tendencia_history_full.empty:
+        tendencia_history_full['sampleDate'] = pd.to_datetime(tendencia_history_full['sampleDate'])
+        tendencia_history_full = tendencia_history_full.sort_values('sampleDate')
+
+    default_end = tendencia_history_full['sampleDate'].max() if not tendencia_history_full.empty else None
+    default_start = (default_end - pd.DateOffset(months=12)) if default_end is not None else None
+    if default_start is not None and extend_to is not None and pd.notna(extend_to):
+        default_start = min(default_start, pd.Timestamp(extend_to).normalize())
+    default_start_str = default_start.strftime('%Y-%m-%d') if default_start is not None else None
+    default_end_str = default_end.strftime('%Y-%m-%d') if default_end is not None else None
+
+    tendencia_context = {
+        'client': client,
+        'unit_id': unit_id,
+        'component_name': oil_component_name,
+        'machine': machine,
+        'component_normalized': component_normalized,
+        'oil_hour_range': sample_oil_hour_range,
+    }
+
+    tendencia_view_children = _build_oil_tendencia_view(
+        tendencia_history_full, comp_limits, sample_oil_hour_range,
+        start_date=default_start_str, end_date=default_end_str,
+    )
+
+    # Radar charts + tables for the latest essay, shared with
+    # Monitoring > Oil > Details (dashboard/components/oil_charts.py::build_oil_radar_view)
+    charts_and_tables = build_oil_radar_view(oil_report, comp_limits, sample_oil_hour_range, essays_df)
+
+    return html.Div([
+        dcc.Store(id='alert-oil-tendencia-context', data=tendencia_context),
+        dcc.Tabs(
+            id='alert-oil-view-selector',
+            value='tendencia',
+            children=[
+                # pred-tab: the indicator sits under the label alone, not across
+                # the tab's share of the whole bar (see custom_tabs.css).
+                dcc.Tab(label=t("tab_reports.tendencia"), value='tendencia',
+                        className='custom-tab pred-tab',
+                        selected_className='custom-tab--selected pred-tab--selected'),
+                dcc.Tab(label=t("tab_reports.ultimo_ensayo"), value='ultimo_ensayo',
+                        className='custom-tab pred-tab',
+                        selected_className='custom-tab--selected pred-tab--selected'),
+            ],
+            className='mb-3'
+        ),
+        html.Div(id='alert-oil-tendencia-view', children=tendencia_view_children),
+        html.Div(id='alert-oil-radar-view', children=[html.Div(charts_and_tables)],
+                 style={'display': 'none'}),
+    ])
+
+
 def create_oil_evidence_section(alert_row: pd.Series, client: str) -> html.Div:
     """
     Create oil evidence section with grouped radar charts and threshold tables.
     Matches the style from monitoring>oil section.
-    
+
+    It is shown for every alert:
+
+    * An alert that references an oil sample (``TribologyID``; for EMIN the published oil report
+      number) shows that sample with its "Estado" badge. A reference that cannot be found keeps
+      its warning: no other sample is put in its place.
+    * Any other alert shows the last sample of its unit and oil compartment reported by the
+      alert's date, with an "Última muestra" badge, its dates and the days between sampling and
+      the alert; or a grey "Sin muestra" with the reason (see ``src/data/alert_oil_sample.py``).
+
+    Whichever sample is shown, a missing limits file or essay list only replaces the charts with a
+    warning; the sample's badges stay.
+
     Args:
         alert_row: Selected alert data
         client: Client identifier
-    
+
     Returns:
         HTML Div with oil evidence
     """
     logger.info("Creating oil evidence section")
-    
+
     try:
-        from pathlib import Path
-
         tribology_id = oil_report_reference(alert_row) if client.lower() == "emin" else alert_row.get('TribologyID')
-        if not alert_reference(tribology_id):
-            return html.Div([
-                dbc.Alert(t("alerts_callbacks.no_oil_reference"), color="info")
-            ])
 
-        # Load oil data only when the alert actually references a sample.
-        oil_classified = load_oil_classified(client)
-        
-        # Check if oil data is available
-        if oil_classified.empty or tribology_id is None or (isinstance(tribology_id, float) and pd.isna(tribology_id)):
-            return html.Div([
-                dbc.Alert(t("alerts_callbacks.no_hay_datos_de_tribologia_disponibles"), color="warning")
-            ])
-        
-        # Filter for this sample
-        oil_report = oil_classified[
-            oil_classified['sampleNumber'].map(alert_reference) == alert_reference(tribology_id)
-        ]
-        
-        if oil_report.empty:
-            return html.Div([
-                dbc.Alert(t("alerts_callbacks.reporte_no_encontrado_para_muestra", tribology_id=tribology_id), color="warning")
-            ])
-        
-        oil_report = oil_report.iloc[0]
-        
-        # Load essays_elements mapping
-        essays_file = _data_path("oil", "essays_elements.xlsx")
-        if not essays_file.exists():
-            return html.Div([
-                dbc.Alert(t("reports_callbacks.archivo_essays_elements_xlsx_no_encontrado"), color="warning")
-            ])
-        
-        essays_df = load_essays_mapping(essays_file)
-
-        # Load four-limit Stewart limits (LIC/LIM/LSM/LSC, data contract v2.8)
-        from src.data.loaders import load_stewart_limits_four
-        from config.settings import get_settings
-        settings = get_settings()
-        limits_file = settings.get_stewart_limits_four_path(client)
-        limits = load_stewart_limits_four(limits_file) if limits_file.exists() else None
-
-        if not limits:
-            return html.Div([
-                dbc.Alert(t("alerts_callbacks.limites_stewart_no_disponibles"), color="warning")
-            ])
-
-        # Get limits for this component
-        machine = oil_report.get('machineName', '')
-        component_normalized = oil_report.get('componentNameNormalized', oil_report.get('componentName', ''))
-
-        if client not in limits or machine not in limits[client] or component_normalized not in limits[client][machine]:
-            return html.Div([
-                dbc.Alert(t("alerts_callbacks.limites_no_disponibles_para", machine=machine, component_normalized=component_normalized), color="warning")
-            ])
-
-        comp_limits = limits[client][machine][component_normalized]
-
-        # Get sample's oil hour range for v2.3 stratified limits
-        sample_oil_hour_range = oil_report.get('oilHourRange', 'UNKNOWN')
-        logger.info(f"Sample oilHourRange: {sample_oil_hour_range}")
-
-        # ── Tendencia: same equipment/component history, shared grid builder ──
-        # Scoped to a date-range filter on the oil REPORT date (sampleDate),
-        # defaulting to this equipment/component's own latest 12 months of
-        # history. This filter is isolated to the Tendencia chart below - it
-        # does not affect the alerts list/table/KPIs elsewhere in Monitoring >
-        # Alertas.
-        unit_id = oil_report.get('unitId')
-        oil_component_name = oil_report.get('componentName')
-        tendencia_history_full = oil_classified[
-            (oil_classified['unitId'] == unit_id) & (oil_classified['componentName'] == oil_component_name)
-        ].copy()
-        if not tendencia_history_full.empty:
-            tendencia_history_full['sampleDate'] = pd.to_datetime(tendencia_history_full['sampleDate'])
-            tendencia_history_full = tendencia_history_full.sort_values('sampleDate')
-
-        default_end = tendencia_history_full['sampleDate'].max() if not tendencia_history_full.empty else None
-        default_start = (default_end - pd.DateOffset(months=12)) if default_end is not None else None
-        default_start_str = default_start.strftime('%Y-%m-%d') if default_start is not None else None
-        default_end_str = default_end.strftime('%Y-%m-%d') if default_end is not None else None
-
-        tendencia_context = {
-            'client': client,
-            'unit_id': unit_id,
-            'component_name': oil_component_name,
-            'machine': machine,
-            'component_normalized': component_normalized,
-            'oil_hour_range': sample_oil_hour_range,
-        }
-
-        tendencia_view_children = _build_oil_tendencia_view(
-            tendencia_history_full, comp_limits, sample_oil_hour_range,
-            start_date=default_start_str, end_date=default_end_str,
-        )
-
-        # Radar charts + tables for the latest essay, shared with
-        # Monitoring > Oil > Details (dashboard/components/oil_charts.py::build_oil_radar_view)
-        charts_and_tables = build_oil_radar_view(oil_report, comp_limits, sample_oil_hour_range, essays_df)
-
-        # Build final section
-        report_status = oil_report.get('report_status', 'N/A')
-        status_colors = {
-            'Normal': 'success',
-            'Marginal': 'warning',
-            'Condenatorio': 'danger',
-            'Critico': 'danger',
-            'Anormal': 'danger'
-        }
-        status_color = status_colors.get(report_status, 'secondary')
-        
-        # Get oil meter and oil hour range for display
-        oil_meter = oil_report.get('oilMeter', None)
-        oil_meter_display = f"{oil_meter:.1f}h" if pd.notna(oil_meter) else "N/A"
-        
-        # Oil hour range badge color and text
-        oil_hour_range_colors = {
-            'LT_1000': 'success',  # Fresh oil - green
-            'GE_1000': 'warning',  # Aged oil - orange
-            'UNKNOWN': 'secondary'  # Unknown - gray
-        }
-        oil_hour_range_labels = {
-            'LT_1000': t("alerts_callbacks.aceite_fresco_1000h"),
-            'GE_1000': t("alerts_callbacks.aceite_envejecido_1000h"),
-            'UNKNOWN': t("alerts_callbacks.edad_de_aceite_desconocida")
-        }
-        oil_hour_color = oil_hour_range_colors.get(sample_oil_hour_range, 'secondary')
-        oil_hour_label = oil_hour_range_labels.get(sample_oil_hour_range, sample_oil_hour_range)
-        
-        return html.Div([
-            dbc.Row([
-                dbc.Col([
-                    html.H4([
-                        html.I(className="fas fa-flask me-2"),
-                        t("alerts_callbacks.analisis_de_aceite")
-                    ], className="text-warning mb-2"),
-                    html.Div([
-                        dbc.Badge(
-                            t("alerts_callbacks.estado", report_status=report_status),
-                            color=status_color,
-                            className="me-2",
-                            style={'fontSize': '1rem'}
-                        ),
-                        dbc.Badge(
-                            t("alerts_callbacks.id_muestra", tribology_id=tribology_id),
-                            color="info",
-                            className="me-2",
-                            style={'fontSize': '1rem'}
-                        ),
-                        dbc.Badge(
-                            t("alerts_callbacks.horas_aceite", oil_meter_display=oil_meter_display),
-                            color="dark",
-                            className="me-2",
-                            style={'fontSize': '1rem'}
-                        ),
-                        dbc.Badge(
-                            oil_hour_label,
-                            color=oil_hour_color,
-                            className="mb-3",
-                            style={'fontSize': '1rem'},
-                            title=t("alerts_callbacks.limites_estratificados_v2_3_basados_en")
-                        )
-                    ], className="mb-3")
+        if alert_reference(tribology_id):
+            # The alert's own sample, as always.
+            oil_classified = load_oil_classified(client)
+            if oil_classified.empty:
+                return html.Div([
+                    dbc.Alert(t("alerts_callbacks.no_hay_datos_de_tribologia_disponibles"), color="warning")
                 ])
-            ]),
-            dcc.Store(id='alert-oil-tendencia-context', data=tendencia_context),
-            dcc.Tabs(
-                id='alert-oil-view-selector',
-                value='tendencia',
-                children=[
-                    # pred-tab: the indicator sits under the label alone, not across
-                    # the tab's share of the whole bar (see custom_tabs.css).
-                    dcc.Tab(label=t("tab_reports.tendencia"), value='tendencia',
-                            className='custom-tab pred-tab',
-                            selected_className='custom-tab--selected pred-tab--selected'),
-                    dcc.Tab(label=t("tab_reports.ultimo_ensayo"), value='ultimo_ensayo',
-                            className='custom-tab pred-tab',
-                            selected_className='custom-tab--selected pred-tab--selected'),
-                ],
-                className='mb-3'
-            ),
-            html.Div(id='alert-oil-tendencia-view', children=tendencia_view_children),
-            html.Div(id='alert-oil-radar-view', children=[html.Div(charts_and_tables)],
-                     style={'display': 'none'}),
+            oil_report = oil_classified[
+                oil_classified['sampleNumber'].map(alert_reference) == alert_reference(tribology_id)
+            ]
+            if oil_report.empty:
+                return html.Div([
+                    dbc.Alert(t("alerts_callbacks.reporte_no_encontrado_para_muestra", tribology_id=tribology_id), color="warning")
+                ])
+            oil_report = oil_report.iloc[0]
+            report_status = oil_report.get('report_status', 'N/A')
+            status_badge = dbc.Badge(
+                t("alerts_callbacks.estado", report_status=status_label(report_status)),
+                color=oil_status_badge_color(report_status),
+                className="me-2",
+                style=_OIL_BADGE_STYLE
+            )
+            header = _oil_section_header(status_badge, tribology_id, oil_report)
+            extend_to = None
+        else:
+            # No reference: the unit's last sample of the alert's compartment, as of the alert date.
+            # A component without a compartment needs no oil data to be told so.
+            if alert_oil_sample.oil_compartment(client, alert_row.get('sistema'), alert_row.get('componente')) is None:
+                return _oil_no_sample_section(alert_oil_sample.UNMAPPED)
+            oil_classified = load_oil_classified(client)
+            alert_date = alert_oil_sample.alert_local_date(alert_row.get('Timestamp'))
+            lookup = alert_oil_sample.last_oil_sample(
+                oil_classified, client, alert_row.get('UnitId'), alert_row.get('sistema'),
+                alert_row.get('componente'), alert_date,
+            )
+            if lookup.sample is None:
+                return _oil_no_sample_section(lookup.reason)
+            oil_report = lookup.sample
+            report_status = oil_report.get('report_status', 'N/A')
+            status_badge = dbc.Badge(
+                t("alerts_callbacks.oil_last_sample_status", status=status_label(report_status)),
+                color=oil_status_badge_color(report_status),
+                className="me-2",
+                style=_OIL_BADGE_STYLE
+            )
+            days = alert_oil_sample.days_before_alert(oil_report.get('sampleDate'), alert_date)
+            when = _oil_days_before_alert_text(days)
+            sampled = _oil_date_text(oil_report.get('sampleDate')) if pd.notna(oil_report.get('sampleDate')) else "-"
+            reported = _oil_date_text(oil_report.get('reportDate')) if pd.notna(oil_report.get('reportDate')) else "-"
+            dated_badges = [
+                dbc.Badge(
+                    t("alerts_callbacks.oil_sample_date_chip", date=sampled) + (f" · {when}" if when else ""),
+                    color="light", text_color="dark", className="me-2 border", style=_OIL_BADGE_STYLE,
+                ),
+                dbc.Badge(
+                    t("alerts_callbacks.oil_report_date_chip", date=reported),
+                    color="light", text_color="dark", className="me-2 border", style=_OIL_BADGE_STYLE,
+                ),
+            ]
+            header = _oil_section_header(
+                status_badge, alert_reference(oil_report.get('sampleNumber')), oil_report, dated_badges,
+            )
+            extend_to = oil_report.get('sampleDate')
+
+        return html.Div([
+            header,
+            _oil_charts(oil_classified, oil_report, client, extend_to=extend_to),
         ], className="mb-5")
-    
+
     except Exception as e:
         logger.error(f"Error creating oil evidence: {e}")
         import traceback
@@ -1813,7 +2005,7 @@ def update_oil_tendencia_range(start_date, end_date, context):
     settings = get_settings()
     limits_file = settings.get_stewart_limits_four_path(client)
     limits = load_stewart_limits_four(limits_file) if limits_file.exists() else {}
-    comp_limits = limits.get(client, {}).get(context['machine'], {}).get(context['component_normalized'], {})
+    comp_limits = find_component_limits(limits, client, context['machine'], context['component_normalized']).limits
 
     return _build_oil_tendencia_view(
         history_full, comp_limits, context['oil_hour_range'],

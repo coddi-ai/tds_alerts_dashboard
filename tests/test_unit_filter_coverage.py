@@ -34,6 +34,7 @@ LOADERS_WITHOUT_DECORATOR = {
     "load_telemetry_limits": "signal limits per model, no units",
     "load_telemetry_baselines": "signal baselines per model, no units",
     "load_maintenance_fleet_intervention_daily": "query 9 is a fleet aggregate: rebuilt from query 7 inside its body",
+    "load_oil_classified_unscoped": "oil rows for values derived once and cached for every viewer (the Alerts V2 frame names an oil alert's compartment); anything shown to a person goes through load_oil_classified (scoped)",
 }
 
 # Files that read data without going through src/data/loaders.py, and why each needs no narrowing of its own.
@@ -47,6 +48,8 @@ DIRECT_READERS = {
     "src/campbell_ai/oil_limits.py": "oil limits, no units",
     "src/data/alert_partition_builder.py": "pipeline (partitioner): never filtered",
     "src/data/alert_partitions.py": "partition reader, used through src/data/loaders.py",
+    "src/data/alerts_v2/store.py": "Alerts V2 tables: the views reach them through the scoped loaders (alerts_v2/readers.py via src/data/loaders.py), the assistant through DashboardDataRepository.load; one alert's evidence is read only after that alert was served",
+    "src/data/alerts_v2/telemetry.py": "Alerts V2 telemetry of ONE unit (minute signals, events, status), asked for by the alert detail after the scoped loaders served the alert itself",
     "src/data/erp_warning_store.py": "read_visible / read_warnings / find_by_id narrow; read stays whole for writes",
     "src/data/fast_io.py": "generic reader",
     "src/data/fleet_status.py": "load_fleet_status narrows; the build is a pipeline",
