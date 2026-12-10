@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import threading
 from datetime import date
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Hashable, Optional
 
 from src.utils.logger import get_logger
 
@@ -27,7 +27,7 @@ from . import config
 logger = get_logger(__name__)
 
 _LOCK = threading.Lock()
-_DONE: Dict[date, bool] = {}  # scheduled date -> did the sync succeed
+_DONE: Dict[Hashable, bool] = {}  # scheduled date (or the caller's own key) -> did the sync succeed
 
 
 def sync_enabled() -> bool:
@@ -42,17 +42,22 @@ def _s3_sync() -> None:
     s3_sync()
 
 
-def sync_before_send(scheduled_date: date, runner: Optional[Callable[[], None]] = None) -> bool:
+def sync_before_send(
+    scheduled_date: date, runner: Optional[Callable[[], None]] = None, key: Optional[Hashable] = None
+) -> bool:
     """Run the data sync once for `scheduled_date`. Returns True when it ran and succeeded.
 
-    Never raises. `runner` replaces the real sync (tests).
+    Never raises. `runner` replaces the real sync (tests). `key` makes the "once" finer than a date: the
+    several checks of one day that must each see fresh data (the high-severity alert check, four a day)
+    pass `(date, slot)`; the daily summaries leave it out and keep one sync per date.
     """
     if not sync_enabled():
         logger.info("mailing: data sync before send is disabled")
         return False
     with _LOCK:
-        if scheduled_date in _DONE:
-            return _DONE[scheduled_date]
+        marker = scheduled_date if key is None else key
+        if marker in _DONE:
+            return _DONE[marker]
         logger.info("mailing: syncing data before the scheduled send (date=%s)", scheduled_date)
         try:
             (runner or _s3_sync)()
@@ -66,7 +71,7 @@ def sync_before_send(scheduled_date: date, runner: Optional[Callable[[], None]] 
                 type(exc).__name__,
             )
             logger.debug("mailing: data sync failure detail", exc_info=True)
-        _DONE[scheduled_date] = ok
-        for old in [d for d in _DONE if (scheduled_date - d).days > 2]:
+        _DONE[marker] = ok
+        for old in [d for d in _DONE if (scheduled_date - (d[0] if isinstance(d, tuple) else d)).days > 2]:
             del _DONE[old]  # do not grow forever
         return ok

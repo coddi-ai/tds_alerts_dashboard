@@ -29,8 +29,10 @@ def _marker_path(client: str, scheduled_date: date, kind: str = KIND_SCHEDULED) 
     return config.get_state_dir() / f"{kind}_{client}_{scheduled_date.isoformat()}.json"
 
 
-def claim(client: str, scheduled_date: date, kind: str = KIND_SCHEDULED) -> bool:
-    """Atomically take ownership of a scheduled run. True for exactly one caller."""
+def claim(client: str, scheduled_date: date, kind: str = KIND_SCHEDULED, initial_status: str = "sending") -> bool:
+    """Atomically take ownership of a scheduled run. True for exactly one caller.
+
+    `initial_status` is what the marker says until `finish` records the outcome."""
     path = _marker_path(client, scheduled_date, kind)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -44,7 +46,7 @@ def claim(client: str, scheduled_date: date, kind: str = KIND_SCHEDULED) -> bool
                 "scheduled_date": scheduled_date.isoformat(),
                 "claimed_at": datetime.now(timezone.utc).isoformat(),
                 "pid": os.getpid(),
-                "status": "sending",
+                "status": initial_status,
             },
             handle,
         )

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="x-apple-disable-message-reformatting">
+<title>{{ subject }}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;">
+{#- Email-safe: tables + inline CSS only (no flex/grid/SVG/JS/external assets). One column at most 640 px wide; on a
+    phone the same table is simply the full width (width:100%), so nothing scrolls sideways. Every value is escaped by
+    Jinja's autoescape; the only markup that is not is `diagnosis` and `footer`, which the code builds from escaped parts. -#}
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#f1f5f9;">{{ preview }}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f1f5f9" style="background-color:#f1f5f9;">
+<tr><td align="center" style="padding:16px 8px;">
+
+<table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:640px;background-color:#ffffff;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
+
+  <!-- Header band -->
+  <tr><td bgcolor="#0f172a" style="background-color:#0f172a;padding:24px 24px 22px 24px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:12px;line-height:16px;font-weight:bold;letter-spacing:1px;color:#cbd5e1;">{{ header_label }}</div>
+    <h1 style="margin:8px 0 6px 0;font-size:24px;line-height:30px;font-weight:bold;color:#ffffff;">{{ headline }}</h1>
+    <div style="font-size:14px;line-height:20px;color:#e2e8f0;">{{ subtitle }}</div>
+  </td></tr>
+
+  <!-- Intro -->
+  <tr><td style="padding:20px 24px 8px 24px;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:22px;color:#0f172a;">{{ intro }}</td></tr>
+
+  <!-- Summary rows -->
+  <tr><td style="padding:8px 24px 8px 24px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid #e2e8f0;">
+      {%- for row in rows %}
+      <tr>
+        <td width="112" valign="top" style="width:112px;padding:11px 12px 11px 0;border-bottom:1px solid #e2e8f0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:20px;font-weight:bold;color:#475569;">{{ row.label }}</td>
+        <td valign="top" style="padding:11px 0;border-bottom:1px solid #e2e8f0;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:20px;color:#0f172a;">
+          {%- if row.chip %}<span style="display:inline-block;padding:2px 12px;background-color:{{ row.chip }};color:#ffffff;font-size:13px;line-height:20px;font-weight:bold;border-radius:10px;">{{ row.value }}</span>
+          {%- elif row.dot %}<span style="color:{{ row.dot }};font-size:18px;line-height:20px;vertical-align:middle;">&#9679;</span>&nbsp;{{ row.value }}
+          {%- else %}{{ row.value }}{% endif -%}
+        </td>
+      </tr>
+      {%- endfor %}
+    </table>
+  </td></tr>
+
+  <!-- Diagnóstico -->
+  <tr><td style="padding:16px 24px 8px 24px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f8fafc" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-left:4px solid #0f172a;">
+      <tr><td style="padding:14px 16px;font-family:Arial,Helvetica,sans-serif;">
+        <div style="font-size:14px;line-height:20px;font-weight:bold;color:#0f172a;">{{ diagnosis_title }}</div>
+        <div style="margin-top:6px;font-size:15px;line-height:22px;color:#0f172a;">{{ diagnosis }}</div>
+        {%- if ai_note %}
+        <div style="margin-top:8px;font-size:12px;line-height:18px;color:#475569;">{{ ai_note }}</div>
+        {%- endif %}
+      </td></tr>
+    </table>
+  </td></tr>
+
+  {%- if button_url %}
+
+  <!-- Button -->
+  <tr><td align="left" style="padding:16px 24px 8px 24px;">
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;"><tr>
+      <td align="center" bgcolor="#1d4ed8" style="background-color:#1d4ed8;border-radius:6px;">
+        <a href="{{ button_url }}" target="_blank" style="display:block;padding:15px 24px;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:20px;font-weight:bold;color:#ffffff;text-decoration:none;">{{ button_label }}</a>
+      </td>
+    </tr></table>
+  </td></tr>
+  {%- endif %}
+
+  <!-- Footer -->
+  <tr><td style="padding:20px 24px 24px 24px;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#475569;">{{ footer }}</td></tr>
+
+</table>
+
+</td></tr>
+</table>
+</body>
+</html>

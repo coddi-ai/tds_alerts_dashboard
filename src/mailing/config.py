@@ -106,12 +106,12 @@ MAILING_REQUIRE_ALERTS: frozenset = frozenset({"capstone"})
 SCHEDULED_TECHNICAL_ONLY_CLIENTS = frozenset({"emin"})
 
 # ---------------------------------------------------------------------------
-# One e-mail per high-severity alert (documentation/mailling/05_high_severity_alert_email.md)
+# One e-mail per high-severity alert (requirement of 2026-12-09, "EMIN: one e-mail per high-severity alert")
 # ---------------------------------------------------------------------------
 
-# The clients that get ONE e-mail per alert whose `Severidad` is Alta. A client that is not listed gets nothing:
+# The clients that get ONE e-mail per alert whose `severity` is `high`. A client that is not listed gets nothing:
 # the feature is OFF by default, and turning it on for another client is adding its key here (no code change), as
-# long as that client's consolidated_alerts.csv has the `Severidad` column. The recipients are the ones of the
+# long as that client's consolidated_alerts.csv has the `severity` column. The recipients are the ones of the
 # client's weekly summary (`recipients.scheduled_emails`), so they follow `SCHEDULED_TECHNICAL_ONLY_CLIENTS` too.
 HIGH_SEVERITY_ALERT_CLIENTS: frozenset = frozenset({"emin"})
 
@@ -121,8 +121,8 @@ HIGH_SEVERITY_CHECK_OFFSET_MINUTES = 30
 
 # The published column and the value that triggers an e-mail. The value is compared ignoring case, accents and
 # surrounding spaces; any other value (or an empty one) never triggers one.
-HIGH_SEVERITY_COLUMN = "Severidad"
-HIGH_SEVERITY_VALUE = "alta"
+HIGH_SEVERITY_COLUMN = "severity"
+HIGH_SEVERITY_VALUE = "high"
 
 # Support contact printed in the footer of the e-mail (a `mailto:` link).
 HIGH_SEVERITY_SUPPORT_EMAIL = "tds@coddi.ai"
