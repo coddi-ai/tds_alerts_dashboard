@@ -5,6 +5,10 @@ One daemon thread wakes every `poll_seconds`, asks which clients are due *right 
 Chilean local time* and runs them. Nothing here decides who sends: the persisted marker in
 `state.claim` does, so several workers (or a restart around the scheduled time) cannot double-send.
 
+It also starts the two weekly fleet-history e-mails (`fleet_history_job.due_checks`: Problemas críticos on Mondays 08:00,
+Evolución on Thursdays 18:00, for every client that has them on); their record is `fleet_history_store`, one file per mail,
+client and date.
+
 It also starts the high-severity alert checks (`high_severity_alert.due_checks`: one per partitioner slot, 30 minutes
 after it, for every client that has the feature on). They are a separate kind of work with their own marker per
 `(client, date, slot)`; `tick` (the summaries) is unchanged and `tick_high_severity` is the same idea for them.
@@ -20,7 +24,7 @@ from typing import Callable, Optional, Set, Tuple
 
 from src.utils.logger import get_logger
 
-from . import config, high_severity_alert, periods, service
+from . import config, fleet_history_job, high_severity_alert, periods, service
 
 logger = get_logger(__name__)
 
@@ -32,6 +36,7 @@ class MailingScheduler:
         runner: Callable[[str, date], str] = None,
         clock: Callable[[], datetime] = periods.now_local,
         severity_runner: Optional[Callable[[str, date, day_time], object]] = None,
+        fleet_runner: Optional[Callable[[str, str, date], object]] = None,
     ):
         self.poll_seconds = poll_seconds
         self._runner = runner or (lambda client, day: service.run_scheduled(client, day))
@@ -41,7 +46,9 @@ class MailingScheduler:
         self._severity_runner = severity_runner or (
             lambda client, day, slot: high_severity_alert.run_check(client, day, slot)
         )
+        self._fleet_runner = fleet_runner or (lambda client, kind, day: fleet_history_job.run_check(client, kind, day))
         self._handled: Set[Tuple[str, date]] = set()
+        self._fleet_handled: Set[Tuple[str, str, date]] = set()
         self._severity_handled: Set[Tuple[str, date, day_time]] = set()
         self._workers: list = []
 
@@ -90,6 +97,34 @@ class MailingScheduler:
         self._severity_handled = {k for k in self._severity_handled if (now.date() - k[1]).days <= 2}
         return started
 
+    def tick_fleet_history(self, now: Optional[datetime] = None) -> list:
+        """Start the fleet-history mail of every `(client, kind, date)` due at `now`. Returns what it started.
+
+        Which worker sends a slot is decided by the persisted record (`fleet_history_store.claim`); this set only keeps this
+        process from starting the same slot on every poll inside the grace window.
+        """
+        now = now or self._clock()
+        started = []
+        for client, kind, day in fleet_history_job.due_checks(now):
+            if (client, kind, day) in self._fleet_handled:
+                continue
+            self._fleet_handled.add((client, kind, day))
+            worker = threading.Thread(
+                target=self._run_fleet, args=(client, kind, day), name=f"fleet-history-{client}-{kind}", daemon=True
+            )
+            self._workers.append(worker)
+            worker.start()
+            started.append((client, kind, day))
+        self._workers = [w for w in self._workers if w.is_alive()]
+        self._fleet_handled = {k for k in self._fleet_handled if (now.date() - k[2]).days <= 2}
+        return started
+
+    def _run_fleet(self, client: str, kind: str, day: date) -> None:
+        try:
+            self._fleet_runner(client, kind, day)
+        except Exception:  # noqa: BLE001
+            logger.exception("mailing: fleet-history mail crashed (client=%s mail=%s date=%s)", client, kind, day)
+
     def _run_severity(self, client: str, day: date, slot: day_time) -> None:
         try:
             self._severity_runner(client, day, slot)
@@ -113,6 +148,10 @@ class MailingScheduler:
                 self.tick_high_severity()
             except Exception:  # noqa: BLE001 - one kind of work failing must not stop the other
                 logger.exception("mailing: high-severity scheduler tick failed")
+            try:
+                self.tick_fleet_history()
+            except Exception:  # noqa: BLE001
+                logger.exception("mailing: fleet-history scheduler tick failed")
             self._stop.wait(self.poll_seconds)
 
     def start(self) -> "MailingScheduler":
@@ -122,8 +161,9 @@ class MailingScheduler:
         self._thread = threading.Thread(target=self._loop, name="mailing-scheduler", daemon=True)
         self._thread.start()
         logger.info(
-            "mailing scheduler started (tz=%s, clients=%s, high-severity alert e-mails for %s)",
+            "mailing scheduler started (tz=%s, clients=%s, high-severity alert e-mails for %s, fleet-history e-mails for %s)",
             config.MAILING_TIMEZONE, sorted(config.MAILING_SCHEDULES), sorted(config.HIGH_SEVERITY_ALERT_CLIENTS) or "nobody",
+            sorted(config.FLEET_HISTORY_CLIENTS) or "nobody",
         )
         return self
 

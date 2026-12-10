@@ -41,6 +41,21 @@ def _custom_fields() -> html.Div:
     """
     return html.Div(
         [
+            # Which e-mail a preview and a manual send build. Only shown for a client with the two fleet-history
+            # e-mails on (`toggle_report_kind`); the weekly summary stays the default.
+            html.Div(
+                [
+                    html.Label(t("mailing.report_kind.label"), htmlFor="mailing-report-kind", className="mailing-detail-label"),
+                    dcc.Dropdown(
+                        id="mailing-report-kind", value="alert_summary", clearable=False, searchable=False,
+                        options=[{"label": t("mailing.report_kind.alert_summary"), "value": "alert_summary"},
+                                 {"label": t("mailing.report_kind.fleet_critical"), "value": "fleet_critical"},
+                                 {"label": t("mailing.report_kind.fleet_evolution"), "value": "fleet_evolution"}],
+                    ),
+                    html.P(t("mailing.report_kind.fleet_note"), className="mailing-defaults-note"),
+                ],
+                id="mailing-report-kind-wrap", className="mailing-field", style={"display": "none"},
+            ),
             html.Div(
                 [
                     html.Label(t("mailing.detail.subject"), htmlFor="mailing-subject-input",

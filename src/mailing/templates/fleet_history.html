@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="x-apple-disable-message-reformatting">
+<title>{{ subject }}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;">
+{#- Email-safe: tables + inline CSS only. One column at most 640 px wide; on a phone the same table is the full width
+    (width:100%), so nothing scrolls sideways. Every value is escaped by Jinja's autoescape; the only markup that is not is
+    `footer`, which the code builds from escaped parts, and `chart`, the scatter, which `fleet_scatter_html` builds from escaped parts. -#}
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#f1f5f9;">{{ preview }}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f1f5f9" style="background-color:#f1f5f9;">
+<tr><td align="center" style="padding:16px 8px;">
+
+<table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:640px;background-color:#ffffff;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
+
+  <!-- Header band -->
+  <tr><td bgcolor="#0f172a" style="background-color:#0f172a;padding:24px 20px 22px 20px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:12px;line-height:16px;font-weight:bold;letter-spacing:1px;color:#cbd5e1;">{{ header_label }}</div>
+    <h1 style="margin:8px 0 6px 0;font-size:24px;line-height:30px;font-weight:bold;color:#ffffff;">{{ headline }}</h1>
+    <div style="font-size:14px;line-height:20px;color:#e2e8f0;">{{ subtitle }}</div>
+  </td></tr>
+
+  <!-- Intro -->
+  <tr><td style="padding:20px 20px 8px 20px;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:22px;color:#0f172a;">{{ intro }}</td></tr>
+
+  <!-- Counts -->
+  <tr><td style="padding:12px 20px 4px 20px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:16px;line-height:22px;font-weight:bold;color:#0f172a;padding-bottom:8px;">{{ counts_title }}</div>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;table-layout:fixed;">
+      <tr>
+        {%- for tile in counts %}
+        <td width="25%" valign="top" style="width:25%;padding:0 3px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{{ tile.bg }}" style="width:100%;background-color:{{ tile.bg }};border:1px solid {{ tile.border }};border-radius:6px;">
+            <tr><td align="center" style="padding:10px 2px 8px 2px;font-family:Arial,Helvetica,sans-serif;">
+              <div style="font-size:26px;line-height:30px;font-weight:bold;color:{{ tile.text }};">{{ tile.value }}</div>
+              <div style="font-size:12px;line-height:16px;font-weight:bold;color:{{ tile.text }};">{{ tile.label }}</div>
+            </td></tr>
+          </table>
+        </td>
+        {%- endfor %}
+      </tr>
+    </table>
+    {%- for line in notes %}
+    <div style="padding-top:8px;font-size:13px;line-height:19px;color:#475569;">{{ line }}</div>
+    {%- endfor %}
+  </td></tr>
+
+  <!-- Scatter -->
+  <tr><td style="padding:16px 20px 4px 20px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:16px;line-height:22px;font-weight:bold;color:#0f172a;padding-bottom:8px;">{{ position_title }}</div>
+    {{ chart }}
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:8px;">
+      {%- for item in legend %}
+      <tr><td style="padding:2px 0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:18px;color:#334155;">
+        <span style="display:inline-block;width:14px;height:14px;line-height:14px;vertical-align:middle;{{ item.style }}">{{ item.mark }}</span>&nbsp;{{ item.text }}
+      </td></tr>
+      {%- endfor %}
+    </table>
+    <div style="padding-top:8px;font-size:13px;line-height:19px;color:#475569;">{{ caption }}</div>
+  </td></tr>
+
+  <!-- Table -->
+  <tr><td style="padding:16px 20px 8px 20px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:16px;line-height:22px;font-weight:bold;color:#0f172a;padding-bottom:8px;">{{ table_title }}</div>
+    {%- if rows %}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-top:1px solid #cbd5e1;">
+      <tr>
+        {%- for head in columns %}
+        <td valign="bottom" style="padding:8px 4px;border-bottom:1px solid #cbd5e1;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:16px;font-weight:bold;color:#475569;">{{ head }}</td>
+        {%- endfor %}
+      </tr>
+      {%- for row in rows %}
+      <tr>
+        {%- for cell in row %}
+        <td valign="top" style="padding:9px 4px;border-bottom:1px solid #e2e8f0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:19px;color:#0f172a;">
+          {%- for part in cell %}
+          {%- if part.chip %}<div style="padding:1px 0;"><span style="display:inline-block;padding:1px 8px;background-color:{{ part.chip.bg }};border:1px solid {{ part.chip.border }};color:{{ part.chip.text }};font-size:12px;line-height:18px;font-weight:bold;border-radius:9px;">{{ part.text }}</span></div>
+          {%- else %}<div style="{% if part.bold %}font-weight:bold;{% endif %}{% if part.nowrap %}white-space:nowrap;{% endif %}">{{ part.text }}</div>{% endif -%}
+          {%- endfor %}
+        </td>
+        {%- endfor %}
+      </tr>
+      {%- endfor %}
+    </table>
+    {%- else %}
+    <div style="font-size:15px;line-height:22px;color:#0f172a;">{{ empty_table }}</div>
+    {%- endif %}
+  </td></tr>
+
+  {%- if button_url %}
+
+  <!-- Button -->
+  <tr><td align="left" style="padding:16px 20px 8px 20px;">
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;"><tr>
+      <td align="center" bgcolor="#1d4ed8" style="background-color:#1d4ed8;border-radius:6px;">
+        <a href="{{ button_url }}" target="_blank" style="display:block;padding:15px 24px;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:20px;font-weight:bold;color:#ffffff;text-decoration:none;">{{ button_label }}</a>
+      </td>
+    </tr></table>
+  </td></tr>
+  {%- endif %}
+
+  <!-- Footer -->
+  <tr><td style="padding:20px 20px 24px 20px;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#475569;">{{ footer }}</td></tr>
+
+</table>
+
+</td></tr>
+</table>
+</body>
+</html>

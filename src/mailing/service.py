@@ -282,6 +282,83 @@ def send_manual(
         lock.release()
 
 
+# --- fleet-history e-mails (Problemas críticos / Evolución): same entry point, same permissions --------------
+
+FLEET_KINDS = ("fleet_critical", "fleet_evolution")
+
+
+def _fleet_prepared(kind: str, client: str, now: Optional[datetime]):
+    """The fleet-history e-mail with the SAME data rules as the scheduled one (gate, reference and baseline days).
+
+    A rule that stops it raises MailingError whose message is the reason, so the admin screen shows why nothing was sent.
+    """
+    from . import fleet_history_job
+
+    if kind not in FLEET_KINDS:
+        raise MailingError(NOT_CONFIGURED_MESSAGE, code="not_configured")
+    key = config.normalize_client(client)
+    if not config.fleet_history_enabled(key):
+        raise MailingError("Este cliente no tiene este informe activado.", code="not_configured")
+    send_date = (now or periods.now_local()).astimezone(periods.chile_tz()).date()
+    try:
+        return fleet_history_job.prepare(key, kind, send_date)
+    except fleet_history_job.FleetMailStopped as exc:
+        logger.error("mailing: manual %s NOT SENT, a data rule stops it (client=%s date=%s): %s", kind, key, send_date, exc.reason)
+        raise MailingError(exc.reason, code="fleet_stopped") from None
+    except MailingError:
+        raise
+    except Exception:  # noqa: BLE001 - the UI must not see internals
+        logger.exception("mailing: fleet-history report failed (client=%s kind=%s)", key, kind)
+        raise MailingError(GENERIC_BUILD_ERROR, code="build_failed")
+
+
+def build_fleet_preview(kind: str, client: str, user_data: Optional[dict], now: Optional[datetime] = None) -> dict:
+    """`{"subject", "html"}` of a fleet-history e-mail exactly as a real send would produce them. Sends nothing. Admin-only."""
+    require_admin(user_data)
+    content = _fleet_prepared(kind, client, now).content
+    return {"subject": content.subject, "html": content.html}
+
+
+def send_manual_fleet(
+    kind: str, client: str, selected_emails: Sequence[str], user_data: Optional[dict], now: Optional[datetime] = None
+) -> dict:
+    """Send a fleet-history e-mail now to the validated selection. Admin-only, no retry, same rules as `send_manual`.
+
+    It never touches the scheduled record (a manual send neither skips nor reschedules the automatic one), and the
+    Thursday baseline still comes from the Monday record of the scheduled mail.
+    """
+    requested_by = require_admin(user_data)
+    key = config.normalize_client(client)
+    final, rejected = recipients.resolve_manual_selection(key, selected_emails)
+    if rejected:
+        logger.warning("mailing: manual send rejected (client=%s requested_by=%s rejected=%s)", key, requested_by, rejected)
+        raise MailingValidationError("La selección incluye destinatarios no permitidos para este cliente.", rejected=rejected)
+    lock = _manual_lock(key)
+    if not lock.acquire(blocking=False):
+        raise MailingBusyError()
+    try:
+        last = _manual_last_success.get(key)
+        if last is not None and time.monotonic() - last < config.get_manual_cooldown_seconds():
+            raise MailingBusyError()
+        prepared = _fleet_prepared(kind, key, now)
+        content = prepared.content
+        outcome = delivery.send_email(content.subject, content.html, final)
+        logger.info(
+            "mailing send | client=%s trigger=%s requested_by=%s kind=%s environment=%s host=%s subject=%r recipients=%s "
+            "result=%s | reference_day=%s baseline_day=%s run=%s critical=%d without_evidence=%d%s",
+            key, TRIGGER_MANUAL, requested_by, kind, config.environment_name(), config.get_hostname(), content.subject,
+            list(final), "sent" if outcome.ok else "failed", prepared.reference.day,
+            prepared.baseline.day if prepared.baseline else "-", prepared.reference.run, prepared.critical,
+            prepared.without_evidence, "" if outcome.ok else f" reason={outcome.reason!r}",
+        )
+        if outcome.ok:
+            _manual_last_success[key] = time.monotonic()
+            return _result("sent", content.subject, final, None)
+        return _result("failed", content.subject, final, outcome.reason)
+    finally:
+        lock.release()
+
+
 # ---------------------------------------------------------------------------
 # Scheduled run
 # ---------------------------------------------------------------------------

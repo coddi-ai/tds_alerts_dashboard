@@ -133,6 +133,36 @@ def high_severity_enabled(client: Optional[str]) -> bool:
     return normalize_client(client) in HIGH_SEVERITY_ALERT_CLIENTS
 
 
+# ---------------------------------------------------------------------------
+# Fleet-history e-mails of EMIN (requirement of 2026-12-09, "weekly e-mails Problemas críticos and Evolución")
+# ---------------------------------------------------------------------------
+
+# The clients that get the two weekly fleet-history e-mails. OFF by default: a client that is not listed gets nothing, and
+# turning it on for another one is adding its key here (it also needs `daily_scores` objects). The recipients are the ones
+# of the client's weekly summary (`recipients.scheduled_emails`), so they follow `SCHEDULED_TECHNICAL_ONLY_CLIENTS` too.
+FLEET_HISTORY_CLIENTS: frozenset = frozenset({"emin"})
+
+# Fixed in code on purpose, like MAILING_SCHEDULES (America/Santiago): a test in tests/test_fleet_history_mail.py guards
+# these exact values. "critical" = Problemas críticos (Monday), "evolution" = Evolución (Thursday).
+FLEET_HISTORY_SCHEDULES: Dict[str, dict] = {
+    "critical": {"weekday": "monday", "time": "08:00"},
+    "evolution": {"weekday": "thursday", "time": "18:00"},
+}
+
+# Support contact printed in the footer of both e-mails (a `mailto:` link).
+FLEET_HISTORY_SUPPORT_EMAIL = "tds@coddi.ai"
+
+
+def fleet_history_enabled(client: Optional[str]) -> bool:
+    """Are the two fleet-history e-mails on for this client?"""
+    return normalize_client(client) in FLEET_HISTORY_CLIENTS
+
+
+def fleet_history_button_url() -> Optional[str]:
+    """Where the e-mails' button goes: the dashboard's home (no deep link to a tab), taken from `DASHBOARD_URL`."""
+    return f"{DASHBOARD_URL.rstrip('/')}/" if DASHBOARD_URL else None
+
+
 # Refresh `data/` from S3 (the app's own startup sync) right before a scheduled email is built, so a
 # process that has been up for days does not send a summary from stale files. Failure never blocks
 # the email. The app-wide `SYNC_DATA=false` switch also turns it off. See data_sync.py.
