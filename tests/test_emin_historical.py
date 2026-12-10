@@ -14,7 +14,10 @@ from dashboard.callbacks.emin_historical_callbacks import _trend_figure_from_vie
 from dashboard.components.emin_beta import evidence_page
 from dashboard.components.predictive_state import STATE_ZONE_FILL
 from dashboard.tabs.tab_emin_historical import create_layout as create_emin_historical_layout
-from src.data.emin_historical import InvalidHistoricalBundle, _validate_condition_model, load_emin_historical_bundle
+from src.data.emin_historical import (
+    InvalidHistoricalBundle, _validate_condition_model, clear_emin_historical_cache, load_emin_historical_bundle,
+    select_emin_historical,
+)
 from src.i18n import t
 
 
@@ -121,12 +124,13 @@ def _make_package(root, *, synthetic=False, run=RUN, week="2026-W48", published_
     package.mkdir(parents=True, exist_ok=True)
     files = {name: f"{run}--{name}" for name in ("manifest.json", "daily.json", "observed.json", "dashboard.json.gz")}
     (package / "latest.json").write_text(
-        json.dumps({"run": run, "week_year_iso": week, "published_at": published_at, "files": files}),
+        json.dumps({"contract": "coddi.emin.historical-dashboard.v5", "run": run, "week_year_iso": week,
+                    "published_at": published_at, "files": files}),
         encoding="utf-8",
     )
     (package / files["manifest.json"]).write_text(
         json.dumps({"synthetic": synthetic, "weeks": 12, "units": 2,
-                    "dashboard_contract": "coddi.emin.historical-dashboard.v1",
+                    "dashboard_contract": "coddi.emin.historical-dashboard.v5",
                     "online": {"evidence_as_of": "2026-11-25T12:00:00Z"}}),
         encoding="utf-8",
     )
@@ -166,7 +170,7 @@ def _make_package(root, *, synthetic=False, run=RUN, week="2026-W48", published_
                                     "high_signal": False, "replacement_day": None}) for row in observed]
     with gzip.open(package / files["dashboard.json.gz"], "wt", encoding="utf-8") as dashboard_file:
       json.dump({
-        "contract": "coddi.emin.historical-dashboard.v1",
+        "contract": "coddi.emin.historical-dashboard.v5",
         "catalog": {"cutoffs": ["2026-11-24", "2026-11-23"],
                     "iso_week_cutoffs": [{"week": "2026-W48", "cutoff": "2026-11-24", "complete": False}],
                     "units": ["EMIN-001", "EMIN-002"],
@@ -253,15 +257,91 @@ def test_loads_current_package_and_resolves_only_inside_data_root(tmp_path):
     assert bundle.observed[0]["details"]["Evento"] == "Mantención preventiva"
 
 
-def test_selects_latest_iso_week_even_if_an_older_week_is_republished(tmp_path):
+def test_selects_the_newest_publication_by_instant_even_for_an_older_week(tmp_path):
     _make_package(tmp_path, published_at="2026-12-04T12:00:00Z")
     newer_run = "20261201T0000-0300-" + "b" * 64
     _make_package(tmp_path, run=newer_run, week="2026-W49", published_at="2026-12-01T12:00:00Z")
 
-    bundle = load_emin_historical_bundle(tmp_path)
+    selection = select_emin_historical(tmp_path)
 
-    assert bundle.run == newer_run
-    assert load_emin_historical_bundle(tmp_path, run_name=RUN).run == RUN
+    # An older ISO week that was republished later is the newest delivery (published_at, not folder name).
+    assert selection.bundle.run == RUN and not selection.fallback
+    assert load_emin_historical_bundle(tmp_path, run_name=newer_run).run == newer_run
+
+
+def test_published_at_is_compared_as_an_instant_not_as_text(tmp_path):
+    # "10:00-05:00" is 15:00 UTC, later than "12:00Z" although it sorts before it as text.
+    later = "20261203T0000-0300-" + "c" * 64
+    _make_package(tmp_path, published_at="2026-12-04T12:00:00Z")
+    _make_package(tmp_path, run=later, week="2026-W49", published_at="2026-12-04T10:00:00-05:00")
+
+    assert select_emin_historical(tmp_path).bundle.run == later
+
+
+def test_newer_incompatible_delivery_is_skipped_with_a_log_line(tmp_path, caplog):
+    _make_package(tmp_path, published_at="2026-12-01T12:00:00Z")
+    broken = "20261203T0000-0300-" + "c" * 64
+    _make_package(tmp_path, run=broken, week="2026-W49", published_at="2026-12-04T12:00:00Z")
+    pointer = tmp_path / "fleet_history" / "golden" / "emin" / "2026-W49" / "latest.json"
+    data = json.loads(pointer.read_text(encoding="utf-8"))
+    data["contract"] = "coddi.emin.historical-dashboard.v4"
+    pointer.write_text(json.dumps(data), encoding="utf-8")
+
+    with caplog.at_level("WARNING", logger="src.data.emin_historical"):
+        selection = select_emin_historical(tmp_path)
+
+    assert selection.bundle.run == RUN and selection.fallback
+    skipped = selection.skipped[0]
+    assert (skipped.run, skipped.contract, skipped.file) == (broken, "coddi.emin.historical-dashboard.v4", "latest.json")
+    assert broken in caplog.text and "historical-dashboard.v4" in caplog.text and "latest.json" in caplog.text
+
+
+def test_missing_file_keeps_the_last_compatible_delivery_active(tmp_path, caplog):
+    _make_package(tmp_path, published_at="2026-12-01T12:00:00Z")
+    partial = "20261203T0000-0300-" + "c" * 64
+    _make_package(tmp_path, run=partial, week="2026-W49", published_at="2026-12-04T12:00:00Z")
+    (tmp_path / "fleet_history" / "golden" / "emin" / "2026-W49" / f"{partial}--daily.json").unlink()
+
+    with caplog.at_level("WARNING", logger="src.data.emin_historical"):
+        selection = select_emin_historical(tmp_path)
+
+    assert selection.bundle.run == RUN
+    assert [(item.run, item.file) for item in selection.skipped] == [(partial, f"{partial}--daily.json")]
+    assert f"run={partial}" in caplog.text and f"file={partial}--daily.json" in caplog.text
+
+
+def test_all_candidates_failing_raises_the_newest_failure(tmp_path):
+    _make_package(tmp_path, synthetic=True)
+    with pytest.raises(InvalidHistoricalBundle, match="observados") as caught:
+        select_emin_historical(tmp_path)
+    assert caught.value.file.endswith("--manifest.json")
+    assert caught.value.contract == "coddi.emin.historical-dashboard.v5"
+
+
+def test_a_run_pinned_by_the_caller_never_falls_back(tmp_path):
+    _make_package(tmp_path, published_at="2026-12-01T12:00:00Z")
+    pinned = "20261203T0000-0300-" + "c" * 64
+    _make_package(tmp_path, run=pinned, week="2026-W49", published_at="2026-12-04T12:00:00Z")
+    (tmp_path / "fleet_history" / "golden" / "emin" / "2026-W49" / f"{pinned}--observed.json").unlink()
+    with pytest.raises(InvalidHistoricalBundle):
+        select_emin_historical(tmp_path, run_name=pinned)
+
+
+def test_cache_is_indexed_by_run(tmp_path):
+    clear_emin_historical_cache()
+    _make_package(tmp_path, published_at="2026-12-01T12:00:00Z")
+    other = "20261203T0000-0300-" + "c" * 64
+    _make_package(tmp_path, run=other, week="2026-W49", published_at="2026-12-04T12:00:00Z")
+    first = load_emin_historical_bundle(tmp_path, run_name=RUN)
+    second = load_emin_historical_bundle(tmp_path, run_name=other)
+    assert first.run == RUN and second.run == other
+    assert load_emin_historical_bundle(tmp_path, run_name=RUN).dashboard is first.dashboard  # still cached
+
+
+def test_package_without_a_beta_block_is_reported_as_such(tmp_path):
+    _make_package(tmp_path)
+    bundle = load_emin_historical_bundle(tmp_path)
+    assert bundle.beta_report is None and bundle.beta_error
 
 
 def test_rejects_synthetic_package(tmp_path):

@@ -1,6 +1,6 @@
-/* Posición en la Flota: unit names, quadrant names with their counts, and the level filter buttons.
+/* Posición en la Flota: unit names, the three zone names with their counts, and the level filter buttons.
    Plotly draws the dots; this overlay adds what it cannot lay out well (names that avoid each other,
-   two-line quadrant labels anchored to a corner). Names show for the top-ranked units only, or for all
+   two-line zone labels anchored to a corner). Names show for the top-ranked units only, or for all
    of them with "Mostrar todos los nombres". */
 (() => {
     "use strict";

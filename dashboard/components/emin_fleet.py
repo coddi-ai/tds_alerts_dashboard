@@ -1,7 +1,9 @@
 """Flota tab of Análisis Histórico de Flota: Resumen de Condición, Posición en la Flota, Ranking.
 
-Presentation only. Levels, points, historical averages, quadrants and ranks are the producer's
-(`beta_report.condition_model`); this module formats and groups them and never recomputes a score.
+Presentation only. Levels, points, historical averages and ranks are the producer's
+(`beta_report.condition_model` and `beta_report.rows`); this module formats and groups them and never
+recomputes a score. The scatter background is three zones taken from the shared thresholds
+(`shared/risk_thresholds.py`); `beta_report.quadrants` is not read anywhere.
 """
 
 from __future__ import annotations
@@ -15,11 +17,12 @@ import dash_bootstrap_components as dbc
 import plotly.graph_objects as go
 from dash import dcc, html
 
+from dashboard.components.emin_refs import resolve_record
 from dashboard.components.emin_ui import (
-    band_text, card, disclosure, empty_note, expander, kpi_tile, level_bands, level_chip, level_label, long_day,
+    band_text, card, day_label, disclosure, empty_note, expander, kpi_tile, level_bands, level_chip, level_label, long_day,
     meta_note, number, plural, proportion_bar, unit_link,
 )
-from dashboard.components.predictive_state import STATE_ZONE_FILL
+from shared.risk_thresholds import GREEN, RED, YELLOW, count_zones, from_condition_model
 from shared.severity import CONDITION_LEVELS, classify_condition_level, condition_level_tone
 from src.charts.theme import apply_dashboard_theme
 from src.i18n import t
@@ -30,15 +33,15 @@ RANKING_SCALE_MAX = 60  # the mini bar of Puntos runs 0-60, with a tick at the c
 TOP_RANKS = 5  # units with Puesto 1-5 carry the "Top 5" badge and keep their label in the scatter
 SCATTER_HEIGHT = 470
 X_STEP = 2.5
+# When the package has no `condition_model` the scatter is still drawn, from the published weekly averages of
+# the daily score (`comparison.current_average` / `previous_average`, both on the 0-65 daily scale) and the
+# shared 10 / 29 bands. Set to False to show "Modelo de condiciones no disponible" instead. The note for the
+# pipeline team that explains why this exists is documentation/historical_analysis/pipeline_note_*.md.
+DERIVE_SCATTER_WITHOUT_MODEL = True
 
-QUADRANTS = ("healthy", "recent_improvement", "critical", "recent_worsening")
-# quadrant -> (zone tint, label colour, label anchor)
-QUADRANT_STYLE = {
-    "healthy": ("Normal", "#11654d", "left"),
-    "recent_improvement": ("Alerta", "#785700", "left"),
-    "critical": ("Anormal", "#a32d2d", "right"),
-    "recent_worsening": ("Alerta", "#785700", "right"),
-}
+# zone -> (level whose background tints it, name key, range key). The three zones take the background
+# colours of the level mapping (G5): Seguimiento, Alerta, Crítico.
+ZONE_LEVEL = {GREEN: "monitor", YELLOW: "alert", RED: "critical"}
 MOVEMENT_DOT = {"stable": "#64748b", "improved": "#16a34a", "worsened": "#dc2626", "insufficient": "#94a3b8"}
 
 
@@ -52,8 +55,8 @@ def row_level(row: dict, model: dict):
     current = row.get("current")
     if not current:
         return None
-    return current.get("level") or classify_condition_level(current.get("points"), model["alert_threshold"],
-                                                            model["threshold"])
+    limits = from_condition_model(model)
+    return current.get("level") or classify_condition_level(current.get("points"), limits.alert_min, limits.red_min)
 
 
 def movement_text(state: str) -> str:
@@ -206,62 +209,212 @@ def _how_it_works(model: dict) -> html.Details:
     ], className="eh-two-columns"), class_name="eh-how")
 
 
+def _coverage_line(report: dict):
+    """`scoring_coverage` as one caption line, when the package publishes it."""
+    coverage = report.get("scoring_coverage")
+    if not isinstance(coverage, dict):
+        return None
+    return html.P(t("emin_view.coverage_line", verified=coverage.get("verified", 0),
+                    preliminary=coverage.get("preliminary", 0), insufficient=coverage.get("insufficient", 0)),
+                  className="eh-note eh-coverage", id="emin-fleet-coverage")
+
+
+def _movement_tiles(report: dict):
+    """Units per weekly change (`beta_report.counts`): published values, so they are available without the
+    condition model."""
+    counts, total = report.get("counts"), len(report["rows"])
+    if not isinstance(counts, dict):
+        return None
+    order = ("worsened", "stable", "improved", "insufficient")
+    shares = dict(zip(order, _percentages([counts.get(state, 0) for state in order])))
+    return html.Div([
+        kpi_tile(movement_text(state), counts.get(state, 0), gauge=proportion_bar(counts.get(state, 0), total, None),
+                 caption=t("emin_view.tile_caption", pct=shares[state], count=total), class_name="eh-level-tile")
+        for state in order
+    ], className="eh-tiles")
+
+
+def _finding_text(report: dict, unit: str, review: dict) -> str:
+    record = resolve_record(report, unit, review.get("finding_id"), "finding_id")
+    if record is None:
+        return t("emin_view.review_no_finding")
+    return " · ".join(filter(None, [record.get("component"), record.get("description"), day_label(record.get("day"))]))
+
+
+def weekly_review(report: dict):
+    """"Revisión de la semana": the published review order, kept apart from the historical ranking. The
+    review score is heuristic and says so."""
+    order = report.get("weekly_review_order")
+    if order is None:
+        return None
+    by_unit = {row["unit"]: row for row in report["rows"]}
+    items = []
+    for position, unit in enumerate(order, start=1):
+        review = (by_unit.get(unit) or {}).get("scoring_review")
+        if not review:
+            continue
+        state = review["coverage"]["state"]
+        items.append(html.Li([
+            unit_link(unit), " ",
+            html.Span(t(f"emin_view.review_level_{review['level'] or 'none'}"), className="eh-chip",
+                      style={"background": "#fee2e2" if review["level"] == "high" else "#f1f5f9",
+                             "color": "#b91c1c" if review["level"] == "high" else "#334155"}),
+            " ", html.Span(_finding_text(report, unit, review)),
+            html.Span(t(f"emin_view.review_coverage_{state}"), className="eh-tag", style={"marginLeft": ".4rem"}),
+        ]))
+    body = [html.P(t("emin_view.review_note"), className="eh-note"),
+            html.Ol(items, className="eh-review") if items else empty_note(t("emin_view.review_empty"))]
+    return html.Div([html.H4(t("emin_view.review_title"), className="eh-subtitle"), *body], id="emin-weekly-review")
+
+
+def methodology_block(report: dict):
+    """The methodology text as the producer publishes it (`beta_report.methodology`) and whether the cut
+    week is complete. It is shown as published; where it differs from the approved copy the difference is
+    reported, not edited here."""
+    if not isinstance(report.get("methodology"), str):
+        return None
+    complete = report["cutoff"].get("complete")
+    return disclosure(t("emin_view.methodology_title"), [
+        html.P(t("emin_view.methodology_complete" if complete else "emin_view.methodology_partial"), className="eh-note"),
+        dcc.Markdown(report["methodology"], className="eh-methodology"),
+    ], class_name="eh-how")
+
+
 def fleet_summary(report: dict):
     model = report.get("condition_model")
     cutoff = report["cutoff"]
+    common = dict(title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
+                  subtitle=t("emin_view.summary_subtitle" if model else "emin_view.summary_subtitle_published",
+                                 count=len(report["rows"]), week=cutoff["week"]),
+                  aside=meta_note(t("emin_view.last_record"), long_day(cutoff["cutoff"])), card_id="emin-fleet-summary")
     if not model:
-        return card(model_unavailable(), title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
-                    card_id="emin-fleet-summary")
+        # Levels, the weekly findings and the level legend come from the model; what the package publishes
+        # without it (weekly change, review order, scoring coverage, methodology) is still shown.
+        return card([model_unavailable(), _movement_tiles(report), _coverage_line(report), weekly_review(report),
+                     methodology_block(report)], **common)
     rows = model["rows"]
     by_unit = {row["unit"]: row for row in rows}
     return card([
         _weekly_status(model, rows, by_unit),
         _level_tiles(model, rows),
         _band_legend(model),
+        _coverage_line(report),
+        weekly_review(report),
         _how_it_works(model),
-    ], title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
-        subtitle=t("emin_view.summary_subtitle", count=len(rows), week=cutoff["week"]),
-        aside=meta_note(t("emin_view.last_record"), long_day(cutoff["cutoff"])), card_id="emin-fleet-summary")
+        methodology_block(report),
+    ], **common)
 
 
 # ── Posición en la Flota ─────────────────────────────────────────────────────────────────────────
+def last_observed_weeks(daily, cut_week: str) -> dict:
+    """Per unit: (ISO week, mean daily score, observed days) of the latest week up to the cut with an observed day.
+
+    Same rule the package uses for `comparison.current_average`: the mean of the days that are observed and not
+    estimated (checked on the reference run: it reproduces the published average of every unit that has one).
+    Only the published daily rows are read, so the reach is the daily window (84 days in the reference run).
+    """
+    weeks: dict = {}
+    for row in daily or ():
+        if not row.get("has_observation") or row.get("estimated") or row.get("points") is None:
+            continue
+        iso = date.fromisoformat(row["day"]).isocalendar()
+        week = f"{iso[0]}-W{iso[1]:02d}"
+        if week <= cut_week:
+            weeks.setdefault(row["unit"], {}).setdefault(week, []).append(row["points"])
+    return {unit: (week, sum(values) / len(values), len(values))
+            for unit, by_week in weeks.items() for week, values in [max(by_week.items())]}
+
+
+def derived_scatter_model(report: dict, daily=None) -> dict:
+    """A model-shaped dict for the scatter built only from published averages, used when the package has no
+    `condition_model`. x = average of the daily score in the cut week (`comparison.current_average`), y = average
+    of the earlier weeks (`comparison.previous_average`); the level is the shared 10 / 29 classification of x.
+    A unit with no observed day in the cut week is placed with its latest observed week from the daily rows
+    (`x_week` says which); a unit with neither is left out and counted as not plotted."""
+    limits = from_condition_model(None)
+    latest = last_observed_weeks(daily, report["cutoff"]["week"]) if daily else {}
+    rows = []
+    for row in report.get("rows", []):
+        comparison = row.get("comparison") or {}
+        current, previous = comparison.get("current_average"), comparison.get("previous_average")
+        x_week = x_days = None
+        if current is None and previous is not None and row["unit"] in latest:
+            x_week, current, x_days = latest[row["unit"]]
+        level = (classify_condition_level(current, limits.alert_min, limits.red_min) if current is not None else None)
+        rows.append({"unit": row["unit"], "rank": row.get("rank"), "previous_average": previous,
+                     "x_week": x_week, "x_days": x_days,
+                     "current": {"points": current, "level": level} if current is not None else None})
+    return {"rows": rows, "derived": True}
+
+
 def _scatter_rows(model: dict) -> list[dict]:
+    """Units that can be placed: they need the cut score and the previous historical average."""
     return [row for row in model["rows"]
-            if row.get("quadrant") in QUADRANTS and row.get("previous_average") is not None
-            and (row.get("current") or {}).get("points") is not None]
+            if row.get("previous_average") is not None and (row.get("current") or {}).get("points") is not None]
 
 
 def _zone_counts(model: dict, rows: list[dict]) -> dict:
-    counted = Counter(row["quadrant"] for row in rows)
-    return {key: counted.get(key, 0) for key in QUADRANTS}
+    """Units per zone, compared on the raw values; the three counts add up to the units drawn."""
+    limits = from_condition_model(model)
+    return count_zones(((row["current"]["points"], row["previous_average"]) for row in rows), limits)
+
+
+def zone_names(limits) -> dict:
+    """The label of each zone, with the limits in force (10 and 29 in the pilot)."""
+    return {
+        GREEN: t("emin_view.zone_green", high=_whole(limits.green_max)),
+        YELLOW: t("emin_view.zone_yellow", low=_whole(limits.alert_min), high=_whole(limits.red_min - 1)),
+        RED: t("emin_view.zone_red", low=_whole(limits.red_min)),
+    }
+
+
+def _whole(value) -> str:
+    return f"{value:g}"
 
 
 def _round_up(value: float, step: float) -> float:
     return ceil(value / step) * step
 
 
+def _hover_level(row: dict, level) -> str:
+    """The level in the tooltip; a point placed with an earlier week says which one."""
+    if row.get("x_week"):
+        return f"{level_label(level)} · " + t("emin_view.hover_earlier_week", week=row["x_week"], days=row["x_days"])
+    return level_label(level)
+
+
 def position_figure(model: dict, rows: list[dict], counts: dict) -> go.Figure:
-    threshold = model["threshold"]
-    y_limit = max(threshold, max(row["previous_average"] for row in rows)) + 5
-    x_limit = _round_up(max(threshold, max(row["current"]["points"] for row in rows)) * 1.05, X_STEP)
+    limits = from_condition_model(model)
+    derived = bool(model.get("derived"))
+    y_limit = max(limits.red_min, max(row["previous_average"] for row in rows)) + 5
+    x_limit = _round_up(max(limits.red_min, max(row["current"]["points"] for row in rows)) * 1.05, X_STEP)
     figure = go.Figure()
-    bounds = {"healthy": (0, threshold, 0, threshold), "recent_improvement": (0, threshold, threshold, y_limit),
-              "critical": (threshold, x_limit, threshold, y_limit), "recent_worsening": (threshold, x_limit, 0, threshold)}
-    zones = []
-    for key in QUADRANTS:
-        x0, x1, y0, y1 = bounds[key]
-        tint, color, anchor = QUADRANT_STYLE[key]
+    names = zone_names(limits)
+    # Painted from the origin: red everywhere, the yellow square on it and the green square on that.
+    # Outside the yellow square (x >= red_min or y >= red_min) the red shows through.
+    squares = {RED: (0, x_limit, 0, y_limit), YELLOW: (0, limits.red_min, 0, limits.red_min),
+               GREEN: (0, limits.green_max, 0, limits.green_max)}
+    for zone in (RED, YELLOW, GREEN):
+        x0, x1, y0, y1 = squares[zone]
         figure.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, layer="below", line={"width": 0},
-                         fillcolor=STATE_ZONE_FILL[tint])
-        zones.append({"key": key, "label": t(f"emin_view.quadrant_{key}"),
-                      "count": plural(counts[key], "emin_view.units_one", "emin_view.units_many"),
-                      "color": color, "anchor": anchor, "x0": x0, "x1": x1, "y0": y0, "y1": y1})
+                         fillcolor=condition_level_tone(ZONE_LEVEL[zone])["bg"], name=f"zone-{zone}")
+    zones = []
+    for zone, anchor, corner in ((GREEN, "left", (0, limits.green_max, limits.green_max)),
+                                 (YELLOW, "left", (0, limits.red_min, limits.red_min)),
+                                 (RED, "right", (x_limit, x_limit, y_limit))):
+        edge_x0, edge_x1, top = corner
+        zones.append({"key": zone, "label": names[zone],
+                      "count": plural(counts[zone], "emin_view.units_one", "emin_view.units_many"),
+                      "color": condition_level_tone(ZONE_LEVEL[zone])["text"], "anchor": anchor,
+                      "x0": edge_x0, "x1": edge_x1, "y0": 0, "y1": top})
     line = {"color": "#334155", "dash": "dash", "width": 1.3}
-    figure.add_shape(type="line", x0=threshold, x1=threshold, y0=0, y1=y_limit, line=line, layer="below")
-    figure.add_shape(type="line", x0=0, x1=x_limit, y0=threshold, y1=threshold, line=line, layer="below")
-    figure.add_annotation(x=threshold, y=0, xanchor="left", yanchor="bottom", xshift=6, yshift=6, showarrow=False,
-                          text=t("emin_view.threshold_label", threshold=threshold),
-                          font={"size": 12, "color": "#1f2937"})
+    for limit in (limits.green_max, limits.red_min):
+        figure.add_shape(type="line", x0=limit, x1=limit, y0=0, y1=y_limit, line=line, layer="below")
+        figure.add_shape(type="line", x0=0, x1=x_limit, y0=limit, y1=limit, line=line, layer="below")
+        figure.add_annotation(x=limit, y=0, xanchor="left", yanchor="bottom", xshift=5, yshift=4, showarrow=False,
+                              text=_whole(limit), font={"size": 12, "color": "#1f2937"})
+        figure.add_annotation(x=0, y=limit, xanchor="left", yanchor="bottom", xshift=5, yshift=2, showarrow=False,
+                              text=_whole(limit), font={"size": 12, "color": "#1f2937"})
     labels = []
     for level in CONDITION_LEVELS:  # one trace per level, always in this order: the filter buttons index them
         selected = [row for row in rows if row_level(row, model) == level]
@@ -270,9 +423,10 @@ def position_figure(model: dict, rows: list[dict], counts: dict) -> go.Figure:
             x=[row["current"]["points"] for row in selected], y=[row["previous_average"] for row in selected],
             mode="markers", name=level_label(level), showlegend=False,
             marker={"color": tone["fill"], "size": 12, "line": {"color": "white", "width": 1.5}},
-            customdata=[[row["unit"], level_label(level)] for row in selected],
+            customdata=[[row["unit"], _hover_level(row, level)] for row in selected],
+            marker_symbol=["diamond" if row.get("x_week") else "circle" for row in selected],
             hovertemplate=("<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
-                           + t("emin_view.hover_points") + ": %{x:.1f}<br>"
+                           + t("emin_view.hover_points_derived" if derived else "emin_view.hover_points") + ": %{x:.1f}<br>"
                            + t("emin_view.hover_average") + ": %{y:.1f}<extra></extra>")))
         labels += [{"unit": row["unit"], "x": row["current"]["points"], "y": row["previous_average"],
                     "level": level, "color": "#0f172a",
@@ -280,31 +434,40 @@ def position_figure(model: dict, rows: list[dict], counts: dict) -> go.Figure:
     apply_dashboard_theme(figure, title="", height=SCATTER_HEIGHT)
     figure.update_layout(margin={"l": 62, "r": 14, "t": 10, "b": 58}, dragmode=False,
                          meta={"fleetLabels": labels, "xLimit": x_limit, "yLimit": y_limit, "zones": zones,
+                               "thresholds": [limits.green_max, limits.red_min],
                                "labelTitle": t("emin_beta.scatter_label_title"), "levels": list(CONDITION_LEVELS)},
                          hoverlabel={"bgcolor": "white", "font": {"color": "#1f2937"}})
-    figure.update_xaxes(range=[0, x_limit], title={"text": t("emin_view.axis_x"), "font": {"size": 12}},
+    figure.update_xaxes(range=[0, x_limit], title={"text": t("emin_view.axis_x_derived" if derived else "emin_view.axis_x"), "font": {"size": 12}},
                         nticks=7, automargin=True, fixedrange=True, gridcolor="rgba(255,255,255,.85)")
     figure.update_yaxes(range=[0, y_limit], title={"text": t("emin_view.axis_y"), "font": {"size": 12}},
                         nticks=5, automargin=True, fixedrange=True, gridcolor="rgba(255,255,255,.85)")
     return figure
 
 
-def fleet_position(report: dict):
+def fleet_position(report: dict, daily=None):
     model = report.get("condition_model")
     title, icon = t("emin_view.position_title"), "fas fa-braille"
+    derived = False
+    if not model and DERIVE_SCATTER_WITHOUT_MODEL:
+        model, derived = derived_scatter_model(report, daily), True
     if not model:
         return card(model_unavailable(), title=title, icon=icon, subtitle=t("emin_view.position_subtitle"),
                     card_id="emin-fleet-position")
     rows = _scatter_rows(model)
+    if derived and not rows:
+        return card(model_unavailable(), title=title, icon=icon, subtitle=t("emin_view.position_subtitle"),
+                    card_id="emin-fleet-position")
     if not rows:
         return card(empty_note(t("emin_beta.no_comparable")), title=title, icon=icon,
                     subtitle=t("emin_view.position_subtitle"), card_id="emin-fleet-position")
     counts = _zone_counts(model, rows)
     level_counts = Counter(row_level(row, model) for row in rows)
     figure = position_figure(model, rows, counts)
-    summary = t("emin_view.chart_summary", **{key: counts[key] for key in QUADRANTS},
-                healthy_name=t("emin_view.quadrant_healthy"), improved_name=t("emin_view.quadrant_recent_improvement"),
-                critical_name=t("emin_view.quadrant_critical"), worsening_name=t("emin_view.quadrant_recent_worsening"))
+    names = zone_names(from_condition_model(model))
+    summary = t("emin_view.chart_summary", **{zone: counts[zone] for zone in (GREEN, YELLOW, RED)},
+                green_name=names[GREEN], yellow_name=names[YELLOW], red_name=names[RED])
+    unplotted = len(model["rows"]) - len(rows)
+    earlier = sum(1 for row in rows if row.get("x_week"))
     filters = html.Div([
         html.Button([html.Span(className="eh-filter__dot",
                                style={"background": condition_level_tone(level)["fill"]}),
@@ -323,7 +486,9 @@ def fleet_position(report: dict):
                  className="emin-beta-fleet-plot", role="img", **{"aria-label": summary}),
         html.P(className="emin-beta-plot-status eh-note", role="status",
                **{"data-missing-text": t("emin_beta.plot_unit_filtered")}),
-        html.P(t("emin_view.position_caption"), className="eh-note"),
+        html.P(t("emin_view.position_derived_note" if derived else "emin_view.position_caption"), className="eh-note"),
+        html.P(t("emin_view.position_earlier_week", count=earlier), className="eh-note") if earlier else None,
+        html.P(t("emin_view.position_unplotted_derived" if derived else "emin_view.position_unplotted", count=unplotted), className="eh-note") if unplotted else None,
     ], title=title, icon=icon, subtitle=t("emin_view.position_subtitle"), card_id="emin-fleet-position",
         class_name="eh-position")
 
@@ -382,7 +547,7 @@ def _ranking_row(row: dict, model: dict, level, group, extra_key=None) -> html.T
                  html.Span(t("emin_view.top_badge"), className="eh-badge") if isinstance(rank, int) and rank <= TOP_RANKS
                  else None], scope="row", title=_group_scope(row, group)),
         html.Td(level_chip(level)),
-        _points_cell(current, level, model["threshold"]),
+        _points_cell(current, level, from_condition_model(model).red_min),
         html.Td(html.Span([html.Span(className="eh-dot", style={"background": MOVEMENT_DOT.get(movement, "#94a3b8")}),
                            movement_text(movement)], className="eh-movement")),
         html.Td(html.Span(main, className="eh-tag") if main else "—"),
@@ -404,20 +569,63 @@ def _ranking_head() -> html.Thead:
         "rank", "unit", "level", "points", "change", "main", "average", "rate")]))
 
 
-def _legacy_ranking(report: dict, eligible: set[str]):
-    """Without the condition model only what the base package ranks is shown: Puesto and Promedio histórico."""
+def _groups_tooltip(row: dict) -> str:
+    """The unit's event groups as published (`rows[].groups`), shown as a tooltip on the Equipo cell."""
+    groups = row.get("groups") or []
+    return (t("emin_view.groups_tooltip", count=len(groups)) + ": " + "; ".join(groups[:6])
+            + (" …" if len(groups) > 6 else "")) if groups else t("emin_view.scope_none")
+
+
+def _domain_text(domains: dict) -> str:
+    """The three domains that contribute most to the historical average, as published."""
+    top = sorted(((name, value) for name, value in domains.items() if value is not None),
+                 key=lambda item: (-item[1], item[0]))[:3]
+    return " · ".join(f"{name} {value:.1f}" for name, value in top) if top else t("emin_view.no_domains")
+
+
+def _comparison_cell(comparison: dict) -> html.Td:
+    status = "insufficient" if comparison.get("missing") or not comparison.get("status") else comparison["status"]
+    delta = comparison.get("delta")
+    detail = (f" {delta:+.1f}" if delta is not None and status != "insufficient" else "")
+    return html.Td(html.Span([html.Span(className="eh-dot", style={"background": MOVEMENT_DOT.get(status, "#94a3b8")}),
+                              movement_text(status), detail], className="eh-movement"))
+
+
+def _priority_cell(priority) -> html.Td:
+    if priority not in {"high", "low"}:
+        return html.Td(t("emin_view.priority_none"), className="eh-muted")
+    high = priority == "high"
+    return html.Td(html.Span(t(f"emin_view.priority_{priority}"), className="eh-chip",
+                             style={"background": "#fee2e2" if high else "#f1f5f9",
+                                    "color": "#b91c1c" if high else "#334155"}))
+
+
+def _published_ranking(report: dict, eligible: set[str]):
+    """The ranking from `beta_report.rows` alone (no condition model): published order and published
+    Puesto, never renumbered when a group filter hides rows."""
     rows = sorted((row for row in report["rows"] if row["unit"] in eligible),
                   key=lambda row: (row.get("rank") is None, row.get("rank") or 0))
     if not rows:
         return dbc.Alert(t("emin_beta.empty_filter"), color="light", class_name="mb-0")
+    columns = ("rank", "unit", "average", "priority", "obs_weeks", "obs_days", "domains", "change")
+    body = [html.Tr([
+        html.Td(f"#{row['rank']}" if row.get("rank") is not None else t("emin_view.not_available")),
+        html.Th([unit_link(row["unit"]),
+                 html.Span(t("emin_view.top_badge"), className="eh-badge")
+                 if isinstance(row.get("rank"), int) and row["rank"] <= TOP_RANKS else None], scope="row",
+                title=_groups_tooltip(row)),
+        html.Td(number(row.get("points"))),
+        _priority_cell(row.get("priority")),
+        html.Td(row["observed_weeks"] if row.get("observed_weeks") is not None else t("emin_view.not_available")),
+        html.Td(row["observed_days"] if row.get("observed_days") is not None else t("emin_view.not_available")),
+        html.Td(_domain_text(row.get("domains") or {})),
+        _comparison_cell(row.get("comparison") or {}),
+    ], **{"data-emin-fleet-unit": row["unit"]}) for row in rows]
     return html.Div([
         model_unavailable(),
         html.Div(html.Table([
-            html.Thead(html.Tr([html.Th(t(f"emin_view.col_{name}"), scope="col") for name in ("rank", "unit", "average")])),
-            html.Tbody([html.Tr([html.Td(f"#{row['rank']}" if row.get("rank") is not None else "—"),
-                                 html.Th(unit_link(row["unit"]), scope="row"),
-                                 html.Td(number(row.get("points")))], **{"data-emin-fleet-unit": row["unit"]})
-                        for row in rows]),
+            html.Thead(html.Tr([html.Th(t(f"emin_view.col_{name}"), scope="col") for name in columns])),
+            html.Tbody(body),
         ], className="eh-table"), className="eh-table-wrap", role="region", tabIndex=0,
             **{"aria-label": t("emin_beta.fleet_table")}),
     ])
@@ -432,7 +640,7 @@ def fleet_ranking(report: dict, group):
     eligible = {row["unit"] for row in report["rows"] if group is None or group in row["groups"]}
     model = report.get("condition_model")
     if not model:
-        return _legacy_ranking(report, eligible)
+        return _published_ranking(report, eligible)
     rows = [row for row in model["rows"] if row["unit"] in eligible]
     if not rows:
         return dbc.Alert(t("emin_beta.empty_filter"), color="light", class_name="mb-0")

@@ -8,8 +8,9 @@ published package and are only formatted.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Sequence
+from zoneinfo import ZoneInfo
 
 from dash import html
 
@@ -21,6 +22,7 @@ from shared.severity import (
     STATUS_TIERS,
     condition_level_tone,
 )
+from shared.risk_thresholds import from_condition_model
 from src.i18n import t
 
 # Source order and the label of each one in "Fuentes de Datos".
@@ -77,7 +79,21 @@ def week_range(first: date, last: date) -> list[str]:
 
 
 def number(value, digits: int = 1) -> str:
-    return f"{value:.{digits}f}" if value is not None else "—"
+    """One decimal; a missing value (null in the package) reads "No disponible", never 0."""
+    return f"{value:.{digits}f}" if value is not None else t("emin_view.not_available")
+
+
+def instant_label(value: Optional[str]) -> str:
+    """A package instant (UTC or with an offset) as Santiago local time, 'dd-mm-yyyy HH:MM'."""
+    if not value:
+        return t("emin_view.not_available")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return t("emin_view.not_available")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(ZoneInfo("America/Santiago")).strftime("%d-%m-%Y %H:%M")
 
 
 # ── Levels ───────────────────────────────────────────────────────────────────────────────────────
@@ -98,7 +114,8 @@ def level_chip(level: Optional[str], text: Optional[str] = None, *, class_name: 
 
 def level_bands(model: dict) -> dict:
     """Puntos de Riesgo range of each level, from the published thresholds (never fixed in a view)."""
-    alert_min, critical_min = model["alert_threshold"], model["threshold"]
+    limits = from_condition_model(model)
+    alert_min, critical_min = limits.alert_min, limits.red_min
     return {"clear": (0, 0), "monitor": (1, alert_min - 1), "alert": (alert_min, critical_min - 1),
             "critical": (critical_min, None)}
 
@@ -215,7 +232,7 @@ def plain_gauge(value: Optional[float], scale_max: float, *, description: str) -
 
 # ── Unit banner ──────────────────────────────────────────────────────────────────────────────────
 def status_banner(unit: str, level: Optional[str], first_record: Optional[str], last_record: Optional[str],
-                  banner_id: str) -> html.Div:
+                  banner_id: str, level_text: Optional[str] = None) -> html.Div:
     """One level value drives background, text and badge together (ui_notes_improved.md §4)."""
     tier = STATUS_TIERS[CONDITION_LEVEL_STATUS_TIER.get(level, "normal")]
     if level in (None, "clear"):
@@ -235,7 +252,7 @@ def status_banner(unit: str, level: Optional[str], first_record: Optional[str], 
         ], className="eh-banner__main"),
         html.Div([
             html.Div(t("emin_view.banner_level"), className="eh-banner__eyebrow"),
-            html.Span(level_label(level), className="eh-banner__badge", style=badge,
+            html.Span(level_text or level_label(level), className="eh-banner__badge", style=badge,
                       **{"data-level": level or "none"}),
         ], className="eh-banner__level"),
     ], className="eh-banner", id=banner_id, tabIndex=-1,
@@ -248,8 +265,11 @@ def data_source_rows(source_dates: Optional[dict], limitations: Sequence[str], c
     """One row per source: available when it has a usable record in the cut; the last record is shown as
     its date. A source whose classification is missing is unavailable even with records."""
     rows = []
+    if source_dates is None:  # the package publishes no last-record date per source in this cut
+        return [DataSource(source, t(f"emin_view.source_{source}"), UNAVAILABLE, reason=t("emin_view.source_not_published"),
+                           last_record=t("emin_view.not_available")) for source in SOURCES]
     for source in SOURCES:
-        raw = (source_dates or {}).get(source)
+        raw = source_dates.get(source)
         day = date.fromisoformat(raw) if raw else None
         limited = SOURCE_LIMITATION.get(source) in limitations
         age = (cutoff - day).days if day else None
@@ -266,9 +286,23 @@ def data_source_rows(source_dates: Optional[dict], limitations: Sequence[str], c
     return rows
 
 
-def sources_pill(source_dates: Optional[dict], limitations: Sequence[str], cutoff_iso: str):
+def package_details(bundle, report: Optional[dict]) -> html.Dl:
+    """Run, contract, cut date and publication time of the delivery actually opened ("Fuentes de Datos")."""
+    cutoff = (report or {}).get("cutoff") or {}
+    cut = day_label(cutoff.get("cutoff")) if cutoff.get("cutoff") else t("emin_view.not_available")
+    evidence = (bundle.manifest.get("online") or {}).get("evidence_as_of")
+    rows = [
+        ("package_run", bundle.run), ("package_contract", bundle.contract or t("emin_view.not_available")),
+        ("package_cutoff", cut), ("package_published", instant_label(bundle.published_at)),
+        ("package_evidence", instant_label(evidence)),
+    ]
+    return html.Dl([html.Div([html.Dt(t(f"emin_view.{key}")), html.Dd(value)], className="eh-package__row")
+                    for key, value in rows], className="eh-package")
+
+
+def sources_pill(source_dates: Optional[dict], limitations: Sequence[str], cutoff_iso: str, package=None):
     return render_data_sources(data_source_rows(source_dates, limitations, date.fromisoformat(cutoff_iso)),
-                               scope=SCOPE)
+                               scope=SCOPE, footer=package)
 
 
 def data_notice(tab: str, limitations: Sequence[str]):
@@ -281,6 +315,22 @@ def data_notice(tab: str, limitations: Sequence[str]):
     ], className="eh-notice", role="status")
 
 
+def fallback_banner(cutoff_iso: Optional[str]):
+    """Status banner under the tabs when the newest delivery could not be opened and the last compatible
+    one is shown instead."""
+    return html.Div([
+        html.I(className="fas fa-info-circle", **{"aria-hidden": "true"}),
+        html.Span(t("emin_view.fallback_banner", cutoff=day_label(cutoff_iso))),
+    ], className="eh-notice eh-notice--fallback", role="status")
+
+
+def partial_week_chip() -> html.Span:
+    """"Semana parcial" next to the cut when the cut week is not complete."""
+    return html.Span(t("emin_view.partial_week"), className="eh-chip eh-chip--partial", title=t("emin_view.partial_week_hint"))
+
+
 def limitations_of(report: dict) -> Sequence[str]:
+    """Coverage limitations of the cut. They come from the condition model's provenance; without a model the
+    package does not say, so none are reported (a limitation is never inferred)."""
     model = report.get("condition_model") or {}
     return model.get("provenance", {}).get("coverage_limitations", [])

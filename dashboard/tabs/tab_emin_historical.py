@@ -4,6 +4,7 @@ from dash import dcc, html
 import dash_bootstrap_components as dbc
 
 from dashboard.components.emin_beta import CATEGORIES
+from dashboard.components.emin_daily import daily_card
 from dashboard.components.emin_ui import card
 from src.i18n import t
 
@@ -123,10 +124,12 @@ def create_layout():
             dcc.Tab(label=t("emin_beta.fleet_tab"), value="fleet", **tab_style),
             dcc.Tab(label=t("emin_beta.unit_tab"), value="unit", **tab_style),
         ], className="mb-3"),
+        html.Div(id="emin-history-fallback"),
         html.Div(id="emin-history-notice"),
         html.Div([
             dcc.Loading(html.Div(id="emin-beta-fleet"), type="circle"),
             _ranking_card(),
+            daily_card(),
         ], id="emin-history-overview-panel"),
         html.Div(_unit_panel(), id="emin-history-detail-panel", style={"display": "none"}),
     ], className="container-fluid p-4 emin-history-page emin-beta-page eh-page")

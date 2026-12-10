@@ -1,17 +1,22 @@
 """Authorized EMIN callbacks. Metrics and evidence classifications come from the package."""
 
-from dash import ClientsideFunction, Input, Output, State, callback, ctx
+from dash import ClientsideFunction, Input, Output, State, callback, ctx, html
 import dash_bootstrap_components as dbc
 
 from dashboard.auth import allowed_clients
 from dashboard.components.emin_beta import evidence_page
+from dashboard.components.emin_refs import audit_references
+from dashboard.components.emin_daily import BODY_ID, DAY_SELECT_ID, daily_body, day_options, default_day, package_days
 from dashboard.components.emin_fleet import fleet_position, fleet_ranking, fleet_summary
-from dashboard.components.emin_ui import data_notice, day_label, limitations_of, sources_pill
+from dashboard.components.emin_ui import (
+    data_notice, day_label, fallback_banner, instant_label, limitations_of, package_details, partial_week_chip,
+    sources_pill,
+)
 from dashboard.components.emin_unit import (
     evidence_support, evidence_top, oil_support, oil_top, unit_banner, unit_model_row, unit_summary, unit_week_options,
     unit_weekly,
 )
-from src.data.emin_historical import InvalidHistoricalBundle, load_emin_historical_bundle
+from src.data.emin_historical import InvalidHistoricalBundle, load_emin_historical_bundle, select_emin_historical
 from src.i18n import t
 
 
@@ -27,18 +32,25 @@ def _trend_figure_from_view(view: dict):
     return getattr(trend, "figure", trend)
 
 
-def _get_report(client, user_data, package):
+def _get_bundle(client, user_data, package):
+    """The bundle of the run the screen opened (never another one: one run per screen)."""
     if not _authorized_emin(client, user_data) or not isinstance(package, dict) or not package.get("run"):
         return None
     try:
-        return _scoped_report(load_emin_historical_bundle(run_name=package["run"]))
+        return load_emin_historical_bundle(run_name=package["run"])
     except (FileNotFoundError, InvalidHistoricalBundle, OSError):
         return None
 
 
+def _get_report(client, user_data, package):
+    bundle = _get_bundle(client, user_data, package)
+    return _scoped_report(bundle) if bundle else None
+
+
 def _scoped_report(bundle):
-    report = bundle.dashboard.get("beta_report")
-    return report if report and report.get("analysis_start") == "2024-01-01" and report.get("quadrants") else None
+    """The Beta block of the run, only when it is valid for it (the page needs the 2024-01-01 scope)."""
+    report = bundle.beta_report
+    return report if report and report.get("analysis_start") == "2024-01-01" else None
 
 
 def _message(label):
@@ -49,6 +61,25 @@ def cutoff_caption(report):
     cutoff = report["cutoff"]
     return t("emin_view.cutoff", day=day_label(cutoff["cutoff"]), start=day_label(report["start"]),
              week=cutoff["week"])
+
+
+def cutoff_header(report, bundle):
+    """Cut, ISO week, "Semana parcial" when the week is incomplete, and the validity (evidence date) of the
+    delivery actually opened."""
+    evidence = (bundle.manifest.get("online") or {}).get("evidence_as_of")
+    return [cutoff_caption(report),
+            partial_week_chip() if not report["cutoff"]["complete"] else None,
+            html.Span(t("emin_view.evidence_validity", value=instant_label(evidence)), className="eh-header__validity")]
+
+
+def delivery_cutoff(bundle):
+    """The cut date of a delivery whose Beta block may not be usable."""
+    report = bundle.dashboard.get("beta_report")
+    cutoff = (report or {}).get("cutoff") if isinstance(report, dict) else None
+    if isinstance(cutoff, dict) and cutoff.get("cutoff"):
+        return cutoff["cutoff"]
+    days = [row["day"] for row in bundle.daily]
+    return max(days) if days else None
 
 
 def register_emin_historical_callbacks(app):
@@ -67,27 +98,31 @@ def register_emin_historical_callbacks(app):
         Output("emin-beta-group", "value"),
         Output("emin-history-unit", "options"),
         Output("emin-history-unit", "value"),
+        Output("emin-history-fallback", "children"),
         Input("client-selector", "value"),
         Input("user-info-store", "data"),
     )
     def load_report(client, user_data):
         empty_controls = ([], "__all__", [], None)
         if not _authorized_emin(client, user_data):
-            return None, None, _message(t("emin_history.emin_only")), *empty_controls
+            return None, None, _message(t("emin_history.emin_only")), *empty_controls, None
         try:
-            bundle = load_emin_historical_bundle()
+            selection = select_emin_historical()
         except FileNotFoundError:
-            return None, None, _message(t("emin_history.package_missing")), *empty_controls
+            return None, None, _message(t("emin_history.package_missing")), *empty_controls, None
         except (InvalidHistoricalBundle, OSError):
-            return None, None, _message(t("emin_history.package_invalid")), *empty_controls
+            return None, None, _message(t("emin_history.package_invalid")), *empty_controls, None
+        bundle = selection.bundle
+        banner = fallback_banner(delivery_cutoff(bundle)) if selection.fallback else None
         report = _scoped_report(bundle)
         if not report:
-            return None, None, _message(t("emin_beta.pending")), *empty_controls
+            # The notice about a package without Beta report: only when the Beta block is not valid for this run.
+            return None, {"run": bundle.run}, _message(t("emin_beta.pending")), *empty_controls, banner
         groups = [{"label": t("emin_beta.all_groups"), "value": "__all__"},
                   *[{"label": group, "value": group} for group in report["groups"]]]
         units = [{"label": unit, "value": unit} for unit in sorted(report["units"], key=str.casefold)]
-        return (cutoff_caption(report), {"run": bundle.run}, [fleet_summary(report), fleet_position(report)],
-                groups, "__all__", units, report["rows"][0]["unit"] if report["rows"] else None)
+        return (cutoff_header(report, bundle), {"run": bundle.run}, [fleet_summary(report), fleet_position(report, bundle.daily)],
+                groups, "__all__", units, report["rows"][0]["unit"] if report["rows"] else None, banner)
 
     @callback(
         Output("emin-history-sources", "children"),
@@ -100,14 +135,16 @@ def register_emin_historical_callbacks(app):
     )
     def update_chrome(package, tab, unit, client, user_data):
         """The Fuentes de Datos pill and the data notice follow the open tab (and, on Historial, the unit)."""
-        report = _get_report(client, user_data, package)
-        model = report.get("condition_model") if report else None
-        if not model:
+        bundle = _get_bundle(client, user_data, package)
+        report = _scoped_report(bundle) if bundle else None
+        if not report:
             return None, None
+        model = report.get("condition_model")
         row = unit_model_row(report, unit) if tab == "unit" else None
-        dates = row["source_dates"] if row else model.get("source_dates")
+        # Without the condition model the package publishes no last record per source.
+        dates = row["source_dates"] if row else (model.get("source_dates") if model else None)
         limits = limitations_of(report)
-        return (sources_pill(dates, limits, report["cutoff"]["cutoff"]),
+        return (sources_pill(dates, limits, report["cutoff"]["cutoff"], package=package_details(bundle, report)),
                 data_notice("unit" if tab == "unit" else "fleet", limits))
 
     @callback(
@@ -120,6 +157,35 @@ def register_emin_historical_callbacks(app):
     def update_ranking(group, package, client, user_data):
         report = _get_report(client, user_data, package)
         return fleet_ranking(report, group) if report else _message(t("emin_beta.pending"))
+
+    @callback(
+        Output(DAY_SELECT_ID, "options"),
+        Output(DAY_SELECT_ID, "value"),
+        Input("emin-beta-package", "data"),
+        State("client-selector", "value"),
+        State("user-info-store", "data"),
+    )
+    def load_daily_days(package, client, user_data):
+        """The days in the `daily.json` of the run; the operating day before the cut is selected."""
+        bundle = _get_bundle(client, user_data, package)
+        report = _scoped_report(bundle) if bundle else None
+        days = package_days(bundle.daily) if report else []
+        return day_options(days), default_day(days, report["cutoff"]["cutoff"] if report else None)
+
+    @callback(
+        Output(BODY_ID, "children"),
+        Input(DAY_SELECT_ID, "value"),
+        Input("emin-beta-package", "data"),
+        State("client-selector", "value"),
+        State("user-info-store", "data"),
+    )
+    def update_daily(day, package, client, user_data):
+        bundle = _get_bundle(client, user_data, package)
+        report = _scoped_report(bundle) if bundle else None
+        if not report:
+            return None
+        days = package_days(bundle.daily)
+        return daily_body(bundle, day if day in days else default_day(days, report["cutoff"]["cutoff"]))
 
     @callback(
         Output("emin-history-unit-header", "children"),
@@ -139,6 +205,7 @@ def register_emin_historical_callbacks(app):
         report = _get_report(client, user_data, package)
         if not report:
             return _message(t("emin_beta.pending")), None, None, None, None
+        audit_references(report, unit)
         return (unit_banner(report, unit), unit_summary(report, unit), unit_weekly(report, unit),
                 evidence_top(report, unit), oil_top(report, unit))
 

@@ -17,11 +17,13 @@ import dash_bootstrap_components as dbc
 from dash import html
 
 from dashboard.components.emin_fleet import is_new_or_worse, model_unavailable, movement_text, row_level
+from dashboard.components.emin_refs import resolve_record, resolve_records
 from dashboard.components.emin_ui import (
     UNIT_BANNER_ID, banded_gauge, card, day_label, disclosure, empty_note, expander, kpi_tile, level_bands,
     level_chip, level_label, long_day, meta_note, number, plain_gauge, previous_week, status_banner, week_monday,
     week_range,
 )
+from shared.risk_thresholds import from_condition_model
 from shared.severity import NEUTRAL_TIER, SEVERITY_TIERS
 from src.i18n import t
 
@@ -124,7 +126,9 @@ def unit_banner(report: dict, unit: str):
     row = unit_model_row(report, unit)
     level = row_level(row, report["condition_model"]) if row else None
     first, last = record_range(view)
-    return status_banner(unit, level, first, last, UNIT_BANNER_ID)
+    # Without the condition model there is no level to show: say so instead of "Sin evaluación".
+    text = None if report.get("condition_model") else t("emin_view.not_available")
+    return status_banner(unit, level, first, last, UNIT_BANNER_ID, level_text=text)
 
 
 # ── E2: Resumen de Condición and Qué destaca ─────────────────────────────────────────────────────
@@ -151,7 +155,7 @@ def _condition_tiles(report: dict, view: dict, row: dict) -> html.Div:
                                     ["0", str(gauge_edges[0]), str(gauge_edges[1]), f"{POINTS_GAUGE_MAX}+"],
                                     description=t("emin_view.gauge_points", points=number(points),
                                                   scale=POINTS_GAUGE_MAX, level=level_label(level))),
-                 caption=t("emin_view.tile_points_caption", threshold=model["threshold"])),
+                 caption=t("emin_view.tile_points_caption", threshold=from_condition_model(model).red_min)),
         kpi_tile(t("emin_view.tile_average"), number(average),
                  gauge=plain_gauge(average, AVERAGE_GAUGE_MAX,
                                    description=t("emin_view.gauge_average", value=number(average),
@@ -168,8 +172,8 @@ def _condition_tiles(report: dict, view: dict, row: dict) -> html.Div:
     ], className="eh-tiles eh-tiles--2x2")
 
 
-def _highlight_rows(report: dict, view: dict, row: dict) -> html.Div:
-    model = report["condition_model"]
+def _highlight_rows(report: dict, view: dict, row: Optional[dict], beta: Optional[dict] = None) -> html.Div:
+    model = report.get("condition_model")
     records = _records_by_id(view)
     first, _ = record_range(view)
     total_weeks = len(week_range(date.fromisoformat(first), week_monday(report["cutoff"]["week"]))) if first else 0
@@ -193,17 +197,98 @@ def _highlight_rows(report: dict, view: dict, row: dict) -> html.Div:
             html.Div(t("emin_view.group_weeks", count=len(weeks), week=weeks[-1]), className="eh-highlight__caption"),
             note,
         ], className="eh-highlight"))
-    current = row["current"] or {}
+    unit = beta["unit"] if beta else None
+    current = (row or {}).get("current") or {}
+    open_sum = (html.Div([html.Span(t("emin_view.open_sum")), html.Span(t("emin_view.open_sum_value",
+                          points=number(current.get("points")), level=level_label(row_level(row, model))))],
+                         className="eh-highlight__sum") if row is not None else None)
     return html.Div([
         html.Ul(items, className="eh-highlights") if items else empty_note(t("emin_view.no_recurring")),
         html.P(t("emin_view.points_dev_note"), className="eh-note") if items else None,
-        html.Div([html.Span(t("emin_view.open_sum")), html.Span(t("emin_view.open_sum_value",
-                  points=number(current.get("points")), level=level_label(row_level(row, model))))],
-                 className="eh-highlight__sum"),
+        _domain_rows(report, unit, view, beta) if unit else None,
+        _headline_records(report, unit, view) if unit else None,
+        open_sum,
         html.Nav([html.A(t("emin_view.link_evidence"), href="#evidencia"),
                   html.A(t("emin_view.link_oil"), href="#aceite")], className="eh-links",
                  **{"aria-label": t("emin_beta.unit_quick_links")}),
     ])
+
+
+def _beta_row(report: dict, unit: str) -> Optional[dict]:
+    return next((row for row in report["rows"] if row["unit"] == unit), None)
+
+
+def _published_tiles(report: dict, view: dict, row: dict) -> html.Div:
+    """The unit's published values when the condition model is absent: Promedio histórico (`rows[].points`),
+    the weekly change (`rows[].comparison`), the weeks with serious findings (`scoring_review`) and the
+    domain that contributes most (`score_drivers`)."""
+    comparison = row.get("comparison") or {}
+    status = "insufficient" if comparison.get("missing") or not comparison.get("status") else comparison["status"]
+    delta = comparison.get("delta")
+    history = (row.get("scoring_review") or {}).get("finding_history")
+    drivers = view.get("score_drivers") or []
+    top = drivers[0] if drivers else None
+    average = row.get("points")
+    return html.Div([
+        kpi_tile(t("emin_view.tile_average"), number(average),
+                 gauge=plain_gauge(average, AVERAGE_GAUGE_MAX,
+                                   description=t("emin_view.gauge_average", value=number(average),
+                                                 scale=AVERAGE_GAUGE_MAX)),
+                 caption=t("emin_view.tile_average_caption", scale=AVERAGE_GAUGE_MAX)),
+        kpi_tile(t("emin_view.tile_change"), html.Span([html.Span(className="eh-dot eh-dot--large", style={
+            "background": "#64748b"}), movement_text(status)], className="eh-kpi__phrase"),
+                 chip=_change_chip(status),
+                 caption=(t("emin_view.tile_change_delta", previous=comparison.get("previous_bucket") or "—",
+                            week=comparison.get("current_bucket") or report["cutoff"]["week"],
+                            delta=f"{delta:+.1f}") if delta is not None and status != "insufficient"
+                          else t("emin_view.tile_change_none"))),
+        kpi_tile(t("emin_view.tile_findings"),
+                 history["weeks"] if history else t("emin_view.not_available"),
+                 caption=(t("emin_view.tile_findings_caption", week=history["latest_week"] or "—",
+                            oil=history["oil_weeks"], safety=history["safety_weeks"]) if history else None)),
+        kpi_tile(t("emin_view.tile_main"), html.Span(top["domain"] if top else t("emin_view.not_available"),
+                                                      className="eh-kpi__phrase"),
+                 caption=t("emin_view.main_domain_caption", points=number(top["points"])) if top else None,
+                 class_name="eh-kpi--main"),
+    ], className="eh-tiles eh-tiles--2x2")
+
+
+def _domain_rows(report: dict, unit: str, view: dict, row: Optional[dict]):
+    """Points of each domain in the historical average (`score_drivers`); the example record of a domain is
+    shown when its id resolves, and left out (logged) when it does not."""
+    drivers = view.get("score_drivers") or []
+    if not drivers:
+        return None
+    index = {record["id"]: record for record in view["records"]}
+    items = []
+    for driver in drivers:
+        example = resolve_record(report, unit, driver.get("example_id"), "score_drivers.example_id", index=index)
+        note = (html.Div(" · ".join(filter(None, [day_label(example["day"]), example.get("component"),
+                                                  example.get("description")])), className="eh-highlight__caption")
+                if example else None)
+        items.append(html.Li([
+            html.Div([html.Strong(driver["domain"], className="eh-highlight__name"),
+                      html.Span(f"+{number(driver['points'])} pts", className="eh-chip")], className="eh-highlight__head"),
+            note,
+        ], className="eh-highlight"))
+    total = row.get("points") if row else None
+    return html.Div([
+        html.H4(t("emin_view.domains_title"), className="eh-subtitle"),
+        html.Ul(items, className="eh-highlights"),
+        html.P(t("emin_view.domains_note", total=number(total)), className="eh-note"),
+    ], id="emin-unit-domains")
+
+
+def _headline_records(report: dict, unit: str, view: dict):
+    records = resolve_records(report, unit, view.get("headline") or [], "headline")
+    if not records:
+        return None
+    return html.Div([
+        html.H4(t("emin_view.headline_title"), className="eh-subtitle"),
+        html.Ul([html.Li(" · ".join(filter(None, [day_label(record["day"]), component_label(record.get("component"))
+                                                  if record.get("component") else None, record.get("description")])))
+                 for record in records], className="eh-change-list"),
+    ], id="emin-unit-headline")
 
 
 def unit_summary(report: dict, unit: str):
@@ -211,15 +296,24 @@ def unit_summary(report: dict, unit: str):
     if view is None:
         return None
     if row is None:
-        return card(model_unavailable(), title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
-                    card_id="emin-unit-summary")
+        # No condition model: the summary card says so and keeps the published values; "Qué destaca" does
+        # not depend on the model and stays.
+        beta = _beta_row(report, unit)
+        return html.Div([
+            card([model_unavailable(), _published_tiles(report, view, beta) if beta else None],
+                 title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
+                 subtitle=t("emin_view.unit_summary_subtitle", unit=unit), card_id="emin-unit-summary"),
+            card(_highlight_rows(report, view, None, beta), title=t("emin_view.highlights_title"),
+                 icon="far fa-check-square", subtitle=t("emin_view.highlights_subtitle"),
+                 card_id="emin-unit-highlights"),
+        ], className="eh-pair")
     return html.Div([
         card(_condition_tiles(report, view, row), title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
              subtitle=t("emin_view.unit_summary_subtitle", unit=unit),
              aside=meta_note(t("emin_view.last_evidence"), long_day(_last_evidence(row, report))),
              card_id="emin-unit-summary"),
-        card(_highlight_rows(report, view, row), title=t("emin_view.highlights_title"), icon="far fa-check-square",
-             subtitle=t("emin_view.highlights_subtitle"), card_id="emin-unit-highlights"),
+        card(_highlight_rows(report, view, row, _beta_row(report, unit)), title=t("emin_view.highlights_title"),
+             icon="far fa-check-square", subtitle=t("emin_view.highlights_subtitle"), card_id="emin-unit-highlights"),
     ], className="eh-pair")
 
 

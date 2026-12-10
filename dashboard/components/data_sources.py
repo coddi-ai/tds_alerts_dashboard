@@ -107,10 +107,11 @@ def _entry(source: DataSource) -> html.Li:
     )
 
 
-def render_data_sources(sources: Sequence[DataSource], scope: str = "page") -> Optional[html.Div]:
+def render_data_sources(sources: Sequence[DataSource], scope: str = "page", footer=None) -> Optional[html.Div]:
     """The trigger button (label + `n/total` badge) and its popover, or ``None`` (nothing
     rendered) when the page has no data sources configured. `scope` keeps the element ids of two
-    popovers on one document apart."""
+    popovers on one document apart. `footer` is optional content under the list: a page that publishes
+    a versioned package shows its run, contract and dates there."""
     if not sources:
         return None
     scope = re.sub(r"[^A-Za-z0-9_-]", "-", scope) or "page"
@@ -155,6 +156,7 @@ def render_data_sources(sources: Sequence[DataSource], scope: str = "page") -> O
                 className="ds-popover__header",
             ),
             html.Ul([_entry(source) for source in sources], className="ds-popover__list"),
+            footer,
         ],
         id=popover_id,
         className="ds-popover",

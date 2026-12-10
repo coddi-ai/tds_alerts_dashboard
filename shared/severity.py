@@ -73,11 +73,17 @@ def condition_level_tone(level):
     return SEVERITY_TIERS[tier] if tier else NEUTRAL_TIER
 
 
-def classify_condition_level(points, alert_min, critical_min):
+def classify_condition_level(points, alert_min=None, critical_min=None):
     """Level of a Puntos de Riesgo value. `alert_min` / `critical_min` come from the published model
-    (11 and 29 in the pilot); ``None`` points mean the unit was not evaluated."""
+    (11 and 29 in the pilot); when omitted they come from `shared.risk_thresholds`, the one place that
+    also feeds the scatter zones and the e-mails. ``None`` points mean the unit was not evaluated."""
     if points is None:
         return None
+    if alert_min is None or critical_min is None:
+        from shared.risk_thresholds import get_risk_thresholds
+        limits = get_risk_thresholds()
+        alert_min = limits.alert_min if alert_min is None else alert_min
+        critical_min = limits.red_min if critical_min is None else critical_min
     if points >= critical_min:
         return "critical"
     if points >= alert_min:

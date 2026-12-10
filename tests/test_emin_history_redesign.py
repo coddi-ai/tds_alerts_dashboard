@@ -209,10 +209,59 @@ def test_scatter_colours_dots_by_level_and_labels_only_the_top_ranked():
     assert {label["unit"] for label in labels if label["top"]} == {"U1", "U2", "U3", "U4", "U5"}
     assert figure.layout.meta["levels"] == list(CONDITION_LEVELS)
     zones = {zone["key"]: zone for zone in figure.layout.meta["zones"]}
-    assert zones["recent_worsening"]["count"] == "2 equipos" and zones["healthy"]["count"] == "6 equipos"
-    assert zones["critical"]["count"] == "0 equipos"
-    assert sum(shape.type == "rect" for shape in figure.layout.shapes) == 4
-    assert "Umbral crítico · 29 puntos" in [annotation.text for annotation in figure.layout.annotations]
+    assert [zones[key]["label"] for key in ("green", "yellow", "red")] == [
+        "Seguimiento · hasta 10", "Alerta · 11 a 28", "Crítico · desde 29"]
+    # (x = cut points, y = previous average) per unit: U1 (40, 5) and U2 (30, 6) red; U3 (20, 7), U4 (15, 8),
+    # U5 (12, 9), U7 (3, 11) and U8 (0, 12) yellow; U6 (8, 10) is the only green one (10 still counts as green).
+    assert [zones[key]["count"] for key in ("green", "yellow", "red")] == ["1 equipo", "5 equipos", "2 equipos"]
+    assert sum(shape.type == "rect" for shape in figure.layout.shapes) == 3
+    assert "Umbral crítico · 29 puntos" not in [annotation.text for annotation in figure.layout.annotations]
+
+
+def test_scatter_has_three_zones_painted_from_the_origin_and_no_quadrants():
+    _, _, figure = _scatter([_condition_row("A", 5, 1.0, 1.0, 1), _condition_row("B", 40, 3.0, 2.0, 2)])
+    rects = [shape for shape in figure.layout.shapes if shape.type == "rect"]
+    tones = [condition_level_tone(level)["bg"] for level in ("critical", "alert", "monitor")]  # painted in this order
+    assert [shape.fillcolor for shape in rects] == tones
+    assert [(shape.x0, shape.y0) for shape in rects] == [(0, 0)] * 3
+    assert [(shape.x1, shape.y1) for shape in rects[1:]] == [(29, 29), (10, 10)]
+    lines = [shape for shape in figure.layout.shapes if shape.type == "line"]
+    assert sorted((line.x0 == line.x1, line.x0 if line.x0 == line.x1 else line.y0) for line in lines) == [
+        (False, 10), (False, 29), (True, 10), (True, 29)]
+    assert all(line.line.dash == "dash" for line in lines)
+    assert sorted(annotation.text for annotation in figure.layout.annotations) == ["10", "10", "29", "29"]
+    names = " ".join(str(zone["label"]) for zone in figure.layout.meta["zones"])
+    for old in ("Estables", "Mejoraron", "Empeoraron", "sostenidos"):
+        assert old not in names
+
+
+@pytest.mark.parametrize("points, average, zone", [
+    (10, 10, "green"), (10.1, 5, "yellow"), (28.9, 28.9, "yellow"), (29, 0, "red"), (0, 29, "red")])
+def test_scatter_zone_counts_follow_the_boundary_rule(points, average, zone):
+    model, usable, _ = _scatter([_condition_row("A", points, average, average, 1)])
+    counts = emin_fleet._zone_counts(model, usable)
+    assert counts[zone] == 1 and sum(counts.values()) == 1
+
+
+def test_a_low_score_with_a_high_historical_average_sits_in_the_red_zone_with_its_own_level_colour():
+    rows = [_condition_row("A", 5, 31.0, 31.0, 1), _condition_row("B", 40, 3.0, 2.0, 2)]
+    model, usable, figure = _scatter(rows)
+    assert emin_fleet._zone_counts(model, usable)["red"] == 2
+    a_trace = next(trace for trace in figure.data if "A" in [point[0] for point in trace.customdata])
+    assert a_trace.name == "Seguimiento"  # not counted as critical: its level is the unit's own
+    position = fleet_position(_report(rows))
+    assert [_text(button) for button in _walk(position) if "data-eh-level-filter" in _props(button)] == [
+        "Crítico 1", "Alerta 0", "Seguimiento 1", "Sin hallazgos 0"]
+
+
+def test_scatter_thresholds_come_from_the_package_and_the_shared_constants():
+    rows = [_condition_row("A", 8, 8.0, 8.0, 1)]
+    model = _report(rows)["condition_model"]
+    assert emin_fleet._zone_counts(model, emin_fleet._scatter_rows(model)) == {"green": 1, "yellow": 0, "red": 0}
+    model["alert_threshold"], model["threshold"] = 6, 8  # the package publishes other limits: 5 and 8
+    assert emin_fleet._zone_counts(model, emin_fleet._scatter_rows(model)) == {"green": 0, "yellow": 0, "red": 1}
+    del model["alert_threshold"]  # not published any more: the shared constants (10, 29) apply
+    assert emin_fleet._zone_counts(model, emin_fleet._scatter_rows(model)) == {"green": 1, "yellow": 0, "red": 0}
 
 
 def test_filter_buttons_carry_counts_and_pressed_state_and_match_the_tiles():
@@ -224,13 +273,18 @@ def test_filter_buttons_carry_counts_and_pressed_state_and_match_the_tiles():
     assert [_text(button) for button in all_buttons] == ["Crítico 1", "Alerta 1", "Seguimiento 1", "Sin hallazgos 1"]
     graph = next(node for node in _walk(position) if type(node).__name__ == "Graph")
     wrapper = next(node for node in _walk(position) if _props(node).get("role") == "img")
-    assert "Estables 3" in _props(wrapper)["aria-label"] and "Empeoraron 1" in _props(wrapper)["aria-label"]
+    # CT-1 (36, 8) red, CT-2 (20, 7) yellow, CT-3 (5, 1) green, CT-4 (0, 0) green: the zones add up to 4.
+    label = _props(wrapper)["aria-label"]
+    assert "Seguimiento · hasta 10 2" in label and "Alerta · 11 a 28 1" in label and "Crítico · desde 29 1" in label
     assert graph.figure is not None
     checkbox = next(node for node in _walk(position) if _props(node).get("id") == "emin-beta-jackknife-show-names")
     assert _props(checkbox)["label"] == "Mostrar todos los nombres" and _props(checkbox)["value"] is False
+    text = _text(position)
+    assert "verde hasta 10 en ambos ejes" in text and "El color del punto es el nivel actual del equipo" in text
+    for old in ("Estables", "Mejoraron", "Empeoraron", "Críticos sostenidos"):
+        assert old not in text
 
 
-# ── Flota: ranking ───────────────────────────────────────────────────────────────────────────────
 def _many_units():
     rows, rank = [], 0
     for points, count in ((60, 9), (20, 5), (5, 3), (0, 1)):
