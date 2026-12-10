@@ -73,24 +73,22 @@ MAILING_SCHEDULES: Dict[str, dict] = {
     # went out empty: EMIN's alerts reach the server with a median delay of ~53 h (34 h at best; of 35
     # new alerts measured, only 2 were there the next morning), so the previous day was empty at send
     # time almost every time. A whole previous Monday-Sunday week is what the data can honestly fill.
-    # 12:00 and not 08:30: EMIN's CSV reaches S3 around 11:10 and its daily partitioner runs at 11:30
-    # (MAILING_PARTITION_DEPENDENCY below), so the e-mail leaves that run 30 minutes.
-    "emin": {"frequency": "weekly", "weekday": "wednesday", "time": "12:00"},
-    # 08:30: the weekly partitioner runs at 08:00, one hour after the 07:00 alert creation
-    # (src/data/partition_scheduler.py). The time leaves the partitioner time to finish; it is NOT what
-    # keeps the order: see MAILING_PARTITION_DEPENDENCY.
+    # 12:30: EMIN's CSV reaches S3 around 11:10 and the partitioner reconciles at 12:00 (four runs a day,
+    # src/data/partition_scheduler.py), so the e-mail leaves that run 30 minutes. It was 12:00, which was the
+    # time of the run itself. What keeps the order is MAILING_PARTITION_DEPENDENCY, not the clock.
+    "emin": {"frequency": "weekly", "weekday": "wednesday", "time": "12:30"},
+    # 08:30: the 08:00 partitioner run follows the 07:00 alert creation by an hour (the capstone CSV lands about
+    # 07:30) and leaves the e-mail 30 minutes. The time leaves the partitioner time to finish; it is NOT what keeps
+    # the order: see MAILING_PARTITION_DEPENDENCY.
     "capstone": {"frequency": "weekly", "weekday": "wednesday", "time": "08:30"},
 }
 
-# The partitioner job whose run each client's scheduled e-mail needs. Before building, the scheduled
-# send checks that this period's run finished OK (the status the partitioner records); if it failed,
-# is still running or never ran, the e-mail is NOT sent and the reason is logged as an error. No retry.
-#   weekly: the run of the week of the send date; daily: the run of the send date itself.
+# The clients whose scheduled e-mail depends on the partitioner. Before building, the scheduled send looks at the
+# newest partitioner run scheduled at or before its send time that day (the 08:00 run for capstone's 08:30, the 12:00
+# run for EMIN's 12:30): that run must have finished OK AND have found the client's alerts complete in the partitions
+# and in S3. Otherwise the e-mail is NOT sent and the reason is logged as an error. No retry.
 # A client missing here has no dependency (the check is not made).
-MAILING_PARTITION_DEPENDENCY: Dict[str, str] = {
-    "emin": "daily",
-    "capstone": "weekly",
-}
+MAILING_PARTITION_DEPENDENCY: frozenset = frozenset({"emin", "capstone"})
 
 # Clients whose scheduled e-mail also needs ALERTS to exist: before building, the period's partitions must hold
 # at least one alert of the client, otherwise the e-mail is NOT sent (error logged, no retry): the weekly
@@ -106,6 +104,34 @@ MAILING_REQUIRE_ALERTS: frozenset = frozenset({"capstone"})
 # >>> real audience. To put Emin live, make this `frozenset()`. It never affects the manual send,
 # >>> where the admin picks the recipients (any registry contact, every environment).
 SCHEDULED_TECHNICAL_ONLY_CLIENTS = frozenset({"emin"})
+
+# ---------------------------------------------------------------------------
+# One e-mail per high-severity alert (documentation/mailling/05_high_severity_alert_email.md)
+# ---------------------------------------------------------------------------
+
+# The clients that get ONE e-mail per alert whose `Severidad` is Alta. A client that is not listed gets nothing:
+# the feature is OFF by default, and turning it on for another client is adding its key here (no code change), as
+# long as that client's consolidated_alerts.csv has the `Severidad` column. The recipients are the ones of the
+# client's weekly summary (`recipients.scheduled_emails`), so they follow `SCHEDULED_TECHNICAL_ONLY_CLIENTS` too.
+HIGH_SEVERITY_ALERT_CLIENTS: frozenset = frozenset({"emin"})
+
+# The check runs this long after each partitioner slot (08:00, 12:00, 16:00 and 20:00 -> 08:30, 12:30, 16:30 and
+# 20:30): the same offset the weekly summary uses. What keeps the order is the partitioner-run gate, not the clock.
+HIGH_SEVERITY_CHECK_OFFSET_MINUTES = 30
+
+# The published column and the value that triggers an e-mail. The value is compared ignoring case, accents and
+# surrounding spaces; any other value (or an empty one) never triggers one.
+HIGH_SEVERITY_COLUMN = "Severidad"
+HIGH_SEVERITY_VALUE = "alta"
+
+# Support contact printed in the footer of the e-mail (a `mailto:` link).
+HIGH_SEVERITY_SUPPORT_EMAIL = "tds@coddi.ai"
+
+
+def high_severity_enabled(client: Optional[str]) -> bool:
+    """Is the one-e-mail-per-high-severity-alert feature on for this client?"""
+    return normalize_client(client) in HIGH_SEVERITY_ALERT_CLIENTS
+
 
 # Refresh `data/` from S3 (the app's own startup sync) right before a scheduled email is built, so a
 # process that has been up for days does not send a summary from stale files. Failure never blocks

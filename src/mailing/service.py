@@ -289,13 +289,21 @@ def send_manual(
 
 def partition_dependency_problem(client: str, scheduled_date: date) -> Optional[str]:
     """Why the scheduled e-mail cannot be built from the partitions yet, or None (see
-    `config.MAILING_PARTITION_DEPENDENCY`). The run status is the one the partitioner records."""
-    job = config.MAILING_PARTITION_DEPENDENCY.get(config.normalize_client(client))
-    if job is None:
+    `config.MAILING_PARTITION_DEPENDENCY`).
+
+    The newest partitioner run scheduled at or before the e-mail's send time that day must have finished OK and have
+    found this client complete (the status the partitioner records); the run is not chosen by the client or the
+    weekday but by the clock, so a new send time follows the right run without touching this function.
+    """
+    key = config.normalize_client(client)
+    if key not in config.MAILING_PARTITION_DEPENDENCY:
+        return None
+    schedule = config.get_schedule(key)
+    if schedule is None:
         return None
     from src.data import partition_scheduler  # imported here: the data layer imports this package's config
 
-    return partition_scheduler.partition_run_problem(job, scheduled_date)
+    return partition_scheduler.partition_run_problem(key, scheduled_date, periods.parse_time(schedule["time"]))
 
 
 def alerts_generated_problem(client: str, scheduled_date: date) -> Optional[str]:

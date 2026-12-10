@@ -257,7 +257,7 @@ def test_render_in_production_prechecks_client_and_management(flask_app, product
     state, _ = render(flask_app)
     assert state["main_style"] == {} and state["unavailable"] == ""
     assert state["title"] == "Resumen Semanal de Alertas"
-    assert state["subtitle"] == "Emin · se envía automáticamente los miércoles a las 12:00 (hora de Chile)."
+    assert state["subtitle"] == "Emin · se envía automáticamente los miércoles a las 12:30 (hora de Chile)."
     assert state["subject"].startswith("[CODDI] Monitoreo de Alertas ")
     assert state["rendered_for"] == "emin"
     assert state["t_client"] == "Cliente · Emin" and state["t_tech"] == "Coddi · Técnico" and state["t_mgmt"] == "Coddi · Gerencia"

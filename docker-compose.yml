@@ -65,11 +65,13 @@ services:
     restart: unless-stopped
 
   # NOTA: no hay servicio `alerts-partitioner`. El particionado de alertas (y de la telemetria por
-  # alerta) lo corre la propia app en segundo plano, igual que el envio de correos: miercoles 08:00
-  # (todos los clientes) y, para EMIN, todos los dias 11:30, America/Santiago; el resumen de alertas
-  # sale a las 08:30 y solo si esa corrida termino bien. Ver src/data/partition_scheduler.py. Solo
+  # alerta) lo corre la propia app en segundo plano, igual que el envio de correos: todos los dias a las
+  # 08:00, 12:00, 16:00 y 20:00 (America/Santiago, ALERT_PARTITIONS_TIMES), para todo cliente con un
+  # consolidated_alerts.csv. Cada corrida compara el CSV con las particiones, repara lo que difiere y verifica S3;
+  # el resumen de alertas sale despues (Capstone 08:30, EMIN 12:30) y solo si la corrida previa termino bien y el
+  # cliente quedo completo. Ver src/data/partition_scheduler.py. Solo
   # corre con DEPLOY_STATUS=POC/production (nunca en este compose de desarrollo, donde ./data va :ro).
-  # Las variables ALERT_PARTITIONS_* (zona, dia, hora, clientes diarios, bucket/prefijo S3) se leen del
+  # Las variables ALERT_PARTITIONS_* (zona, horas, bucket/prefijo S3) se leen del
   # entorno de la app. scripts/partition_alerts.py sigue siendo la herramienta manual (--backfill,
   # --validate, --sync-s3, --verify-s3); ya no esta agendado.
   # Tampoco hay servicio para el estado de flota de la pestana General: la propia app corre

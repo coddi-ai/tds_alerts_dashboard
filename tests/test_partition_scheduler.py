@@ -1,17 +1,18 @@
 """In-app schedule of the alert partitioner (src/data/partition_scheduler.py) and the e-mail's dependency on it.
 
-The partitioner runs inside the app (Wednesday 08:00, EMIN daily 11:30, America/Santiago), once per
-schedule across workers, in the background; the alert-summary e-mail (Wednesday 08:30) only goes out when
-this period's run finished OK.
+The partitioner runs inside the app four times a day (08:00, 12:00, 16:00, 20:00, America/Santiago) for every
+client, once per slot across workers, in the background; the alert-summary e-mail (Capstone Wednesday 08:30, EMIN
+Wednesday 12:30) only goes out when the newest run before it finished OK and found its client complete.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as day_time, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -31,9 +32,9 @@ def at(day: date, hour: int, minute: int = 0) -> datetime:
 
 @pytest.fixture(autouse=True)
 def hermetic(monkeypatch, tmp_path):
-    for name in ("ALERT_PARTITIONS_TIMEZONE", "ALERT_PARTITIONS_WEEKDAY", "ALERT_PARTITIONS_TIME",
-                 "ALERT_PARTITIONS_DAILY_CLIENTS", "ALERT_PARTITIONS_DAILY_TIME", "ALERT_PARTITIONS_GRACE_MINUTES",
-                 "ALERT_PARTITIONS_SCHEDULER_ENABLED", "ALERT_PARTITIONS_TIMEOUT_SECONDS"):
+    for name in ("ALERT_PARTITIONS_TIMEZONE", "ALERT_PARTITIONS_TIMES", "ALERT_PARTITIONS_GRACE_MINUTES",
+                 "ALERT_PARTITIONS_SCHEDULER_ENABLED", "ALERT_PARTITIONS_TIMEOUT_SECONDS",
+                 "ALERT_PARTITIONS_REFRESH_SOURCE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(config, "_DOTENV_LOADED", True)  # no real .env
     monkeypatch.setenv("DEPLOY_STATUS", "test")
@@ -53,10 +54,23 @@ def production(monkeypatch):
     monkeypatch.setenv("DEPLOY_STATUS", "POC")
 
 
-def fake_runner(code=0, calls=None):
+DONE = {"complete": {"status": "complete", "s3": "ok"}}
+ALL_COMPLETE = {"capstone": {"status": "complete", "s3": "ok"}, "emin": {"status": "repaired", "s3": "ok", "repaired": 3}}
+SLOT = "partition_0800"
+
+
+def fake_runner(code=0, calls=None, clients=None):
+    """A stand-in for the script: exit ``code`` and leave the per-client result file like ``--result-file`` does
+    (every client complete unless ``clients`` says otherwise)."""
+    clients = ALL_COMPLETE if clients is None else clients
+
     def runner(command, timeout):
         if calls is not None:
             calls.append((list(command), timeout))
+        if "--result-file" in command:
+            path = command[command.index("--result-file") + 1]
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"exit_code": code, "clients": clients}, handle)
         return code
     return runner
 
@@ -64,55 +78,64 @@ def fake_runner(code=0, calls=None):
 # --------------------------------------------------------------------------- settings and schedule
 
 
-def test_defaults_are_wednesday_0800_and_emin_daily_1030_in_santiago():
+def hhmm(at):
+    return at.strftime("%H:%M")
+
+
+def test_the_default_schedule_is_four_runs_a_day_in_santiago():
     settings = ps.load_settings()
-    assert (settings.timezone, settings.weekday, settings.weekly_time.strftime("%H:%M")) == ("America/Santiago", 2, "08:00")
-    assert (settings.daily_clients, settings.daily_time.strftime("%H:%M")) == (("emin",), "11:30")
+    assert settings.timezone == "America/Santiago"
+    assert [hhmm(t) for t in settings.times] == ["08:00", "12:00", "16:00", "20:00"]
+    assert settings.refresh_source is True
 
 
-def test_the_schedule_is_configurable_from_the_environment(monkeypatch):
+def test_the_four_times_come_from_one_environment_variable(monkeypatch):
     monkeypatch.setenv("ALERT_PARTITIONS_TIMEZONE", "UTC")
-    monkeypatch.setenv("ALERT_PARTITIONS_WEEKDAY", "thursday")
-    monkeypatch.setenv("ALERT_PARTITIONS_TIME", "05:30")
-    monkeypatch.setenv("ALERT_PARTITIONS_DAILY_CLIENTS", "emin, cda")
-    monkeypatch.setenv("ALERT_PARTITIONS_DAILY_TIME", "11:15")
+    monkeypatch.setenv("ALERT_PARTITIONS_TIMES", "20:00, 06:30,12:00,12:00")
     settings = ps.load_settings()
-    assert (settings.timezone, settings.weekday, settings.weekly_time.strftime("%H:%M")) == ("UTC", 3, "05:30")
-    assert (settings.daily_clients, settings.daily_time.strftime("%H:%M")) == (("emin", "cda"), "11:15")
-    monkeypatch.setenv("ALERT_PARTITIONS_DAILY_CLIENTS", "none")
-    assert ps.load_settings().daily_clients == ()
+    assert settings.timezone == "UTC" and [hhmm(t) for t in settings.times] == ["06:30", "12:00", "20:00"]  # sorted, distinct
+    monkeypatch.setenv("ALERT_PARTITIONS_TIMES", "eight o'clock")  # a typo must not stop the partitioner for good
+    assert [hhmm(t) for t in ps.load_settings().times] == ["08:00", "12:00", "16:00", "20:00"]
 
 
-def test_the_weekly_job_is_due_on_wednesday_from_0800_for_the_grace_window_only():
-    assert ps.due_job_dates(at(WEDNESDAY, 7, 59)) == []
-    assert ps.due_job_dates(at(WEDNESDAY, 8, 0)) == [("weekly", WEDNESDAY)]
-    assert ps.due_job_dates(at(WEDNESDAY, 8, 14)) == [("weekly", WEDNESDAY)]
-    assert ps.due_job_dates(at(WEDNESDAY, 8, 15)) == []
-    for offset in (1, 2, 3, 4, 5, 6):  # Thursday .. Tuesday: not at 08:00
-        assert ps.due_job_dates(at(WEDNESDAY + timedelta(days=offset), 8, 0)) == []
-
-
-def test_the_daily_job_is_due_every_day_at_1130_and_can_be_switched_off(monkeypatch):
-    for offset in range(7):
-        day = WEDNESDAY + timedelta(days=offset)
-        assert ("daily", day) in ps.due_job_dates(at(day, 11, 30))
-        assert ps.due_job_dates(at(day, 11, 29)) == []
-    monkeypatch.setenv("ALERT_PARTITIONS_DAILY_CLIENTS", "none")
+def test_the_old_weekly_and_daily_settings_are_gone(monkeypatch):
+    for name in ("weekday", "weekly_time", "daily_clients", "daily_time"):
+        assert not hasattr(ps.load_settings(), name)
+    monkeypatch.setenv("ALERT_PARTITIONS_WEEKDAY", "thursday")  # a left-over variable of a deployment: ignored
+    monkeypatch.setenv("ALERT_PARTITIONS_DAILY_CLIENTS", "emin")
     assert ps.due_job_dates(at(WEDNESDAY, 11, 30)) == []
+    assert not any(name in ("weekly", "daily") for name, _ in ps.due_job_dates(at(WEDNESDAY, 8, 0)))
+
+
+@pytest.mark.parametrize("hour, job", [(8, "partition_0800"), (12, "partition_1200"), (16, "partition_1600"), (20, "partition_2000")])
+def test_a_slot_is_due_every_day_from_its_time_for_the_grace_window_only(hour, job):
+    for offset in range(7):  # every weekday, not only Wednesday
+        day = WEDNESDAY + timedelta(days=offset)
+        assert ps.due_job_dates(at(day, hour, 0)) == [(job, day)]
+        assert ps.due_job_dates(at(day, hour, 14)) == [(job, day)]
+        assert ps.due_job_dates(at(day, hour, 15)) == []
+        assert ps.due_job_dates(at(day, hour - 1, 59)) == []
+
+
+def test_only_those_four_moments_start_a_partitioner_run():
+    due = [(h, m) for h in range(24) for m in range(0, 60, 5) if ps.due_job_dates(at(WEDNESDAY, h, m))]
+    names = {h for h, m in due}
+    assert names == {8, 10, 12, 16, 20}  # 10 = the fleet status job, which is not a partitioner run
+    assert [job for h in (10,) for job, _ in ps.due_job_dates(at(WEDNESDAY, h, 30))] == ["fleet_status"]
 
 
 @pytest.mark.parametrize("zone", ["Asia/Tokyo", "America/New_York", "UTC", "Pacific/Auckland"])
 def test_the_hour_is_chile_time_whatever_the_machine_zone(zone):
     machine = ZoneInfo(zone)
-    assert ps.due_job_dates(at(WEDNESDAY, 8, 0).astimezone(machine)) == [("weekly", WEDNESDAY)]
+    assert ps.due_job_dates(at(WEDNESDAY, 8, 0).astimezone(machine)) == [(SLOT, WEDNESDAY)]
     assert ps.due_job_dates(at(WEDNESDAY, 7, 59).astimezone(machine)) == []
 
 
 def test_the_wall_clock_hour_holds_across_the_chile_daylight_saving_change():
     before, after = date(2026, 9, 2), date(2026, 9, 9)  # Wednesdays; winter (UTC-4) and summer (UTC-3)
     assert at(before, 8).utcoffset() != at(after, 8).utcoffset()
-    assert ps.due_job_dates(at(before, 8)) == [("weekly", before)]
-    assert ps.due_job_dates(at(after, 8)) == [("weekly", after)]
+    assert ps.due_job_dates(at(before, 8)) == [(SLOT, before)]
+    assert ps.due_job_dates(at(after, 8)) == [(SLOT, after)]
 
 
 def test_the_scheduler_starts_only_in_production_and_can_be_switched_off(production, monkeypatch, caplog):
@@ -139,31 +162,46 @@ def test_in_production_it_starts_once_and_stops(production):
 # --------------------------------------------------------------------------- what runs
 
 
-def test_the_weekly_job_runs_every_client_and_the_daily_one_only_the_daily_clients():
-    weekly, daily = ps.build_command("weekly"), ps.build_command("daily")
-    assert weekly[1] == daily[1] == str(ps.SCRIPT_PATH) and weekly[0] == sys.executable
-    assert weekly[2:] == []  # no --client: every client found
-    assert daily[2:] == ["--client", "emin"]
-    for command in (weekly, daily):
-        assert "--backfill" not in command and "--sync-s3" not in command  # the normal weekly run, which syncs by itself
+def test_a_slot_runs_every_client_with_the_source_refresh_and_a_result_file():
+    command = ps.build_command(SLOT, day=WEDNESDAY)
+    assert command[0] == sys.executable and command[1] == str(ps.SCRIPT_PATH)
+    assert "--client" not in command  # no per-client list: the script discovers every client with a CSV
+    assert "--refresh-source" in command
+    assert command[command.index("--result-file") + 1] == str(ps.result_file(SLOT, WEDNESDAY))
+    assert "--backfill" not in command and "--sync-s3" not in command  # the normal run, which syncs by itself
 
 
-def test_run_job_runs_the_script_and_records_the_status():
+def test_the_source_refresh_can_be_switched_off(monkeypatch):
+    monkeypatch.setenv("ALERT_PARTITIONS_REFRESH_SOURCE", "false")
+    assert "--refresh-source" not in ps.build_command(SLOT, day=WEDNESDAY)
+
+
+def test_run_job_runs_the_script_and_records_the_status_and_the_clients():
     calls = []
-    assert ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0, calls)) == "ok"
+    assert ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0, calls)) == "ok"
     (command, timeout), = calls
     assert command[1].endswith("partition_alerts.py") and timeout == ps.DEFAULT_TIMEOUT_SECONDS
-    marker = ps.read("weekly", WEDNESDAY)
+    marker = ps.read(SLOT, WEDNESDAY)
     assert marker["status"] == "ok" and marker["exit_code"] == 0 and "started_at" in marker and "finished_at" in marker
+    assert marker["clients"]["capstone"]["status"] == "complete" and marker["clients"]["emin"]["repaired"] == 3
+    assert not ps.result_file(SLOT, WEDNESDAY).exists()  # consumed
 
 
 @pytest.mark.parametrize("code", [1, 2])
 def test_a_failed_run_is_an_error_in_the_log_and_in_the_status(code, caplog):
     with caplog.at_level(logging.ERROR):
-        assert ps.run_job("weekly", WEDNESDAY, runner=fake_runner(code)) == "failed"
-    assert ps.read("weekly", WEDNESDAY)["status"] == "failed" and ps.read("weekly", WEDNESDAY)["exit_code"] == code
+        assert ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(code)) == "failed"
+    assert ps.read(SLOT, WEDNESDAY)["status"] == "failed" and ps.read(SLOT, WEDNESDAY)["exit_code"] == code
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert any("FAILED" in m and f"exit status {code}" in m for m in errors)
+
+
+def test_a_run_that_exits_zero_but_reports_an_incomplete_client_is_failed(caplog):
+    clients = {"capstone": {"status": "complete", "s3": "ok"}, "cda": {"status": "incomplete", "s3": "skipped"}}
+    with caplog.at_level(logging.ERROR):
+        assert ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0, clients=clients)) == "failed"
+    assert "cda" in ps.read(SLOT, WEDNESDAY)["detail"]
+    assert any("not complete" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
 
 
 def test_a_crashing_run_is_recorded_as_failed_and_never_raises(caplog):
@@ -171,21 +209,28 @@ def test_a_crashing_run_is_recorded_as_failed_and_never_raises(caplog):
         raise OSError("no python")
 
     with caplog.at_level(logging.ERROR):
-        assert ps.run_job("weekly", WEDNESDAY, runner=boom) == "failed"
-    assert ps.read("weekly", WEDNESDAY)["status"] == "failed"
+        assert ps.run_job(SLOT, WEDNESDAY, runner=boom) == "failed"
+    assert ps.read(SLOT, WEDNESDAY)["status"] == "failed"
 
 
 def test_a_run_is_never_retried():
     calls = []
-    assert ps.run_job("weekly", WEDNESDAY, runner=fake_runner(2, calls)) == "failed"
-    assert ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0, calls)) == "skipped"  # same day: the marker holds
+    assert ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(2, calls)) == "failed"
+    assert ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0, calls)) == "skipped"  # same slot, same day: the marker holds
     assert len(calls) == 1
 
 
-def test_a_job_with_no_daily_client_is_skipped(monkeypatch):
-    monkeypatch.setenv("ALERT_PARTITIONS_DAILY_CLIENTS", "none")
+def test_each_slot_has_its_own_record_and_runs_once():
+    """No slot runs twice, and one slot never uses up another's marker."""
     calls = []
-    assert ps.run_job("daily", WEDNESDAY, runner=fake_runner(0, calls)) == "skipped" and calls == []
+    for job in ("partition_0800", "partition_1200", "partition_1600", "partition_2000"):
+        assert ps.run_job(job, WEDNESDAY, runner=fake_runner(0, calls)) == "ok"
+        assert ps.run_job(job, WEDNESDAY, runner=fake_runner(0, calls)) == "skipped"
+    assert len(calls) == 4
+    assert {ps.read(job, WEDNESDAY)["status"] for job in ("partition_0800", "partition_1200", "partition_1600", "partition_2000")} == {"ok"}
+    assert ps.run_job("partition_0800", WEDNESDAY + timedelta(days=1), runner=fake_runner(0, calls)) == "ok"  # the next day is new
+    names = sorted(path.name for path in ps.get_state_dir().glob("partitions_partition_*"))
+    assert len(names) == 5 and names[0].startswith("partitions_partition_0800_2026-12-02")
 
 
 # --------------------------------------------------------------------------- once per schedule (workers / restarts)
@@ -200,7 +245,7 @@ def test_the_same_run_from_many_threads_happens_once():
         return 0
 
     results = []
-    threads = [threading.Thread(target=lambda: results.append(ps.run_job("weekly", WEDNESDAY, runner=slow))) for _ in range(12)]
+    threads = [threading.Thread(target=lambda: results.append(ps.run_job(SLOT, WEDNESDAY, runner=slow))) for _ in range(12)]
     for t in threads:
         t.start()
     time.sleep(0.2)
@@ -211,7 +256,7 @@ def test_the_same_run_from_many_threads_happens_once():
 
 
 def test_the_marker_survives_a_restart_so_no_run_is_repeated():
-    assert ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0)) == "ok"
+    assert ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0)) == "ok"
     ps.stop_partition_scheduler()  # a "restart": new process state, same marker directory
     scheduler = ps.PartitionScheduler()
     calls = []
@@ -228,7 +273,7 @@ def test_two_processes_racing_for_the_same_marker_run_it_once(tmp_path):
 
     code = (
         "import os, sys; sys.path.insert(0, %r); from datetime import date; from src.data import partition_scheduler as ps; "
-        "print('won' if ps.claim('weekly', date(2026, 12, 2)) else 'lost')" % str(ps.REPOSITORY_ROOT)
+        "print('won' if ps.claim('partition_1200', date(2026, 12, 2)) else 'lost')" % str(ps.REPOSITORY_ROOT)
     )
     env = dict(__import__("os").environ, ALERT_PARTITIONS_STATE_DIR=str(tmp_path / "shared"), PYTHONPATH=str(ps.REPOSITORY_ROOT))
     procs = [subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, text=True) for _ in range(6)]
@@ -248,13 +293,25 @@ def test_a_tick_returns_immediately_while_the_job_runs_in_the_background():
 
     scheduler = ps.PartitionScheduler(runner=slow)
     t0 = time.monotonic()
-    assert scheduler.tick(at(WEDNESDAY, 8, 0)) == [("weekly", WEDNESDAY)]
+    assert scheduler.tick(at(WEDNESDAY, 8, 0)) == [(SLOT, WEDNESDAY)]
     assert time.monotonic() - t0 < 1.0  # the loop (and the app) was not held
     assert started.wait(2)
     assert scheduler.tick(at(WEDNESDAY, 8, 1)) == []  # not launched twice
     release.set()
     for w in list(scheduler._workers):
         w.join(2)
+
+
+def test_a_whole_day_of_ticks_starts_each_slot_once():
+    started = []
+    scheduler = ps.PartitionScheduler(runner=lambda job, day: started.append(job) or "ok")
+    moment = at(WEDNESDAY, 0, 0)
+    while moment.date() == WEDNESDAY:
+        scheduler.tick(moment)
+        moment += timedelta(seconds=30)
+    for w in list(scheduler._workers):
+        w.join(2)
+    assert sorted(started) == ["fleet_status", "partition_0800", "partition_1200", "partition_1600", "partition_2000"]
 
 
 def test_the_real_runner_streams_the_script_log_and_returns_its_exit_status(caplog):
@@ -272,48 +329,72 @@ def test_a_run_that_exceeds_the_timeout_is_killed_and_fails():
 
 
 # --------------------------------------------------------------------------- the run status the e-mail reads
+# Capstone's e-mail is at 08:30 (the 08:00 run), EMIN's at 12:30 (the 12:00 run).
+
+CAPSTONE_TIME, EMIN_TIME = day_time(8, 30), day_time(12, 30)
 
 
 def test_no_run_means_the_email_must_not_go():
-    assert "did not run" in ps.partition_run_problem("weekly", WEDNESDAY)
-    assert "did not run" in ps.partition_run_problem("daily", WEDNESDAY)
+    assert "did not run" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)
+    assert "did not run" in ps.partition_run_problem("emin", WEDNESDAY, EMIN_TIME)
 
 
 def test_a_run_still_running_or_interrupted_blocks_the_email():
-    assert ps.claim("weekly", WEDNESDAY)  # claimed, never finished
-    assert "not finished" in ps.partition_run_problem("weekly", WEDNESDAY)
+    assert ps.claim(SLOT, WEDNESDAY)  # claimed, never finished
+    assert "not finished" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)
 
 
 def test_a_failed_run_blocks_the_email_and_says_so():
-    ps.run_job("weekly", WEDNESDAY, runner=fake_runner(2))
-    assert "failed (exit status 2)" in ps.partition_run_problem("weekly", WEDNESDAY)
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(2))
+    assert "failed (exit status 2)" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)
 
 
-def test_a_successful_run_lets_the_email_go():
-    ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0))
-    assert ps.partition_run_problem("weekly", WEDNESDAY) is None
+def test_a_successful_run_with_the_client_complete_lets_the_email_go():
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0))
+    assert ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME) is None
 
 
-def test_the_weekly_run_must_be_of_the_same_week_as_the_email():
-    previous_week = WEDNESDAY - timedelta(days=7)
-    ps.run_job("weekly", previous_week, runner=fake_runner(0))  # last week's run does not count
-    assert "did not run" in ps.partition_run_problem("weekly", WEDNESDAY)
-    monday = WEDNESDAY - timedelta(days=2)
-    ps.run_job("weekly", monday, runner=fake_runner(0))  # a run earlier in the same week does
-    assert ps.partition_run_problem("weekly", WEDNESDAY) is None
+def test_a_repaired_client_counts_as_complete():
+    ps.run_job("partition_1200", WEDNESDAY, runner=fake_runner(0))  # emin: "repaired" in ALL_COMPLETE
+    assert ps.partition_run_problem("emin", WEDNESDAY, EMIN_TIME) is None
 
 
-def test_the_newest_run_of_the_week_decides():
-    ps.run_job("weekly", WEDNESDAY - timedelta(days=1), runner=fake_runner(0))
-    ps.run_job("weekly", WEDNESDAY, runner=fake_runner(2))
-    assert "failed" in ps.partition_run_problem("weekly", WEDNESDAY)
+@pytest.mark.parametrize("info", [
+    {"status": "incomplete", "s3": "skipped"},
+    {"status": "error", "s3": "failed"},
+    {"status": "complete", "s3": "failed"},
+    {"status": "complete", "s3": "skipped"},
+])
+def test_an_ok_run_in_which_the_client_was_not_complete_blocks_that_clients_email(info):
+    assert ps.claim(SLOT, WEDNESDAY)
+    ps.finish(SLOT, WEDNESDAY, ps.STATUS_OK, exit_code=0, clients={"capstone": info, "emin": {"status": "complete", "s3": "ok"}})
+    assert "capstone was not complete" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)
+    assert ps.partition_run_problem("emin", WEDNESDAY, day_time(8, 31)) is None  # another client's result is its own
 
 
-def test_the_daily_run_must_be_the_one_of_the_same_day():
-    ps.run_job("daily", WEDNESDAY - timedelta(days=1), runner=fake_runner(0))
-    assert "did not run" in ps.partition_run_problem("daily", WEDNESDAY)
-    ps.run_job("daily", WEDNESDAY, runner=fake_runner(0))
-    assert ps.partition_run_problem("daily", WEDNESDAY) is None
+def test_an_ok_run_that_recorded_nothing_about_the_client_blocks_the_email():
+    assert ps.claim(SLOT, WEDNESDAY)
+    ps.finish(SLOT, WEDNESDAY, ps.STATUS_OK, exit_code=0)  # no per-client result at all
+    assert "no result recorded" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)
+
+
+def test_the_run_that_counts_is_the_newest_one_scheduled_at_or_before_the_send_time():
+    ps.run_job("partition_0800", WEDNESDAY, runner=fake_runner(2))
+    ps.run_job("partition_1200", WEDNESDAY, runner=fake_runner(0))
+    ps.run_job("partition_1600", WEDNESDAY, runner=fake_runner(2))  # after the send time: does not count
+    assert "failed" in ps.partition_run_problem("capstone", WEDNESDAY, day_time(8, 30))
+    assert ps.partition_run_problem("capstone", WEDNESDAY, day_time(12, 30)) is None  # the 12:00 run, not the failed 08:00
+    assert ps.partition_run_problem("capstone", WEDNESDAY, day_time(12, 0)) is None  # "at or before": the slot itself counts
+    assert "failed" in ps.partition_run_problem("capstone", WEDNESDAY, day_time(16, 5))
+
+
+def test_a_run_of_another_day_does_not_count():
+    ps.run_job(SLOT, WEDNESDAY - timedelta(days=1), runner=fake_runner(0))
+    assert "did not run" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)
+
+
+def test_a_send_time_before_the_first_run_has_no_run_to_wait_for():
+    assert "no partitioner run is scheduled" in ps.partition_run_problem("capstone", WEDNESDAY, day_time(7, 0))
 
 
 # --------------------------------------------------------------------------- the e-mail waits for the partitioner
@@ -321,7 +402,7 @@ def test_the_daily_run_must_be_the_one_of_the_same_day():
 
 @pytest.fixture
 def mail(monkeypatch):
-    """A fake builder and delivery that record what happens, with the shipped dependency map."""
+    """A fake builder and delivery that record what happens, with the shipped dependency."""
     events = {"built": [], "sent": []}
 
     def fake_builder(request):
@@ -330,7 +411,7 @@ def mail(monkeypatch):
 
     register_report_builder(report.ALERT_SUMMARY, fake_builder)
     monkeypatch.setattr(delivery, "send_email", lambda subject, html, emails: events["sent"].append(subject) or delivery.DeliveryResult(True))
-    monkeypatch.setattr(config, "MAILING_PARTITION_DEPENDENCY", {"emin": "daily", "capstone": "weekly"})
+    monkeypatch.setattr(config, "MAILING_PARTITION_DEPENDENCY", frozenset({"emin", "capstone"}))
     monkeypatch.setattr(config, "MAILING_REQUIRE_ALERTS", frozenset())  # the alerts check has its own tests below
     yield events
     report.unregister_report_builder(report.ALERT_SUMMARY)
@@ -338,11 +419,12 @@ def mail(monkeypatch):
 
 @pytest.mark.parametrize("setup, reason", [
     (lambda: None, "did not run"),
-    (lambda: ps.claim("weekly", WEDNESDAY), "not finished"),
-    (lambda: ps.run_job("weekly", WEDNESDAY, runner=fake_runner(1)), "failed"),
-    (lambda: ps.run_job("weekly", WEDNESDAY, runner=fake_runner(2)), "failed"),
+    (lambda: ps.claim(SLOT, WEDNESDAY), "not finished"),
+    (lambda: ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(1)), "failed"),
+    (lambda: ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(2)), "failed"),
+    (lambda: ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0, clients={"capstone": {"status": "complete", "s3": "failed"}})), "failed"),
 ])
-def test_the_email_is_not_sent_unless_the_weeks_partitioner_run_finished_ok(mail, caplog, setup, reason):
+def test_the_email_is_not_sent_unless_the_preceding_run_finished_ok(mail, caplog, setup, reason):
     setup()
     with caplog.at_level(logging.ERROR):
         assert run_scheduled("capstone", WEDNESDAY, sleep=lambda s: None) == "failed"
@@ -352,44 +434,53 @@ def test_the_email_is_not_sent_unless_the_weeks_partitioner_run_finished_ok(mail
     marker = state.read("capstone", WEDNESDAY)
     assert marker["status"] == "failed" and reason in marker["detail"]
     # No retry: the same schedule slot cannot send it later.
-    ps.run_job("weekly", WEDNESDAY - timedelta(days=1), runner=fake_runner(0))
+    ps.run_job("partition_1200", WEDNESDAY, runner=fake_runner(0))
     assert run_scheduled("capstone", WEDNESDAY, sleep=lambda s: None) == "skipped" and mail["sent"] == []
 
 
+def test_the_email_is_not_sent_when_the_client_was_incomplete_even_if_the_run_was_ok(mail, caplog):
+    assert ps.claim(SLOT, WEDNESDAY)
+    ps.finish(SLOT, WEDNESDAY, ps.STATUS_OK, exit_code=0, clients={"capstone": {"status": "incomplete", "s3": "skipped"}})
+    with caplog.at_level(logging.ERROR):
+        assert run_scheduled("capstone", WEDNESDAY, sleep=lambda s: None) == "failed"
+    assert mail["sent"] == [] and any("NOT SENT" in r.getMessage() and "not complete" in r.getMessage() for r in caplog.records)
+
+
 def test_the_email_goes_out_after_a_successful_run_and_is_the_regular_email(mail):
-    ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0))
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0))
     assert run_scheduled("capstone", WEDNESDAY) == "sent"
     assert mail["sent"] == ["[CODDI] Monitoreo de Alertas 02/12/2026"]
     assert [r.erratum for r in mail["built"]] == [False]
 
 
-def test_emin_waits_for_its_own_daily_run(mail):
-    ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0))  # the weekly run is not EMIN's dependency
+def test_emin_waits_for_the_1200_run_and_not_for_the_0800_one(mail):
+    ps.run_job("partition_0800", WEDNESDAY, runner=fake_runner(0))  # capstone's run is not EMIN's
     assert run_scheduled("emin", WEDNESDAY) == "failed" and mail["sent"] == []
-    ps.run_job("daily", WEDNESDAY + timedelta(days=1), runner=fake_runner(0))
-    assert run_scheduled("emin", WEDNESDAY + timedelta(days=1)) == "sent"
+    other_day = WEDNESDAY + timedelta(days=1)
+    ps.run_job("partition_1200", other_day, runner=fake_runner(0))
+    assert run_scheduled("emin", other_day) == "sent"
 
 
 def test_a_client_without_a_dependency_is_not_checked(mail, monkeypatch):
-    monkeypatch.setattr(config, "MAILING_PARTITION_DEPENDENCY", {})
+    monkeypatch.setattr(config, "MAILING_PARTITION_DEPENDENCY", frozenset())
     assert run_scheduled("capstone", WEDNESDAY) == "sent"
 
 
-def test_the_weekly_data_is_ready_before_the_email_is_due():
-    schedule = config.MAILING_SCHEDULES["capstone"]
-    assert schedule["weekday"] == "wednesday" and schedule["time"] == "08:30"
+def test_the_mail_times_follow_their_partitioner_run_by_30_minutes():
     settings = ps.load_settings()
-    weekly_at = datetime.combine(WEDNESDAY, settings.weekly_time)
-    mail_at = datetime.combine(WEDNESDAY, periods.parse_time(schedule["time"]))
-    assert mail_at - weekly_at == timedelta(minutes=30)
-    assert settings.weekday == 2 and settings.weekly_time.strftime("%H:%M") == "08:00"
+    for client, run_at, mail_at in (("capstone", "08:00", "08:30"), ("emin", "12:00", "12:30")):
+        schedule = config.MAILING_SCHEDULES[client]
+        assert schedule["weekday"] == "wednesday" and schedule["time"] == mail_at
+        slot = ps.latest_slot_before(periods.parse_time(schedule["time"]), settings)
+        assert hhmm(slot) == run_at
+        assert datetime.combine(WEDNESDAY, periods.parse_time(mail_at)) - datetime.combine(WEDNESDAY, slot) == timedelta(minutes=30)
 
 
 def test_dry_run_of_a_wednesday_partitioner_first_then_the_email(mail, monkeypatch):
-    """Walk Wednesday with one clock: 08:00 -> partitioner, 08:30 -> e-mail, in that order."""
+    """Walk Wednesday with one clock: 08:00 -> partitioner, 08:30 -> capstone e-mail, 12:00 -> partitioner, 12:30 -> EMIN."""
     order = []
     scheduler = ps.PartitionScheduler(runner=lambda job, day: order.append(f"partitioner-{job}") or ps.run_job(
-        job, day, runner=lambda c, t: order.append("script-ran") or 0))
+        job, day, runner=lambda c, t: order.append("script-ran") or fake_runner(0)(c, t)))
     mailer = MailingScheduler(runner=lambda client, day: order.append(f"mail-{client}") or run_scheduled(client, day))
     monkeypatch.setattr(delivery, "send_email", lambda s, h, e: order.append("mail-delivered") or delivery.DeliveryResult(True))
 
@@ -398,15 +489,16 @@ def test_dry_run_of_a_wednesday_partitioner_first_then_the_email(mail, monkeypat
             for w in list(s._workers):
                 w.join(5)
 
-    for hour, minute in ((8, 0), (8, 10), (8, 30), (8, 31)):
+    for hour, minute in ((8, 0), (8, 10), (8, 30), (8, 31), (12, 0), (12, 30)):
         now = at(WEDNESDAY, hour, minute)
         scheduler.tick(now)
         settle(scheduler)
         mailer.tick(now)
         settle(mailer)
-    assert order == ["partitioner-weekly", "script-ran", "mail-capstone", "mail-delivered"]
-    assert ps.read("weekly", WEDNESDAY)["status"] == "ok"
-    assert state.read("capstone", WEDNESDAY)["status"] == "sent"
+    assert order == ["partitioner-partition_0800", "script-ran", "mail-capstone", "mail-delivered",
+                     "partitioner-partition_1200", "script-ran", "mail-emin", "mail-delivered"]
+    assert ps.read(SLOT, WEDNESDAY)["status"] == "ok"
+    assert state.read("capstone", WEDNESDAY)["status"] == "sent" and state.read("emin", WEDNESDAY)["status"] == "sent"
 
 
 def test_dry_run_when_the_partitioner_fails_the_email_is_not_sent(mail, monkeypatch, caplog):
@@ -442,7 +534,7 @@ def alerts(mail, monkeypatch):
 
     monkeypatch.setattr(alert_summary, "load_period_records", fake_records)
     monkeypatch.setattr(config, "MAILING_REQUIRE_ALERTS", frozenset({"capstone"}))
-    ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0))  # the partitioner part is fine in these tests
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0))  # the partitioner part is fine in these tests
     return box
 
 
@@ -485,7 +577,7 @@ def test_emin_is_never_blocked_for_a_day_without_alerts(mail, monkeypatch):
 
     monkeypatch.setattr(alert_summary, "load_period_records", lambda *a: [])
     monkeypatch.setattr(config, "MAILING_REQUIRE_ALERTS", frozenset({"capstone"}))  # as shipped
-    ps.run_job("daily", WEDNESDAY, runner=fake_runner(0))
+    ps.run_job("partition_1200", WEDNESDAY, runner=fake_runner(0))
     assert run_scheduled("emin", WEDNESDAY) == "sent" and len(mail["sent"]) == 1
 
 
@@ -500,7 +592,7 @@ def test_the_fleet_status_job_is_due_every_day_at_1030_santiago_and_only_then():
         assert ("fleet_status", day) in ps.due_job_dates(at(day, 10, 30))
         assert ("fleet_status", day) in ps.due_job_dates(at(day, 10, 44))
         assert ("fleet_status", day) not in ps.due_job_dates(at(day, 10, 45))  # past the grace window: missed, not caught up
-    assert ps.due_job_dates(at(WEDNESDAY, 10, 30)) == [("fleet_status", WEDNESDAY)]  # the weekly job is at 08:00, not here
+    assert ps.due_job_dates(at(WEDNESDAY, 10, 30)) == [("fleet_status", WEDNESDAY)]  # the partitioner slots are not here
 
 
 def test_the_fleet_status_time_follows_the_santiago_clock_across_daylight_saving():
@@ -520,7 +612,7 @@ def test_the_fleet_status_time_and_switch_are_configurable(monkeypatch):
 
 def test_the_fleet_status_job_runs_its_own_script_for_every_client():
     command = ps.build_command("fleet_status")
-    assert command == [sys.executable, str(ps.FLEET_SCRIPT_PATH), "--sync-s3"]  # the daily run publishes to S3
+    assert command == [sys.executable, str(ps.FLEET_SCRIPT_PATH), "--sync-s3"]  # the daily run publishes to S3, no result file
     assert ps.FLEET_SCRIPT_PATH.name == "build_fleet_status.py"
     assert ps.build_command("fleet_status_startup")[2:] == ["--only-missing"]
 
@@ -537,11 +629,12 @@ def test_the_fleet_status_run_is_recorded_once_per_day_and_a_failure_says_the_la
 
 
 def test_the_fleet_status_job_does_not_change_the_partitioner_or_its_email_gate():
-    """The partitioner e-mail gate looks at weekly/daily markers only: a failed fleet run must not block it."""
+    """The partitioner e-mail gate looks at the partitioner slots only: a failed fleet run must not block it."""
     ps.run_job("fleet_status", WEDNESDAY, runner=fake_runner(1))
-    assert ps.partition_run_problem("weekly", WEDNESDAY) is not None  # the weekly run never ran: still "did not run"
-    ps.run_job("weekly", WEDNESDAY, runner=fake_runner(0))
-    assert ps.partition_run_problem("weekly", WEDNESDAY) is None
+    assert "did not run" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)  # the slot never ran
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0))
+    assert ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME) is None
+    assert "clients" not in ps.read("fleet_status", WEDNESDAY)
 
 
 def test_at_start_up_the_missing_fleet_files_are_built_in_any_environment(monkeypatch):

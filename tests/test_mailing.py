@@ -35,7 +35,7 @@ SANTIAGO = ZoneInfo("America/Santiago")
 SECRET_ARN = "arn:aws:lambda:us-east-1:111122223333:function:abc123secret"
 TECH = "tds@coddi.ai"
 SHIPPED_TECHNICAL_ONLY = config.SCHEDULED_TECHNICAL_ONLY_CLIENTS  # what the code ships, before any fixture
-SHIPPED_PARTITION_DEPENDENCY = dict(config.MAILING_PARTITION_DEPENDENCY)
+SHIPPED_PARTITION_DEPENDENCY = frozenset(config.MAILING_PARTITION_DEPENDENCY)
 SHIPPED_REQUIRE_ALERTS = frozenset(config.MAILING_REQUIRE_ALERTS)
 TECHS = [r["email"] for r in config.CODDI_RECIPIENTS["technical"]]  # every Coddi technical contact
 LOCKED_TECHS = [r["email"] for r in config.CODDI_RECIPIENTS["technical"] if not r.get("optional")]  # always in a manual send
@@ -64,7 +64,7 @@ def hermetic(monkeypatch, tmp_path):
     monkeypatch.delenv("MAILING_SCHEDULER_ENABLED", raising=False)
     monkeypatch.setattr(config, "SCHEDULED_TECHNICAL_ONLY_CLIENTS", frozenset())  # general rule; see the shipped-value tests
     monkeypatch.setenv("SYNC_DATA", "false")  # never touch S3 from a test (the sync has its own tests)
-    monkeypatch.setattr(config, "MAILING_PARTITION_DEPENDENCY", {})  # general rule; tests/test_partition_scheduler.py covers it
+    monkeypatch.setattr(config, "MAILING_PARTITION_DEPENDENCY", frozenset())  # general rule; tests/test_partition_scheduler.py covers it
     monkeypatch.setattr(config, "MAILING_REQUIRE_ALERTS", frozenset())  # general rule; the alerts check has its own tests
     __import__("src.mailing.data_sync", fromlist=["x"])._DONE.clear()
     service_module = __import__("src.mailing.service", fromlist=["x"])
@@ -263,16 +263,17 @@ def test_unknown_frequency_is_rejected():
 # --------------------------------------------------------------------------- schedule evaluation
 
 
-def test_emin_is_due_only_on_wednesday_at_1200_chile():
-    """Ticket 05: EMIN is weekly like capstone (the daily "previous day" went out empty), at 12:00 so it leaves
-    the 11:30 daily partitioner run its 30 minutes."""
+def test_emin_is_due_only_on_wednesday_at_1230_chile():
+    """Ticket 05: EMIN is weekly like capstone (the daily "previous day" went out empty). At 12:30 so it leaves the
+    12:00 partitioner run its 30 minutes."""
     schedule = config.MAILING_SCHEDULES["emin"]
     wednesday = date(2026, 11, 11)
     assert wednesday.weekday() == 2
-    assert periods.due_scheduled_date(schedule, at(wednesday)) == wednesday
+    assert periods.due_scheduled_date(schedule, at(wednesday, 12, 30)) == wednesday
+    assert periods.due_scheduled_date(schedule, at(wednesday, 12, 0)) is None  # the partitioner run (12:00) goes first
     for offset in (1, 2, 3, 4, 5, 6):
-        assert periods.due_scheduled_date(schedule, at(wednesday + timedelta(days=offset))) is None
-    assert periods.due_scheduled_date(schedule, at(wednesday - timedelta(days=1))) is None
+        assert periods.due_scheduled_date(schedule, at(wednesday + timedelta(days=offset), 12, 30)) is None
+    assert periods.due_scheduled_date(schedule, at(wednesday - timedelta(days=1), 12, 30)) is None
 
 
 def test_capstone_is_due_only_on_wednesday():
@@ -281,63 +282,63 @@ def test_capstone_is_due_only_on_wednesday():
     assert wednesday.weekday() == 2
     assert periods.due_scheduled_date(schedule, at(wednesday, 8, 30)) == wednesday
     assert periods.due_scheduled_date(schedule, at(wednesday, 8, 29)) is None  # the partitioner (08:00) goes first
-    assert periods.due_scheduled_date(schedule, at(wednesday)) is None  # no longer at 12:00
+    assert periods.due_scheduled_date(schedule, at(wednesday)) is None  # not at 12:00 either
     for offset in (1, 2, 3, 4, 5, 6):
         assert periods.due_scheduled_date(schedule, at(wednesday + timedelta(days=offset), 8, 30)) is None
 
 
-def test_not_due_before_1200_nor_after_the_grace_window():
+def test_not_due_before_1230_nor_after_the_grace_window():
     schedule = config.MAILING_SCHEDULES["emin"]
     day = date(2026, 11, 11)  # a Wednesday
-    assert periods.due_scheduled_date(schedule, at(day, 11, 59)) is None
-    assert periods.due_scheduled_date(schedule, at(day, 12, 0)) == day
-    assert periods.due_scheduled_date(schedule, at(day, 12, 14)) == day
-    assert periods.due_scheduled_date(schedule, at(day, 12, 15)) is None
+    assert periods.due_scheduled_date(schedule, at(day, 12, 29)) is None
+    assert periods.due_scheduled_date(schedule, at(day, 12, 30)) == day
+    assert periods.due_scheduled_date(schedule, at(day, 12, 44)) == day
+    assert periods.due_scheduled_date(schedule, at(day, 12, 45)) is None
 
 
-def test_schedule_stays_at_1200_chile_across_the_daylight_saving_change():
+def test_schedule_stays_at_1230_chile_across_the_daylight_saving_change():
     schedule = config.MAILING_SCHEDULES["emin"]
     before, after = date(2026, 9, 2), date(2026, 9, 9)  # two Wednesdays: invierno (UTC-4) y verano (UTC-3)
     m_before, m_after = periods.scheduled_moment(schedule, before), periods.scheduled_moment(schedule, after)
-    assert (m_before.hour, m_after.hour) == (12, 12)
+    assert (m_before.hour, m_after.hour) == (12, 12) and (m_before.minute, m_after.minute) == (30, 30)
     assert m_before.utcoffset() != m_after.utcoffset()
-    # Una hora UTC fija se correria: 16:00 UTC es las 12:00 antes del cambio (UTC-4) y las 13:00 despues (UTC-3).
+    # Una hora UTC fija se correria: 16:30 UTC es las 12:30 antes del cambio (UTC-4) y las 13:30 despues (UTC-3).
     utc = ZoneInfo("UTC")
-    assert periods.due_scheduled_date(schedule, datetime(2026, 9, 2, 16, 0, tzinfo=utc)) == before
-    assert periods.due_scheduled_date(schedule, datetime(2026, 9, 9, 16, 0, tzinfo=utc)) is None
-    assert periods.due_scheduled_date(schedule, datetime(2026, 9, 9, 15, 0, tzinfo=utc)) == after
+    assert periods.due_scheduled_date(schedule, datetime(2026, 9, 2, 16, 30, tzinfo=utc)) == before
+    assert periods.due_scheduled_date(schedule, datetime(2026, 9, 9, 16, 30, tzinfo=utc)) is None
+    assert periods.due_scheduled_date(schedule, datetime(2026, 9, 9, 15, 30, tzinfo=utc)) == after
 
 
 def test_mailing_schedules_hold_exactly_the_intended_values():
     """Guards against a temporary test schedule being committed (01.1)."""
     assert config.MAILING_TIMEZONE == "America/Santiago"
     assert config.MAILING_SCHEDULES == {
-        "emin": {"frequency": "weekly", "weekday": "wednesday", "time": "12:00"},
+        "emin": {"frequency": "weekly", "weekday": "wednesday", "time": "12:30"},
         "capstone": {"frequency": "weekly", "weekday": "wednesday", "time": "08:30"},
     }
-    assert SHIPPED_PARTITION_DEPENDENCY == {"emin": "daily", "capstone": "weekly"}
+    assert SHIPPED_PARTITION_DEPENDENCY == {"emin", "capstone"}  # each waits for the partitioner run before its send time
     assert SHIPPED_REQUIRE_ALERTS == {"capstone"}  # EMIN's quiet period is a real result: never blocked for it
 
 
 @pytest.mark.parametrize("zone", ["Asia/Tokyo", "America/New_York", "Europe/Madrid", "UTC", "Pacific/Auckland"])
 def test_schedule_is_evaluated_in_chile_time_whatever_the_machine_zone(zone):
-    """`now` expressed in any machine zone fires at 12:00 Chile, never at 12:00 of that zone."""
+    """`now` expressed in any machine zone fires at 12:30 Chile, never at 12:30 of that zone."""
     schedule = config.MAILING_SCHEDULES["emin"]
     machine = ZoneInfo(zone)
     day = date(2026, 11, 11)  # a Wednesday
-    chile_noon = datetime(2026, 11, 11, 12, 0, tzinfo=SANTIAGO)
+    chile_noon = datetime(2026, 11, 11, 12, 30, tzinfo=SANTIAGO)
     assert periods.due_scheduled_date(schedule, chile_noon.astimezone(machine)) == day
-    local_noon = datetime(2026, 11, 11, 12, 0, tzinfo=machine)
-    if local_noon.astimezone(SANTIAGO).strftime("%H:%M") != "12:00":
+    local_noon = datetime(2026, 11, 11, 12, 30, tzinfo=machine)
+    if local_noon.astimezone(SANTIAGO).strftime("%H:%M") != "12:30":
         assert periods.due_scheduled_date(schedule, local_noon) is None
 
 
-def test_chile_1200_is_fixed_in_chile_time_across_a_daylight_saving_change_seen_from_another_zone():
+def test_chile_1230_is_fixed_in_chile_time_across_a_daylight_saving_change_seen_from_another_zone():
     schedule = config.MAILING_SCHEDULES["emin"]
     tokyo = ZoneInfo("Asia/Tokyo")  # no daylight saving: its offset to Chile moves when Chile changes
     for day in (date(2026, 9, 2), date(2026, 9, 9)):  # Wednesdays before and after Chile's spring forward (Sep 6)
         moment = periods.scheduled_moment(schedule, day)
-        assert (moment.hour, moment.minute) == (12, 0)
+        assert (moment.hour, moment.minute) == (12, 30)
         assert periods.due_scheduled_date(schedule, moment.astimezone(tokyo)) == day
         assert periods.due_scheduled_date(schedule, (moment - timedelta(minutes=1)).astimezone(tokyo)) is None
 
@@ -356,9 +357,10 @@ def test_scheduler_tick_runs_each_due_client_once_per_day():
     join()
     assert [c for c, _ in morning] == ["capstone"]  # the weekly summary leaves 30 minutes after the partitioner
     assert scheduler.tick(at(wednesday, 8, 31)) == []  # same day: not launched again
-    noon = scheduler.tick(at(wednesday, 12, 0))
+    assert scheduler.tick(at(wednesday, 12, 0)) == []  # 12:00 is the partitioner's run, not the e-mail's
+    noon = scheduler.tick(at(wednesday, 12, 30))
     join()
-    assert [c for c, _ in noon] == ["emin"]
+    assert [c for c, _ in noon] == ["emin"]  # 30 minutes after the 12:00 partitioner run
     next_day = scheduler.tick(at(wednesday + timedelta(days=1)))
     join()
     assert next_day == []  # both are weekly now: on Thursday nothing runs
@@ -833,7 +835,7 @@ def test_context_for_emin_is_weekly_like_capstone(flask_app):
     ctx = get_mailing_context("emin", admin, now=at(date(2026, 11, 11), 15, 0))
     assert ctx["report_title"] == "Resumen Semanal de Alertas"
     assert ctx["period"]["text"] == "02/11/2026 – 08/11/2026 (semana anterior, lunes a domingo)"
-    assert ctx["schedule_description"] == "se envía automáticamente los miércoles a las 12:00 (hora de Chile)"
+    assert ctx["schedule_description"] == "se envía automáticamente los miércoles a las 12:30 (hora de Chile)"
 
 
 def test_context_for_unconfigured_client_says_so(flask_app):

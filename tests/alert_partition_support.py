@@ -60,6 +60,8 @@ class FakeS3:
         self.fail_put: set[str] = set()
         self.puts: list[str] = []
         self.deleted: list[str] = []
+        self.downloads: list[str] = []
+        self.drop_put: set[str] = set()  # keys whose PutObject "succeeds" but stores nothing (a lying S3)
 
     def _etag(self, body):
         return hashlib.md5(body).hexdigest()
@@ -82,12 +84,21 @@ class FakeS3:
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject")
         item = self.objects[Key]
-        return {"ContentLength": len(item["Body"]), "Metadata": item["Metadata"]}
+        head = {"ContentLength": len(item["Body"]), "Metadata": item["Metadata"]}
+        if item.get("LastModified") is not None:
+            head["LastModified"] = item["LastModified"]
+        return head
+
+    def download_file(self, Bucket, Key, Filename):
+        Path(Filename).write_bytes(self.objects[Key]["Body"])
+        self.downloads.append(Key)
 
     def put_object(self, Bucket, Key, Body, Metadata=None, **kwargs):
         if Key in self.fail_put:
             raise ClientError({"Error": {"Code": "503", "Message": "SlowDown"}}, "PutObject")
         self.puts.append(Key)
+        if Key in self.drop_put:
+            return
         self.objects[Key] = {"Body": bytes(Body), "Metadata": dict(Metadata or {})}
 
     def delete_objects(self, Bucket, Delete):

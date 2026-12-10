@@ -1,21 +1,22 @@
 """
 In-app schedule of the alert partitioner (the only scheduler it has).
 
-``scripts/partition_alerts.py`` builds the weekly Parquet partitions and syncs them to S3; it is the
-only code that does, and it stays a manual tool (``--backfill``, ``--validate``, ``--sync-s3``,
-``--verify-s3``). THIS module decides *when* the app runs it, the same way ``src/mailing`` decides
-when it sends: one daemon thread wakes every ``POLL_SECONDS``, asks which job is due *right now in
-the configured time zone* and starts it. Nothing here decides who runs: the persisted marker
-(:func:`claim`) does, so several workers (or a restart around the scheduled time) cannot run a job
-twice.
+``scripts/partition_alerts.py`` reconciles every client's weekly Parquet partitions with its
+``consolidated_alerts.csv`` and syncs them to S3; it is the only code that does, and it stays a manual tool too
+(``--backfill``, ``--validate``, ``--sync-s3``, ``--verify-s3``). THIS module decides *when* the app runs it, the
+same way ``src/mailing`` decides when it sends: one daemon thread wakes every ``POLL_SECONDS``, asks which job is
+due *right now in the configured time zone* and starts it. Nothing here decides who runs: the persisted marker
+(:func:`claim`) does, so several workers (or a restart around the scheduled time) cannot run a job twice.
 
 Jobs (``America/Santiago``; every value is an environment variable, defaults below)
-    weekly  Wednesday 08:00   every client            ``ALERT_PARTITIONS_WEEKDAY`` / ``_TIME``
-    daily   every day 11:30   the daily clients       ``ALERT_PARTITIONS_DAILY_CLIENTS`` (default
-                              ``emin``; ``none`` = no daily job) / ``ALERT_PARTITIONS_DAILY_TIME``
-    fleet   every day 10:30   every client            ``FLEET_STATUS_TIME`` / ``FLEET_STATUS_SCHEDULER_ENABLED``
-The upstream alert creation runs at 07:00, so the weekly job leaves it an hour; the alert-summary
-e-mail of each client leaves the partitioner at least 30 minutes (``src/mailing/config.py``).
+    partition  every day 08:00, 12:00, 16:00 and 20:00   every client with a ``consolidated_alerts.csv``
+               ``ALERT_PARTITIONS_TIMES`` (comma separated ``HH:MM``). There is no client list: a new client
+               folder is picked up by the script's discovery. Each slot is its own job (``partition_0800`` ...)
+               with its own marker, so each slot runs once per day whatever the workers and restarts do.
+    fleet      every day 10:30   every client            ``FLEET_STATUS_TIME`` / ``FLEET_STATUS_SCHEDULER_ENABLED``
+The upstream alert creation runs at 07:00 (the capstone CSV lands about 07:30, EMIN's about 11:10); the four slots
+re-check the partitions against the CSV all day, so an alert that arrives late is picked up by the next slot. An
+alert-summary e-mail leaves the slot it depends on at least 30 minutes (``src/mailing/config.py``).
 
 The ``fleet`` job is not a partitioner: it runs ``scripts/build_fleet_status.py``, which builds the golden
 file of the General tab (``src/data/fleet_status.py``) 30 minutes after the 10:00 source update. It rides
@@ -27,15 +28,16 @@ starts, once the S3 mirror is done, for the clients that have no file: the mirro
 not have, so a fresh container - or any run that mirrors S3 - has none until the next 10:30.
 
 Why a subprocess. The job runs ``python scripts/partition_alerts.py`` in its own process: the
-existing logic is reused untouched, its exit status (0 ok, 1 build/validation error, 2 S3 error) is
+existing logic is reused untouched, its exit status (0 ok, 1 build/validation/incomplete, 2 S3 error) is
 the run's outcome, and the CSV rebuild (hundreds of MB of telemetry) neither holds the GIL of, nor
 adds to the memory of, the process that serves the dashboard. The web request threads are never
 blocked.
 
-Run status. The marker of a run records ``running`` -> ``ok`` / ``failed`` (with the exit code). The
-e-mail reads it through :func:`partition_run_problem` and is NOT sent unless this period's run
-finished ``ok``. Nothing retries: a failed run is logged as an error and waits for the next
-scheduled one (or a manual script run).
+Run status. The marker of a run records ``running`` -> ``ok`` / ``failed`` (with the exit code) and, for each
+client, how it ended (``complete`` / ``repaired`` / ``incomplete``, and whether S3 matched), read from the file the
+script writes (``--result-file``). The e-mail reads it through :func:`partition_run_problem` and is NOT sent unless
+the newest run scheduled at or before its send time finished ``ok`` AND its client was complete in it. Nothing
+retries: a failed run is logged as an error and waits for the next slot (or a manual script run).
 
 Runs only in production (``DEPLOY_STATUS``); ``ALERT_PARTITIONS_SCHEDULER_ENABLED=false`` also turns
 it off there.
@@ -63,8 +65,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPOSITORY_ROOT / "scripts" / "partition_alerts.py"
 FLEET_SCRIPT_PATH = REPOSITORY_ROOT / "scripts" / "build_fleet_status.py"
 
-JOB_WEEKLY = "weekly"
-JOB_DAILY = "daily"
+JOB_PARTITION_PREFIX = "partition_"  # + HHMM of the slot: partition_0800, partition_1200, ...
 JOB_FLEET = "fleet_status"
 JOB_FLEET_STARTUP = "fleet_status_startup"
 FLEET_JOBS = (JOB_FLEET, JOB_FLEET_STARTUP)
@@ -74,37 +75,12 @@ STATUS_OK = "ok"
 STATUS_FAILED = "failed"
 
 DEFAULT_TIMEZONE = "America/Santiago"
-DEFAULT_WEEKDAY = "wednesday"
-DEFAULT_TIME = "08:00"
-DEFAULT_DAILY_CLIENTS = "emin"
-# EMIN's CSV reaches S3 around 11:10 (24/11: 11:12 Chile), so the daily run waits until 11:30 and leaves the
-# 12:00 e-mail 30 minutes. A run at 10:30 always read the previous day's file.
-DEFAULT_DAILY_TIME = "11:30"
+DEFAULT_TIMES = "08:00,12:00,16:00,20:00"
 # The sources of the General tab are updated at 10:00; the fleet status is built half an hour later.
 DEFAULT_FLEET_TIME = "10:30"
 DEFAULT_GRACE_MINUTES = 15
 DEFAULT_TIMEOUT_SECONDS = 3600.0
 POLL_SECONDS = 30.0
-
-_WEEKDAYS = {
-    "monday": 0, "lunes": 0, "tuesday": 1, "martes": 1, "wednesday": 2, "miercoles": 2,
-    "thursday": 3, "jueves": 3, "friday": 4, "viernes": 4, "saturday": 5, "sabado": 5,
-    "sunday": 6, "domingo": 6,
-}
-
-
-# ---------------------------------------------------------------------------
-# Settings (read from the environment on every use, so a test or a redeploy changes them)
-# ---------------------------------------------------------------------------
-
-def parse_weekday(value: str) -> int:
-    text = value.strip().lower()
-    if text.isdigit() and 0 <= int(text) <= 6:
-        return int(text)
-    if text in _WEEKDAYS:
-        return _WEEKDAYS[text]
-    raise ValueError(f"weekday must be a day name or 0..6, got {value!r}")
-
 
 def parse_time(value: str) -> day_time:
     parts = value.strip().split(":")
@@ -113,23 +89,30 @@ def parse_time(value: str) -> day_time:
     return day_time(int(parts[0]), int(parts[1]), int(parts[2]) if len(parts) == 3 else 0)
 
 
-def parse_clients(value: Optional[str]) -> List[str]:
-    """``"emin, cda"`` -> ``["emin", "cda"]``; empty or ``none`` -> no client."""
-    text = (value or "").strip().lower()
-    if text in ("", "none", "-"):
-        return []
-    return [name.strip() for name in text.split(",") if name.strip()]
+def parse_times(value: str) -> Tuple[day_time, ...]:
+    """``"08:00, 12:00"`` -> the sorted, distinct times. An empty list or a bad entry is an error."""
+    times = sorted({parse_time(part) for part in (value or "").split(",") if part.strip()})
+    if not times:
+        raise ValueError(f"at least one HH:MM time is needed, got {value!r}")
+    return tuple(times)
+
+
+def slot_job(at: day_time) -> str:
+    """The job (and marker name) of the slot at ``at``: ``partition_0800``."""
+    return f"{JOB_PARTITION_PREFIX}{at.strftime('%H%M')}"
+
+
+def is_partition_job(job: str) -> bool:
+    return job.startswith(JOB_PARTITION_PREFIX)
 
 
 @dataclass(frozen=True)
 class Settings:
     timezone: str
-    weekday: int
-    weekly_time: day_time
-    daily_clients: Tuple[str, ...]
-    daily_time: day_time
+    times: Tuple[day_time, ...]
     grace_minutes: int
     timeout_seconds: float
+    refresh_source: bool = True
     fleet_time: day_time = day_time(10, 30)
     fleet_enabled: bool = True
 
@@ -141,14 +124,18 @@ def load_settings() -> Settings:
         except ValueError:
             return default
 
+    try:
+        times = parse_times(env_config.get_env("ALERT_PARTITIONS_TIMES", DEFAULT_TIMES))
+    except ValueError:
+        # A typo must not stop the partitioner for good (a tick that raises never runs anything).
+        logger.error("partitioner: ALERT_PARTITIONS_TIMES is not a list of HH:MM times; using the default %s", DEFAULT_TIMES)
+        times = parse_times(DEFAULT_TIMES)
     return Settings(
         timezone=env_config.get_env("ALERT_PARTITIONS_TIMEZONE", DEFAULT_TIMEZONE),
-        weekday=parse_weekday(env_config.get_env("ALERT_PARTITIONS_WEEKDAY", DEFAULT_WEEKDAY)),
-        weekly_time=parse_time(env_config.get_env("ALERT_PARTITIONS_TIME", DEFAULT_TIME)),
-        daily_clients=tuple(parse_clients(env_config.get_env("ALERT_PARTITIONS_DAILY_CLIENTS", DEFAULT_DAILY_CLIENTS))),
-        daily_time=parse_time(env_config.get_env("ALERT_PARTITIONS_DAILY_TIME", DEFAULT_DAILY_TIME)),
+        times=times,
         grace_minutes=int(number("ALERT_PARTITIONS_GRACE_MINUTES", DEFAULT_GRACE_MINUTES)),
         timeout_seconds=number("ALERT_PARTITIONS_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS),
+        refresh_source=env_config.env_flag("ALERT_PARTITIONS_REFRESH_SOURCE", True),
         fleet_time=parse_time(env_config.get_env("FLEET_STATUS_TIME", DEFAULT_FLEET_TIME)),
         fleet_enabled=env_config.env_flag("FLEET_STATUS_SCHEDULER_ENABLED", True),
     )
@@ -200,7 +187,8 @@ def claim(job: str, day: date) -> bool:
     return True
 
 
-def finish(job: str, day: date, status: str, exit_code: Optional[int] = None, detail: Optional[str] = None) -> None:
+def finish(job: str, day: date, status: str, exit_code: Optional[int] = None, detail: Optional[str] = None,
+           clients: Optional[dict] = None) -> None:
     """Record the outcome of the run. Written atomically; best effort (the claim holds)."""
     path = _marker_path(job, day)
     data = read(job, day) or {"job": job, "date": day.isoformat()}
@@ -209,6 +197,8 @@ def finish(job: str, day: date, status: str, exit_code: Optional[int] = None, de
         data["exit_code"] = exit_code
     if detail:
         data["detail"] = detail
+    if clients is not None:
+        data["clients"] = clients
     tmp = path.with_suffix(".tmp")
     try:
         tmp.write_text(json.dumps(data), encoding="utf-8")
@@ -224,49 +214,76 @@ def read(job: str, day: date) -> Optional[dict]:
         return None
 
 
-def partition_run_problem(job: str, send_date: date) -> Optional[str]:
-    """Why the e-mail of ``send_date`` must NOT be built from this period's partitions, or None.
+COMPLETE_STATUSES = ("complete", "repaired")
 
-    ``weekly``: the run of the ISO week of ``send_date`` (Monday through the send date).
-    ``daily``: the run of ``send_date`` itself. The newest run in that range decides. It must exist
-    (otherwise "never ran") and be ``ok`` (otherwise "failed" / "still running").
+
+def client_complete(info: Optional[dict]) -> bool:
+    """A client's record in a run: its alerts match the CSV (as found or after the repair) AND S3 holds them."""
+    return bool(info) and info.get("status") in COMPLETE_STATUSES and info.get("s3") == "ok"
+
+
+def latest_slot_before(send_time: day_time, settings: Optional[Settings] = None) -> Optional[day_time]:
+    """The newest partitioner slot scheduled at or before ``send_time`` (same wall clock), or None."""
+    settings = settings or load_settings()
+    earlier = [at for at in settings.times if at <= send_time]
+    return max(earlier) if earlier else None
+
+
+def partition_run_problem(client: str, send_date: date, send_time: day_time) -> Optional[str]:
+    """Why the e-mail of ``client`` due on ``send_date`` at ``send_time`` must NOT be built from the partitions, or None.
+
+    The newest partitioner run scheduled at or before ``send_time`` that day decides. It must exist (otherwise
+    "did not run"), be ``ok`` (otherwise "failed" / "not finished") and have found the client complete, locally
+    and in S3 (otherwise the e-mail would be built on alerts the partitions may not hold).
     """
-    first = send_date - timedelta(days=send_date.weekday()) if job == JOB_WEEKLY else send_date
-    runs = [(day, read(job, day)) for day in (first + timedelta(days=i) for i in range((send_date - first).days + 1))]
-    runs = [(day, data) for day, data in runs if data]
-    label = f"{job} partitioner run of {first.isoformat()}..{send_date.isoformat()}"
-    if not runs:
-        return f"no {label} was found: it did not run"
-    day, data = max(runs, key=lambda item: item[0])
+    slot = latest_slot_before(send_time)
+    if slot is None:
+        return f"no partitioner run is scheduled at or before {send_time.strftime('%H:%M')}"
+    job = slot_job(slot)
+    label = f"partitioner run of {send_date.isoformat()} {slot.strftime('%H:%M')}"
+    data = read(job, send_date)
+    if not data:
+        return f"the {label} was not found: it did not run"
     status = data.get("status")
-    if status == STATUS_OK:
-        return None
     if status == STATUS_FAILED:
-        return f"the {job} partitioner run of {day.isoformat()} failed (exit status {data.get('exit_code')})"
-    return f"the {job} partitioner run of {day.isoformat()} has not finished (status {status!r}): still running or interrupted"
+        return f"the {label} failed (exit status {data.get('exit_code')})"
+    if status != STATUS_OK:
+        return f"the {label} has not finished (status {status!r}): still running or interrupted"
+    info = (data.get("clients") or {}).get(client)
+    if not client_complete(info):
+        found = (info or {}).get("status", "no result recorded")
+        return (f"{client} was not complete in the {label} (alerts: {found}, S3: {(info or {}).get('s3', 'unknown')}): "
+                "the partitions may be missing alerts")
+    return None
 
 
 # ---------------------------------------------------------------------------
 # One run
 # ---------------------------------------------------------------------------
 
-_RUN_LOCK = threading.Lock()  # one partitioner at a time in this process (weekly and daily never overlap)
+_RUN_LOCK = threading.Lock()  # one partitioner at a time in this process (slots, fleet status and start-up never overlap)
 
 Runner = Callable[[Sequence[str], float], int]
 
 
-def build_command(job: str, settings: Optional[Settings] = None) -> List[str]:
-    """The weekly job runs every client; the daily one only the daily clients. Both are the normal
-    (non ``--backfill``) run of the script: rebuild what changed, then sync to S3."""
+def result_file(job: str, day: date) -> Path:
+    """Where the script leaves the per-client outcome of this run (merged into the marker, then deleted)."""
+    return get_state_dir() / f"result_{job}_{day.isoformat()}.json"
+
+
+def build_command(job: str, settings: Optional[Settings] = None, day: Optional[date] = None) -> List[str]:
+    """A partition slot runs every client (the script discovers them): the normal (non ``--backfill``) run, which
+    reconciles with the CSV and syncs to S3, after updating the local CSV from S3 and leaving the per-client result."""
     settings = settings or load_settings()
     if job in FLEET_JOBS:
         # Every client. The start-up catch-up only builds the ones that have no file yet and keeps them local; the
         # daily job also publishes to S3, so the next start of every instance receives the file instead of losing it.
         return [sys.executable, str(FLEET_SCRIPT_PATH)] + (["--only-missing"] if job == JOB_FLEET_STARTUP else ["--sync-s3"])
     command = [sys.executable, str(SCRIPT_PATH)]
-    if job == JOB_DAILY:
-        for client in settings.daily_clients:
-            command += ["--client", client]
+    if settings.refresh_source:
+        command.append("--refresh-source")
+    if day is not None:
+        command += ["--result-file", str(result_file(job, day))]
     return command
 
 
@@ -294,24 +311,38 @@ def _run_subprocess(command: Sequence[str], timeout_seconds: float) -> int:
             process.kill()
 
 
+def _read_result(job: str, day: date) -> Optional[dict]:
+    """The per-client outcome the script wrote, reduced to what the e-mail needs; the file is consumed."""
+    path = result_file(job, day)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")).get("clients") or {}
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    keep = ("status", "s3", "source_rows", "partition_rows", "index_rows", "missing", "extra", "different", "repaired")
+    return {name: {key: info[key] for key in keep if key in info} for name, info in raw.items() if isinstance(info, dict)}
+
+
 def run_job(job: str, day: Optional[date] = None, runner: Optional[Runner] = None) -> str:
-    """Run one scheduled partitioner job. Returns ``ok``, ``failed`` or ``skipped``.
+    """Run one scheduled job (a partitioner slot or the fleet status). Returns ``ok``, ``failed`` or ``skipped``.
 
     ``skipped``: another worker (or an earlier run) already owns the marker of ``(job, day)``.
-    A failure is logged as an error and recorded in the marker; nothing retries it.
+    A failure is logged as an error and recorded in the marker; nothing retries it. A partitioner run is ``ok``
+    only if the script exited 0 AND no client it reports is incomplete or missing from S3.
     """
     settings = load_settings()
     day = day or now_local(settings).date()
-    if job == JOB_DAILY and not settings.daily_clients:
-        return "skipped"
     if not claim(job, day):
         logger.info("partitioner: %s run already claimed (date=%s)", job, day)
         return "skipped"
 
-    command = build_command(job, settings)
+    command = build_command(job, settings, day)
     with _RUN_LOCK:
-        logger.info("partitioner: %s run started (date=%s clients=%s)", job, day,
-                    list(settings.daily_clients) if job == JOB_DAILY else "all")
+        logger.info("partitioner: %s run started (date=%s clients=all)", job, day)
         started = datetime.now(timezone.utc)
         try:
             code = (runner or _run_subprocess)(command, settings.timeout_seconds)
@@ -320,11 +351,19 @@ def run_job(job: str, day: Optional[date] = None, runner: Optional[Runner] = Non
             finish(job, day, STATUS_FAILED, detail=type(exc).__name__)
             return "failed"
     seconds = (datetime.now(timezone.utc) - started).total_seconds()
-    if code == 0:
-        finish(job, day, STATUS_OK, exit_code=0)
-        logger.info("partitioner: %s run finished OK in %.0fs (date=%s)", job, seconds, day)
+    clients = None if job in FLEET_JOBS else _read_result(job, day)
+    not_complete = sorted(name for name, info in (clients or {}).items() if not client_complete(info))
+    if code == 0 and not not_complete:
+        finish(job, day, STATUS_OK, exit_code=0, clients=clients)
+        logger.info("partitioner: %s run finished OK in %.0fs (date=%s) | %s", job, seconds, day,
+                    ", ".join(f"{n}={i.get('status')}" for n, i in sorted((clients or {}).items())) or "no per-client result")
         return "ok"
-    finish(job, day, STATUS_FAILED, exit_code=code)
+    if code == 0:  # the script said 0 but its own result disagrees: believe the result
+        finish(job, day, STATUS_FAILED, exit_code=code, detail=f"not complete: {', '.join(not_complete)}", clients=clients)
+        logger.error("partitioner: %s run FAILED after %.0fs (date=%s): exit status 0 but %s not complete; the e-mail that "
+                     "depends on it will not be sent", job, seconds, day, not_complete)
+        return "failed"
+    finish(job, day, STATUS_FAILED, exit_code=code, clients=clients)
     if job in FLEET_JOBS:
         logger.error(
             "fleet status: %s run FAILED with exit status %s after %.0fs (date=%s): the General tab keeps showing "
@@ -332,8 +371,8 @@ def run_job(job: str, day: Optional[date] = None, runner: Optional[Runner] = Non
         )
     else:
         logger.error(
-            "partitioner: %s run FAILED with exit status %s after %.0fs (date=%s): 1 = build/validation error, "
-            "2 = S3 sync error; the e-mail that depends on it will not be sent", job, code, seconds, day,
+            "partitioner: %s run FAILED with exit status %s after %.0fs (date=%s): 1 = build/validation/incomplete, "
+            "2 = S3 sync or verification error; the e-mail that depends on it will not be sent", job, code, seconds, day,
         )
     return "failed"
 
@@ -352,9 +391,8 @@ def due_job_dates(now: datetime, settings: Optional[Settings] = None) -> List[Tu
     day = local.date()
     grace = timedelta(minutes=settings.grace_minutes)
     due: List[Tuple[str, date]] = []
-    candidates = [(JOB_WEEKLY, day.weekday() == settings.weekday, settings.weekly_time),
-                  (JOB_DAILY, bool(settings.daily_clients), settings.daily_time),
-                  (JOB_FLEET, settings.fleet_enabled, settings.fleet_time)]
+    candidates = [(slot_job(at), True, at) for at in settings.times]
+    candidates.append((JOB_FLEET, settings.fleet_enabled, settings.fleet_time))
     for job, on_day, at in candidates:
         if not on_day:
             continue
@@ -417,10 +455,8 @@ class PartitionScheduler:
         self._thread.start()
         settings = load_settings()
         logger.info(
-            "partitioner scheduler started (tz=%s, weekly: weekday=%d %s all clients; daily: %s %s; "
-            "fleet status: %s)",
-            settings.timezone, settings.weekday, settings.weekly_time.strftime("%H:%M"),
-            list(settings.daily_clients) or "none", settings.daily_time.strftime("%H:%M"),
+            "partitioner scheduler started (tz=%s, every client at %s; fleet status: %s)",
+            settings.timezone, ", ".join(at.strftime("%H:%M") for at in settings.times),
             settings.fleet_time.strftime("%H:%M") if settings.fleet_enabled else "off",
         )
         return self

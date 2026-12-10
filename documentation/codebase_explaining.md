@@ -213,8 +213,8 @@ evidence included). When the client has partitions but none overlaps the window 
 days" message) stays distinct from "the client has no alert data" (`client_has_alert_partitions`).
 
 **Freshness change.** These consumers used to show the CSV as it was at that moment; they now show
-the data of the last partition run: **Wednesday 08:00 for every client, and every day 11:30 for EMIN**
-(its data updates daily, and its e-mail goes out daily at 12:00; the app runs both itself, see §5). This was accepted as a decision (see
+the data of the last partition run: **every day at 08:00, 12:00, 16:00 and 20:00 for every client**
+(each run reconciles the CSV with the partitions; the alert-summary e-mails go out on Wednesday, Capstone 08:30 and EMIN 12:30; the app runs the partitioner itself, see §5). This was accepted as a decision (see
 `change_summary.md`). A running dashboard also needs the new partitions on its disk (shared data
 volume or the next startup sync, §2); the scheduled e-mail gets them from its pre-send S3 sync.
 
@@ -457,37 +457,42 @@ backtest/, state/, other *.csv              untouched by the partitioner
 
   | Job | When | Clients | Variables (default) |
   |---|---|---|---|
-  | weekly | **Wednesday 08:00** — one hour after the 07:00 alert creation | every client found | `ALERT_PARTITIONS_WEEKDAY` (`wednesday`), `ALERT_PARTITIONS_TIME` (`08:00`), `ALERT_PARTITIONS_TIMEZONE` |
-  | daily | **every day 11:30**, after EMIN's CSV reaches S3 (~11:10) and before its 12:00 e-mail | the daily clients | `ALERT_PARTITIONS_DAILY_CLIENTS` (`emin`; `none` = no daily job), `ALERT_PARTITIONS_DAILY_TIME` (`11:30`) |
+  | partition | **every day 08:00, 12:00, 16:00 and 20:00** (each slot is its own run, with its own marker `partitions_partition_HHMM_<date>.json`) | every client with a `consolidated_alerts.csv` (no client list: a new folder is picked up) | `ALERT_PARTITIONS_TIMES` (`08:00,12:00,16:00,20:00`), `ALERT_PARTITIONS_TIMEZONE`, `ALERT_PARTITIONS_REFRESH_SOURCE` (`true`) |
 
   A run is due from its scheduled moment until `ALERT_PARTITIONS_GRACE_MINUTES` (15) later (a quick
   restart still runs it; a longer outage is a missed run, never a catch-up). Also:
   `ALERT_PARTITIONS_TIMEOUT_SECONDS` (3600), `ALERT_PARTITIONS_STATE_DIR` (`logs/partitions`).
-- **How a run happens.** The job starts `python scripts/partition_alerts.py` (the normal weekly run: rebuild
-  what changed, then sync to S3; the daily job adds `--client emin`) **in a subprocess**, so the heavy CSV
+- **How a run happens.** The job starts `python scripts/partition_alerts.py` (the normal run: `--refresh-source` makes the local CSV the one S3 holds; each client is reconciled — the CSV against
+  the partitions and the index, by content — and only what differs is rebuilt; then the changes go to S3 and S3 is verified against
+  the local output; `--result-file` leaves the per-client outcome the e-mail gate reads) **in a subprocess**, so the heavy CSV
   rebuild neither holds the GIL nor adds memory to the process serving requests: a dashboard request is never
   blocked. Its log lines go into the app log (`partitioner | …`; `ERROR` lines as errors) and its exit status
-  (0 ok · 1 build/validation · 2 S3 sync) is the outcome. S3 credentials/bucket/prefix come from the app's
+  (0 ok · 1 build/validation/incomplete client · 2 S3 sync or verification) is the outcome. S3 credentials/bucket/prefix come from the app's
   environment (`BUCKET_NAME`, `ACCESS_KEY`/`SECRET_KEY` or the task role, `ALERT_PARTITIONS_S3_*`); the task
   needs write access to the data volume and S3 `List/Get/Put/DeleteObject` on the prefix. The script's own
   per-client lock file also keeps a manual run from overlapping a scheduled one.
 - **Exactly once, and the run status.** Each run claims a marker file
-  `logs/partitions/partitions_{weekly|daily}_{date}.json` (`O_CREAT | O_EXCL`, like the mailer's): whichever
+  `logs/partitions/partitions_partition_{HHMM}_{date}.json` (one per slot; `O_CREAT | O_EXCL`, like the mailer's): whichever
   worker/thread creates it runs the job, the others skip. The marker is then updated to `ok` / `failed`
-  (+ exit code) — this is the **run status** the e-mail reads. It protects workers and restarts that share
+  (+ exit code, + how each client ended: `complete` / `repaired` / `incomplete`, and whether S3 matched) — this is the **run status** the e-mail reads. It protects workers and restarts that share
   the `logs/` volume (one gunicorn process with 8 threads today); app tasks that do **not** share it would
   each run the job (and each send the mailer's e-mail, which has the same limit).
-- **The e-mail waits for it.** The scheduled alert-summary e-mail (**capstone Wednesday 08:30**; EMIN daily
-  12:00) checks, before building anything, that this period's run finished `ok`
-  (`config.MAILING_PARTITION_DEPENDENCY`: capstone → the weekly run of its week, EMIN → the daily run of that
-  day) — it does not rely on the time gap. If the run failed, is still running (or was interrupted) or never
-  ran, the e-mail is **not sent**, the reason is logged as an ERROR and recorded in the mailer's marker; no
+- **The e-mail waits for it.** The scheduled alert-summary e-mail (**capstone Wednesday 08:30**; **EMIN Wednesday
+  12:30**) checks, before building anything, the newest partitioner run scheduled at or before its send time that day
+  (08:00 for capstone, 12:00 for EMIN): it must have finished `ok` AND found that client complete
+  (`config.MAILING_PARTITION_DEPENDENCY` lists the clients; the run is chosen by the clock) — it does not rely on the
+  time gap. If the run failed, is still running (or was interrupted), never ran or the client was not complete in it, the e-mail is **not sent**, the reason is logged as an ERROR and recorded in the mailer's marker; no
   retry, no alternative path. **Capstone's e-mail also needs alerts** (`config.MAILING_REQUIRE_ALERTS`): after that check and
   the pre-send sync it counts the alerts of its period in the partitions and, if there are none, is not built or sent (ERROR
   `… no alerts generated …`; also when the data cannot be read). EMIN is exempt: it generates alerts daily and not every day
   has alerts. After a failed run, fix the cause and re-run `partition_alerts.py` by hand; the
   missed e-mail is a manual send from the Mailing admin page.
-- **Idempotent and atomic**: a partition is rewritten only if its new bytes differ; it is written to
+- **Reconciliation in every run** (`reconcile_client`): the alerts of the CSV are compared with the partitions and the index by *content* (same
+  FusionIDs, same rows, same order), not by bytes — a Parquet file's bytes depend on the pyarrow that wrote it. A match writes and uploads
+  nothing; otherwise only the affected partitions and the index are rebuilt, everything is read back and compared again, and the client
+  is logged `COMPLETE`, `REPAIRED` (how many alerts) or `INCOMPLETE` (the counts; nothing of it is pushed). The run ends by verifying S3
+  against the local output; a mismatch is exit status 2. `--refresh-source` first downloads the CSV when S3 holds a newer one.
+- **Idempotent and atomic**: a partition is rewritten only if its content differs; it is written to
   a temp name and swapped in with `os.replace`, and the reader opens exactly
   `{week}/file.parquet` (never a glob), so a dashboard sees a whole old file or a whole new
   one, never a half-written one. A per-client lock file keeps two runs from overlapping.
@@ -505,7 +510,7 @@ backtest/, state/, other *.csv              untouched by the partitioner
   `_backfill_complete.json` is not in S3. Order of operations: backfill locally → validate → backfill
   with `--sync-s3` → the schedule can go live.
 - **Freshness**: the views change only when the script runs. An alert added to the CSV appears after
-  the next run (Wednesday 08:00, or 11:30 the same day for EMIN). And the dashboard mirrors S3 into `data/` only at startup (§2), so a
+  the next run (08:00, 12:00, 16:00 or 20:00). And the dashboard mirrors S3 into `data/` only at startup (§2), so a
   running dashboard picks up new partitions when the script shares its data volume, or on its next
   start.
 
@@ -541,7 +546,7 @@ _telemetry_backfill_complete.json           (S3 only) written when the telemetry
   `src/data/telemetry_partition_builder.py` (build, validation; the script passes it the source file
   name), `src/data/alert_partition_s3.py` (`TELEMETRY_DATASET`: same sync/verify code, own marker and
   keys), `scripts/partition_alerts.py` (one run for both datasets).
-- **Script behaviour** (same run, schedule and time zone as the alerts: Wednesday 08:00
+- **Script behaviour** (same run, schedule and time zone as the alerts: 08:00, 12:00, 16:00 and 20:00
   `America/Santiago`, started by the app): per client the alerts half runs first and the telemetry half second, each
   with its own build, validation, S3 sync and exit-status contribution (a failure of one never stops
   the other). Only partitions whose bytes changed are rewritten (the in-progress week included),
@@ -674,7 +679,7 @@ plus live-reload mounts for `./dashboard`, `./config`, `./src`).
   app's code.
 - **No dashboard section, e-mail or assistant reads `consolidated_alerts.csv`.** If an Alertas, Hot Sheet, Menace Control,
   Fleet overview or Unit summary page looks stale after the CSV changed, the partitions haven't been
-  regenerated (`scripts/partition_alerts.py`, started by the app: Wednesdays 08:00, EMIN every day 11:30; look for `partitioner |` lines and the `logs/partitions/` status); if it shows nothing, check
+  regenerated (`scripts/partition_alerts.py`, started by the app: every day 08:00, 12:00, 16:00 and 20:00; look for `partitioner |` lines and the `logs/partitions/` status); if it shows nothing, check
   `data/alerts/golden/{client}/{week}/file.parquet` and `_alert_index.parquet`, not the CSV. Tests
   that feed alerts to the sections must build partitions (`tests/alert_partition_support.py`).
 - **No runtime code reads the wide telemetry CSV either.** If *Evidencia de Telemetría* says there is

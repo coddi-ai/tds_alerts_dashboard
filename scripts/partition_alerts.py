@@ -19,12 +19,22 @@ logged on every run.
 
 Modes
 -----
-Weekly run (default)
-    Regenerates every partition whose content changed — including the current, in-progress
-    week — for every client under ``data/alerts/golden/``, then syncs them to S3. The sync is
-    part of the run: a failed upload is logged and the exit status is 2; local files stay valid
-    and the next run retries. Refuses to sync a client whose history was never backfilled to S3
+Scheduled run (default; the app starts it four times a day)
+    For every client under ``data/alerts/golden/`` that has a ``consolidated_alerts.csv``:
+
+    1. ``--refresh-source`` (the app passes it): the local CSV is made the one S3 holds, so the run never
+       builds from a copy older than the published one.
+    2. Reconciliation: the alerts of the CSV are compared, by content, with the partitions and the index
+       (same FusionIDs, same row count). A match writes and uploads nothing. Otherwise the affected partitions
+       and the index are rebuilt and checked again. One log line per client: COMPLETE, REPAIRED (how many
+       alerts) or INCOMPLETE (the counts; nothing of that client is pushed to S3).
+    3. The changed files are uploaded, then S3 is verified against the local output (keys, sizes, hashes).
+       A failed upload or a mismatch is exit status 2; local files stay valid and the next run retries.
+
+    The run exits 0 only if every client is complete locally and in S3. Refuses to sync a client whose
+    history was never backfilled to S3 - except one S3 holds nothing of yet, whose first run publishes it
     (alerts and telemetry are checked separately: the alerts marker does not unlock telemetry).
+    ``--result-file`` writes the per-client outcome the scheduler records for the e-mail that depends on it.
 
 ``--backfill``
     The first execution: partitions for *all* historical data. Local only unless ``--sync-s3``
@@ -35,13 +45,16 @@ Weekly run (default)
 ``--verify-s3``
     Compare S3 with the local partitions (keys, sizes, hashes, row counts). Writes nothing.
 
+``--check-s3-access``
+    Check that the credentials of THIS machine can write, overwrite, list and delete under the S3 prefix (one probe
+    object, deleted at the end). Every machine that can start a run (main, dev, a manual run) needs all four.
+
 Exit status: 0 ok, 1 build/validation error, 2 S3 sync error.
 
-This script is a MANUAL tool and has no schedule of its own. The weekly run (Wednesday 08:00) and the
-daily run of the daily clients (EMIN, 11:30) are started by the app itself, in the background, from
-``src/data/partition_scheduler.py`` (timezone, weekday, times and daily clients are configured there,
-through the ``ALERT_PARTITIONS_*`` variables); it runs this script and records the exit status, which
-the alert-summary e-mail waits for. There is no container or EventBridge rule for it any more.
+This script has no schedule of its own. The app starts it, in the background, every day at 08:00, 12:00, 16:00
+and 20:00 (America/Santiago) for every client, from ``src/data/partition_scheduler.py`` (``ALERT_PARTITIONS_TIMES``
+sets the four times); it runs this script and records the exit status and the per-client result, which the
+alert-summary e-mail waits for. There is no container or EventBridge rule for it any more.
 
 Examples
 --------
@@ -50,7 +63,8 @@ Examples
     python scripts/partition_alerts.py --backfill --dataset telemetry   # only the telemetry
     python scripts/partition_alerts.py --backfill --sync-s3             # after validating
     python scripts/partition_alerts.py --verify-s3
-    python scripts/partition_alerts.py                                  # one weekly run now
+    python scripts/partition_alerts.py                                  # one scheduled-style run now
+    python scripts/partition_alerts.py --refresh-source                 # ... first updating the local CSV from S3
 
 Environment: ``DASHBOARD_DATA_ROOT`` (data root), ``ALERT_PARTITIONS_S3_BUCKET`` (falls back to
 ``BUCKET_NAME``), ``ALERT_PARTITIONS_S3_PREFIX`` (default ``MultiTechnique Alerts/alerts/golden``),
@@ -60,6 +74,7 @@ Environment: ``DASHBOARD_DATA_ROOT`` (data root), ``ALERT_PARTITIONS_S3_BUCKET``
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -100,8 +115,17 @@ def _process(
     verify_s3: bool,
     config,
     client,
+    record: dict | None = None,
+    first_publication_ok: bool = True,
 ) -> int:
-    """Validate, verify and sync one client's freshly built partitions of one dataset."""
+    """Validate, sync and verify one client's freshly reconciled partitions of one dataset.
+
+    A scheduled run ends every client by verifying S3 against the local output: whatever the upload said, a key
+    that is missing, a size or a hash that differs is an S3 error. ``record["s3"]`` is ``ok`` / ``failed`` /
+    ``skipped`` (S3 was not touched in this mode).
+    """
+    record = record if record is not None else {}
+    record.setdefault("s3", "skipped")
     status = EXIT_OK
     if validate:
         report = validate_fn(name)
@@ -111,6 +135,7 @@ def _process(
         else:
             for problem in report.problems:
                 logger.error("%s: %s validation: %s", name, label, problem)
+            record["s3"] = "skipped"
             return EXIT_BUILD_ERROR  # never push a partition set that does not match its source
 
     if verify_s3:
@@ -119,20 +144,71 @@ def _process(
             logger.error("%s: %s S3 verification: %s", name, label, problem)
         if problems:
             status = max(status, EXIT_S3_ERROR)
+            record["s3"] = "failed"
         else:
             logger.info("%s: S3 matches the local %s partitions (%d files)", name, label, len(result.files))
+            record["s3"] = "ok"
 
     if sync_s3:
         try:
-            s3_sync.sync_client(
+            sync = s3_sync.sync_client(
                 client, config, result,
                 require_backfill_marker=not backfill,
                 write_backfill_marker=backfill,
                 dataset=dataset,
+                first_publication_ok=first_publication_ok and not backfill,
             )
+            record["uploaded"] = len(sync.uploaded)
         except Exception as exc:  # noqa: BLE001
             logger.error("%s: %s S3 sync failed: %s", name, label, exc)
+            record["s3"] = "failed"
+            return max(status, EXIT_S3_ERROR)
+        problems = s3_sync.verify_client(client, config, result, dataset=dataset)
+        for problem in problems:
+            logger.error("%s: %s S3 verification after the sync: %s", name, label, problem)
+        if problems:
+            record["s3"] = "failed"
             status = max(status, EXIT_S3_ERROR)
+        else:
+            record["s3"] = "ok"
+    return status
+
+
+def _refresh_source(name: str, root: str | None, config, client) -> bool:
+    """Bring the client's local CSV up to date with S3. False (and an error logged) when it could not be checked."""
+    try:
+        outcome = s3_sync.refresh_source(client, config, name, builder.layout.client_dir(name, root) / builder.layout.SOURCE_FILE)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("%s: could not refresh the source CSV from S3: %s", name, exc)
+        return False
+    logger.info("%s: source CSV %s", name, {"current": "already up to date", "downloaded": "refreshed from S3",
+                                              "absent": "not in S3: the local copy is used"}[outcome])
+    return True
+
+
+def _run_alerts(name: str, root: str | None, common: dict, refresh: bool, record: dict) -> int:
+    """One client's alerts: refresh the source, reconcile, then validate / sync / verify (see ``_process``)."""
+    if refresh and common["client"] is not None and not _refresh_source(name, root, common["config"], common["client"]):
+        record.update(status="error", s3="failed", problems=["the source CSV could not be refreshed from S3"])
+        return EXIT_S3_ERROR
+    try:
+        result, report = builder.reconcile_client(name, root)
+    except Exception as exc:  # noqa: BLE001 - one broken client must not stop the others
+        logger.exception("%s: partitioning failed", name)
+        record.update(status="error", problems=[f"{type(exc).__name__}: {exc}"])
+        return EXIT_BUILD_ERROR
+    record.update(report.as_dict())
+    if report.status == builder.STATUS_INCOMPLETE:
+        logger.error("%s: alerts reconciliation INCOMPLETE - %s; nothing of this client is pushed to S3", name, report.describe())
+        record["problems"] = report.problems
+        return EXIT_BUILD_ERROR
+    logger.info("%s: alerts reconciliation %s - %s", name, report.status.upper(), report.describe())
+    status = _process(
+        "alerts", name, result, validate_fn=lambda n: builder.validate_client(n, root),
+        dataset=s3_sync.ALERTS_DATASET, record=record, **common,
+    )
+    if status != EXIT_OK:
+        record["status"] = "error"  # complete locally, but the validation or S3 said otherwise: not complete
     return status
 
 
@@ -147,13 +223,17 @@ def run(
     s3_options: dict | None = None,
     s3_client=None,
     datasets: tuple[str, ...] = DATASETS,
+    refresh_source: bool = False,
+    results: dict | None = None,
 ) -> int:
-    """Build (and validate / sync) every requested client. Returns the exit status.
+    """Reconcile (and validate / sync / verify) every requested client. Returns the exit status.
 
     Per client the alerts partitions are handled first and the telemetry partitions second; a
     failure of one never prevents the other (each has its own exit status contribution, validation
-    gate, backfill marker and S3 keys).
+    gate, backfill marker and S3 keys). ``results`` (filled in place) is the per-client outcome:
+    ``results[client]["alerts"]["status"]`` is ``complete``, ``repaired``, ``incomplete`` or ``error``.
     """
+    results = results if results is not None else {}
     names = clients or builder.discover_clients(root)
     if not names:
         logger.error("No client with a consolidated_alerts.csv under data/alerts/golden/")
@@ -173,23 +253,17 @@ def run(
     common = dict(backfill=backfill, sync_s3=sync_s3, validate=validate, verify_s3=verify_s3,
                   config=config, client=client)
     for name in names:
+        entry = results.setdefault(name, {})
         if "alerts" in datasets:
-            try:
-                result = builder.build_client(name, root)
-            except Exception:  # noqa: BLE001 - one broken client must not stop the others
-                logger.exception("%s: partitioning failed", name)
-                status = max(status, EXIT_BUILD_ERROR)
-            else:
-                status = max(status, _process(
-                    "alerts", name, result, validate_fn=lambda n: builder.validate_client(n, root),
-                    dataset=s3_sync.ALERTS_DATASET, **common,
-                ))
+            entry["alerts"] = {}
+            status = max(status, _run_alerts(name, root, common, refresh_source, entry["alerts"]))
         if "telemetry" in datasets:
-            status = max(status, _run_telemetry(name, root, common))
+            entry["telemetry"] = {}
+            status = max(status, _run_telemetry(name, root, common, entry["telemetry"]))
     return status
 
 
-def _run_telemetry(name: str, root: str | None, common: dict) -> int:
+def _run_telemetry(name: str, root: str | None, common: dict, record: dict | None = None) -> int:
     """Telemetry partitions of one client. A client with no telemetry source (EMIN publishes
     none) has nothing to partition; one whose source vanished while partitions exist is an error
     (a missing mount must not look like "no telemetry")."""
@@ -206,10 +280,13 @@ def _run_telemetry(name: str, root: str | None, common: dict) -> int:
     except Exception:  # noqa: BLE001
         logger.exception("%s: telemetry partitioning failed", name)
         return EXIT_BUILD_ERROR
-    return _process(
+    record = record if record is not None else {}
+    status = _process(
         "telemetry", name, result, validate_fn=lambda n: telemetry_builder.validate_client(n, TELEMETRY_SOURCE_FILE, root),
-        dataset=s3_sync.TELEMETRY_DATASET, **common,
+        dataset=s3_sync.TELEMETRY_DATASET, record=record, first_publication_ok=False, **common,
     )
+    record["status"] = "ok" if status == EXIT_OK else "error"
+    return status
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +313,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Compare partitions with the CSV (default: on for --backfill).")
     parser.add_argument("--verify-s3", action="store_true",
                         help="Compare S3 with the local partitions; writes nothing.")
+    parser.add_argument("--refresh-source", action=argparse.BooleanOptionalAction, default=None,
+                        help="First make the local consolidated_alerts.csv the one S3 holds (default: off for a "
+                             "manual run, which keeps the local file; the app's scheduled run passes it).")
+    parser.add_argument("--result-file", default=None,
+                        help="Write the exit status and the per-client outcome here as JSON (the scheduler reads it).")
+    parser.add_argument("--check-s3-access", action="store_true",
+                        help="Only check that these credentials can write, overwrite, list and delete under the prefix.")
     parser.add_argument("--bucket", default=None, help="S3 bucket (default: $ALERT_PARTITIONS_S3_BUCKET or $BUCKET_NAME).")
     parser.add_argument("--s3-prefix", default=None,
                         help=f"S3 prefix (default: $ALERT_PARTITIONS_S3_PREFIX or {s3_sync.DEFAULT_S3_PREFIX!r}).")
@@ -254,7 +338,7 @@ def _load_env() -> None:
         pass
 
 
-def _run_from_args(args: argparse.Namespace) -> int:
+def _run_from_args(args: argparse.Namespace, results: dict | None = None) -> int:
     weekly = not args.backfill and not args.verify_s3
     return run(
         root=args.data_root,
@@ -265,7 +349,36 @@ def _run_from_args(args: argparse.Namespace) -> int:
         verify_s3=args.verify_s3,
         s3_options={"bucket": args.bucket, "prefix": args.s3_prefix, "region": args.region},
         datasets=DATASETS if args.dataset == "all" else (args.dataset,),
+        refresh_source=bool(args.refresh_source),
+        results=results,
     )
+
+
+def write_result_file(path: str | os.PathLike, status: int, results: dict) -> None:
+    """The run's outcome for the scheduler: the exit status and, per client, how its alerts ended. Written whole, then
+    swapped in, so a reader sees a complete file or none."""
+    body = {"exit_code": status, "clients": {name: entry.get("alerts", {}) for name, entry in sorted(results.items())}}
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(body), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def check_s3_access(args: argparse.Namespace, s3_client=None) -> int:
+    try:
+        config = s3_sync.S3Config.from_env(bucket=args.bucket, prefix=args.s3_prefix, region=args.region)
+        client = s3_client or s3_sync.make_s3_client(config)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("S3 is not usable: %s", exc)
+        return EXIT_S3_ERROR
+    problems = s3_sync.check_write_access(client, config)
+    for problem in problems:
+        logger.error("%s", problem)
+    if not problems:
+        logger.info("S3 access OK: these credentials can write, overwrite, list and delete under s3://%s/%s/",
+                    config.bucket, config.prefix)
+    return EXIT_S3_ERROR if problems else EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,7 +386,16 @@ def main(argv: list[str] | None = None) -> int:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     _load_env()
     args = parse_args(argv)
-    return _run_from_args(args)
+    if args.check_s3_access:
+        return check_s3_access(args)
+    results: dict = {}
+    status = _run_from_args(args, results)
+    if args.result_file:
+        try:
+            write_result_file(args.result_file, status, results)
+        except OSError as exc:
+            logger.error("could not write the result file %s: %s", args.result_file, exc)
+    return status
 
 
 if __name__ == "__main__":
