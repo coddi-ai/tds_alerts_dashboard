@@ -200,6 +200,98 @@ def test_the_baseline_day_is_read_again_at_send_time(world):
     assert "Sigue crítico" in world.sent[0][1] and "Nuevo crítico" not in world.sent[0][1]
 
 
+# ── Thursday baseline = what the Monday mail showed (snapshot) ─────────────────────────────────────
+def _monday_and_thursday(world, rewrite=None, drop_object=False, thursday_points=None):
+    """Send Monday 7 Dec (reference day 6 Dec), optionally damage the 6 Dec object, then send Thursday 10 Dec."""
+    _write(world.root, "2026-12-06", _rows("2026-12-06", **{"CT-1": 5, "CT-3": 31}))
+    assert _run(world, job.KIND_CRITICAL, date(2026, 12, 7)).status == "ok"
+    if rewrite:
+        _write(world.root, "2026-12-06", _rows("2026-12-06", **rewrite), evidence="2026-12-08T10:00:00+00:00")
+    if drop_object:
+        (world.root / "fleet_history" / "golden" / "emin" / "daily_scores" / "day=2026-12-06" / "scores.json").unlink()
+    _write(world.root, "2026-12-09", _rows("2026-12-09", **(thursday_points or {"CT-1": 40, "CT-3": 12})))
+    return _run(world, job.KIND_EVOLUTION, date(2026, 12, 10))
+
+
+def test_the_monday_record_keeps_a_snapshot_of_what_the_mail_showed(world):
+    _write(world.root, "2026-12-06", _rows("2026-12-06", **{"CT-1": 5, "CT-3": 31})
+           + [_row("CT-9", "2026-12-06", None, status="no_evidence")])
+    assert _run(world, job.KIND_CRITICAL, date(2026, 12, 7)).status == "ok"
+    snapshot = store.read(job.KIND_CRITICAL, "emin", date(2026, 12, 7))["snapshot"]
+    assert snapshot["version"] == 1 and snapshot["day"] == "2026-12-06" and snapshot["run"] == RUN
+    assert (snapshot["green_max"], snapshot["red_min"]) == (10, 29)
+    assert snapshot["units"]["CT-3"] == {"status": "observed", "x": 31.0, "y": 7.0}
+    assert snapshot["units"]["CT-1"]["x"] == 5.0
+    assert snapshot["units"]["CT-9"] == {"status": "no_evidence", "x": None, "y": None}
+    assert len(json.dumps(snapshot)) < 2000
+
+
+def test_no_snapshot_for_a_mail_that_did_not_go_out_nor_for_the_thursday_mail(world):
+    assert _run(world, job.KIND_CRITICAL, date(2026, 12, 14)).status == "gated"          # nothing published
+    assert "snapshot" not in store.read(job.KIND_CRITICAL, "emin", date(2026, 12, 14))
+    assert _monday_and_thursday(world).status == "ok"
+    assert "snapshot" not in store.read(job.KIND_EVOLUTION, "emin", date(2026, 12, 10))
+
+
+def test_thursday_uses_the_snapshot_even_when_the_monday_object_is_rewritten(world, caplog):
+    with caplog.at_level(logging.WARNING):                                     # CT-3 was 31 when Monday's mail went out
+        result = _monday_and_thursday(world, rewrite={"CT-1": 5, "CT-3": 3}, thursday_points={"CT-1": 40, "CT-3": 35})
+    assert result.status == "ok"
+    html = world.sent[-1][1]
+    assert "+4,0" in html and "+32,0" not in html                              # CT-3: 31 -> 35 (the rewritten 3 -> 35 is +32)
+    record = store.read(job.KIND_EVOLUTION, "emin", date(2026, 12, 10))
+    assert record["baseline_source"] == "snapshot" and record["baseline_drift"] == 1
+    assert any("changed in 1 unit(s)" in r.getMessage() for r in caplog.records)
+
+
+def test_thursday_sends_from_the_snapshot_when_the_monday_object_is_gone(world):
+    result = _monday_and_thursday(world, drop_object=True)
+    assert result.status == "ok" and result.baseline_day == "2026-12-06"
+    record = store.read(job.KIND_EVOLUTION, "emin", date(2026, 12, 10))
+    assert record["baseline_source"] == "snapshot" and record.get("baseline_drift") is None
+
+
+def test_an_unchanged_object_reports_no_drift(world):
+    _monday_and_thursday(world)
+    record = store.read(job.KIND_EVOLUTION, "emin", date(2026, 12, 10))
+    assert record["baseline_source"] == "snapshot" and record["baseline_drift"] == 0
+
+
+def test_a_monday_record_without_a_snapshot_falls_back_to_reading_the_day_again(world, caplog):
+    _write(world.root, "2026-12-06", _rows("2026-12-06", **{"CT-1": 5, "CT-3": 31}))
+    _write(world.root, "2026-12-09", _rows("2026-12-09", **{"CT-1": 40, "CT-3": 12}))
+    _monday_record("2026-12-06")                                               # an older record: no snapshot field
+    with caplog.at_level(logging.WARNING):
+        assert _run(world, job.KIND_EVOLUTION, date(2026, 12, 10)).status == "ok"
+    assert store.read(job.KIND_EVOLUTION, "emin", date(2026, 12, 10))["baseline_source"] == "day object"
+    assert any("no usable snapshot" in r.getMessage() for r in caplog.records)
+
+
+def test_a_snapshot_taken_with_other_limits_is_not_used(world):
+    from shared.risk_thresholds import risk_thresholds_override
+    _write(world.root, "2026-12-06", _rows("2026-12-06", **{"CT-1": 5, "CT-3": 31}))
+    _write(world.root, "2026-12-09", _rows("2026-12-09", **{"CT-1": 40, "CT-3": 12}))
+    assert _run(world, job.KIND_CRITICAL, date(2026, 12, 7)).status == "ok"
+    with risk_thresholds_override(RiskThresholds(green_max=10, red_min=35)):
+        assert _run(world, job.KIND_EVOLUTION, date(2026, 12, 10)).status == "ok"
+    assert store.read(job.KIND_EVOLUTION, "emin", date(2026, 12, 10))["baseline_source"] == "day object"
+
+
+def test_snapshot_round_trip_and_validation():
+    limits = RiskThresholds()
+    good = {"version": 1, "day": "2026-12-06", "run": RUN, "evidence_as_of": None, "green_max": 10, "red_min": 29,
+            "units": {"CT-1": {"status": "observed", "x": 31, "y": 4}, "CT-2": {"status": "no_evidence", "x": None, "y": None}}}
+    rebuilt = fh.day_from_snapshot(good, "2026-12-06", {"CT-1": 9.0}, limits)
+    assert [(p.unit, p.x, p.y, p.level, p.zone) for p in rebuilt.positions] == [
+        ("CT-1", 31.0, 9.0, "critical", "red"), ("CT-2", None, None, None, None)]   # y is the current one
+    assert fh.snapshot_of(rebuilt)["units"]["CT-1"] == {"status": "observed", "x": 31.0, "y": 9.0}
+    broken = [None, "x", {}, {**good, "version": 2}, {**good, "day": "2026-12-07"}, {**good, "units": {}},
+              {**good, "red_min": 35}, {**good, "units": {"CT-1": {"status": "weird", "x": 1}}},
+              {**good, "units": {"CT-1": {"status": "no_evidence", "x": 3}}}, {**good, "units": {"CT-1": "x"}},
+              {**good, "units": {"CT-1": {"x": 1}}}]
+    assert all(fh.day_from_snapshot(item, "2026-12-06", {}, limits) is None for item in broken)
+
+
 # ── what counts as critical, zones, labels ────────────────────────────────────────────────────────
 def test_critical_means_29_or_more_and_zones_use_the_shared_function():
     limits = RiskThresholds()

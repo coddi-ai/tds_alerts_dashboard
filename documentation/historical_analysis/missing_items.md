@@ -30,7 +30,7 @@ The dashboard now reads all of it. The items below are what is still missing or 
 - **Q-M1a.** Can day D be published **before 08:00 on D+1** (any hour before that is fine for us)? If not, what is the real schedule per weekday?
 - **Q-M1b.** Are all objects rewritten on every run (same timestamp for the whole prefix), or only the days that changed? We cannot tell which days changed, and a silent rewrite of an old day would change a baseline we already used.
 
-**Meanwhile.** The e-mails do not work around it: no earlier day is used, a gated slot is recorded and nothing is sent.
+**Meanwhile.** The e-mails do not work around it: no earlier day is used, a gated slot is recorded and nothing is sent. The Monday slot moved to 16:30. The Monday record keeps a snapshot of what it showed, so a rewrite of an old day cannot change Thursday's baseline; the Thursday record logs how many units differ from the object now (`baseline_drift`).
 
 ## M2 — Source freshness against the cut
 

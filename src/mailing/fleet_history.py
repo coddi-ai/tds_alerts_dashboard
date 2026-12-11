@@ -106,6 +106,57 @@ class FleetDay:
         return counts
 
 
+SNAPSHOT_VERSION = 1
+_STATUSES = (scores.OBSERVED, scores.ESTIMATED, scores.NO_EVIDENCE)
+
+
+def snapshot_of(day: "FleetDay") -> dict:
+    """What a mail showed for one operating day, as plain JSON for the send record: the day, the run, the limits in
+    force and, per unit, its status and the two axes. The Thursday mail uses it as its baseline, so "before" is
+    exactly what the Monday mail showed even if the daily object is rewritten afterwards."""
+    return {"version": SNAPSHOT_VERSION, "day": day.day, "run": day.run, "evidence_as_of": day.evidence_as_of,
+            "green_max": day.thresholds.green_max, "red_min": day.thresholds.red_min,
+            "units": {p.unit: {"status": p.status, "x": p.x, "y": p.y} for p in day.positions}}
+
+
+def day_from_snapshot(snapshot, expected_day: str, historical: Optional[Dict[str, float]] = None,
+                      thresholds: Optional[RiskThresholds] = None) -> Optional["FleetDay"]:
+    """The operating day rebuilt from a snapshot, or None when the snapshot cannot be trusted: wrong shape or version,
+    another day, or limits that differ from ``thresholds`` (a level computed with other limits would not compare).
+
+    The scores and statuses are the snapshot's; the Promedio histórico (y) is the current one in ``historical``, the
+    same for both days of the Evolución mail, as the requirement says (a unit without one is not plotted)."""
+    limits = thresholds or get_risk_thresholds()
+    try:
+        if (not isinstance(snapshot, dict) or snapshot.get("version") != SNAPSHOT_VERSION
+                or snapshot.get("day") != expected_day or not isinstance(snapshot.get("units"), dict)
+                or not snapshot["units"] or snapshot.get("green_max") != limits.green_max
+                or snapshot.get("red_min") != limits.red_min):
+            return None
+        history = historical or {}
+        positions = []
+        for unit, entry in sorted(snapshot["units"].items()):
+            status, x = entry["status"], _number(entry.get("x"))
+            if status not in _STATUSES or (status == scores.NO_EVIDENCE and x is not None):
+                return None
+            y = _number(history.get(unit))
+            level = classify_condition_level(x, limits.alert_min, limits.red_min) if x is not None else None
+            zone = zone_of(x, y, limits) if x is not None and y is not None else None
+            positions.append(UnitPosition(unit=str(unit), status=status, x=x, y=y, level=level, zone=zone))
+        return FleetDay(day=expected_day, run=str(snapshot.get("run") or ""),
+                        evidence_as_of=snapshot.get("evidence_as_of"), positions=tuple(positions), thresholds=limits)
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def score_drift(kept: "FleetDay", current: "FleetDay") -> int:
+    """Units whose status or score differ between two readings of the same operating day (an object rewritten after a
+    mail used it)."""
+    now = current.by_unit()
+    return sum(1 for p in kept.positions
+               if p.unit not in now or (p.status, p.x) != (now[p.unit].status, now[p.unit].x))
+
+
 def _number(value) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
         return None

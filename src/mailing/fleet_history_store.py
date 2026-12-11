@@ -7,7 +7,8 @@ Like the exactly-once markers of the other scheduled e-mails (``state.py``) the 
 deletes local files S3 does not have cannot touch it, and every machine that shares the folder sees it.
 
 The record says what the requirement asks for (change 5.2): date, status, reference day, baseline day (Evolución),
-partition ``run``, ``evidence_as_of``, units critical, units without evidence and the time it was sent. A mail is
+partition ``run``, ``evidence_as_of``, units critical, units without evidence and the time it was sent. A Problemas críticos record also keeps
+``snapshot``, what the mail showed per unit, which is the baseline of that week's Evolución mail. A mail is
 recorded as ``ok`` only after the mail transport accepted it. The claim is made BEFORE sending (at most once): a process
 that dies mid-send leaves ``running`` and nothing re-sends it.
 

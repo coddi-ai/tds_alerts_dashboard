@@ -16,9 +16,12 @@ The data rules
     * Gate: the object of the operating day BEFORE the send date (Sunday for Monday, Wednesday for Thursday) must exist and
       be valid. If not, nothing is sent, the reason is an error in the log (expected day, latest day found), no retry. It
       replaces the alert-partitioner gate: these mails read no alerts.
-    * Baseline (Evolución): the reference day the Monday mail of the same week used (its record, only if it was sent);
-      without one, the operating day before that Monday, if published; without either, nothing is sent. The reference day
-      must be later than the baseline. The baseline is read again at send time (a partition can be updated afterwards).
+    * Baseline (Evolución): the reference day the Monday mail of the same week used (its record, only if it was sent),
+      taken from the snapshot of what that mail showed (scores and statuses per unit) that the Monday record keeps, so
+      "before" is exactly what the Monday mail showed even if the daily object is rewritten later. A Monday record
+      without a usable snapshot falls back to reading that day's object again; without a Monday record, the operating
+      day before that Monday, if published; without either, nothing is sent. The reference day must be later than the
+      baseline. When both the snapshot and the object are there and differ, a warning says how many units changed.
     * Only production sends; the source objects are only read.
 """
 
@@ -59,6 +62,8 @@ class Prepared:
     reference: fh.FleetDay
     baseline: Optional[fh.FleetDay]
     historical_run: Optional[str]
+    baseline_source: Optional[str] = None   # "snapshot" | "day object" | "day before Monday"
+    baseline_drift: Optional[int] = None    # units whose score changed in the object after the snapshot was taken
 
     @property
     def critical(self) -> int:
@@ -151,24 +156,42 @@ def resolve_reference(send_date: date, historical, data_root=None) -> fh.FleetDa
     return _load(expected, historical, data_root)
 
 
-def resolve_baseline(client: str, send_date: date, reference: fh.FleetDay, historical, data_root=None) -> fh.FleetDay:
-    """The Thursday baseline: the Monday mail's reference day, else the operating day before that Monday."""
+SOURCE_SNAPSHOT, SOURCE_OBJECT, SOURCE_BEFORE_MONDAY = "snapshot", "day object", "day before Monday"
+
+
+def resolve_baseline(client: str, send_date: date, reference: fh.FleetDay, historical, data_root=None
+                     ) -> Tuple[fh.FleetDay, str, Optional[int]]:
+    """The Thursday baseline as ``(day, source, drift)``: what the Monday mail showed (its snapshot), else the Monday
+    mail's reference day read again, else the operating day before that Monday. ``drift`` is the number of units whose
+    score differs between the snapshot and the object now (None when only one of them was read)."""
     record = store.monday_record(client, send_date)
     monday = send_date - timedelta(days=3)
-    if record and record.get("status") == STATUS_OK and record.get("reference_day"):
-        day, source = record["reference_day"], "Monday record"
-    else:
-        day, source = (monday - timedelta(days=1)).isoformat(), "operating day before Monday"
+    sent = bool(record and record.get("status") == STATUS_OK and record.get("reference_day"))
+    day, label = ((record["reference_day"], "Monday record") if sent
+                  else ((monday - timedelta(days=1)).isoformat(), "operating day before Monday"))
+    kept = None
+    if sent:
+        kept = fh.day_from_snapshot(record.get("snapshot"), day, historical, reference.thresholds)
+        if kept is None:
+            logger.warning("fleet mail: the Monday record has no usable snapshot for %s; reading that day's object", day)
     try:
-        baseline = _load(day, historical, data_root)  # read again now: a partition can have been updated
+        current = _load(day, historical, data_root)  # read again now: a partition can have been updated
     except scores.DailyScoresError as exc:
-        raise FleetMailStopped(
-            f"No hay jornada de comparación: faltan los puntajes diarios de {fh.format_day(day)} ({source}): {exc}") from None
+        if kept is None:
+            raise FleetMailStopped(f"No hay jornada de comparación: faltan los puntajes diarios de "
+                                   f"{fh.format_day(day)} ({label}): {exc}") from None
+        current = None  # the snapshot is enough: the mail that was sent is the baseline
+    drift = fh.score_drift(kept, current) if kept is not None and current is not None else None
+    if drift:
+        logger.warning("fleet mail: the daily scores of %s changed in %d unit(s) after the Monday mail used them; "
+                       "the mail's own snapshot is the baseline", day, drift)
+    baseline = kept or current
+    source = SOURCE_SNAPSHOT if kept is not None else (SOURCE_OBJECT if sent else SOURCE_BEFORE_MONDAY)
     if baseline.day >= reference.day:
         raise FleetMailStopped(
             f"La jornada de referencia ({fh.format_day(reference.day)}) no es posterior a la de comparación "
             f"({fh.format_day(baseline.day)}).")
-    return baseline
+    return baseline, source, drift
 
 
 def prepare(client: str, kind: str, send_date: date, *, data_root=None, historical: Optional[Tuple] = None) -> Prepared:
@@ -185,9 +208,9 @@ def prepare(client: str, kind: str, send_date: date, *, data_root=None, historic
         logger.warning("fleet mail: DASHBOARD_URL is not set; the e-mail goes without the button")
     if kind == KIND_CRITICAL:
         return Prepared(fleet_mail.build_critical(client, reference, url), reference, None, average_run)
-    baseline = resolve_baseline(client, send_date, reference, averages, data_root)
+    baseline, source, drift = resolve_baseline(client, send_date, reference, averages, data_root)
     comparison = fh.compare(baseline, reference)
-    return Prepared(fleet_mail.build_evolution(client, comparison, url), reference, baseline, average_run)
+    return Prepared(fleet_mail.build_evolution(client, comparison, url), reference, baseline, average_run, source, drift)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +222,8 @@ def _log(result: CheckResult, prepared: Optional[Prepared]) -> None:
     if prepared:
         runs = f" run={prepared.reference.run}" + (f" baseline_run={prepared.baseline.run}" if prepared.baseline else "")
         runs += f" evidence_as_of={prepared.reference.evidence_as_of} critical={prepared.critical} without_evidence={prepared.without_evidence}"
+        if prepared.baseline_source:
+            runs += f" baseline_source={prepared.baseline_source} baseline_drift={prepared.baseline_drift}"
     log = logger.info if result.status == STATUS_OK else logger.error
     log("fleet mail %s | client=%s mail=%s slot=%s reference_day=%s baseline_day=%s%s%s",
         result.status.upper(), result.client, MAIL_LABEL[result.kind], result.send_date,
@@ -265,6 +290,11 @@ def run_check(
         evidence_as_of=prepared.reference.evidence_as_of if prepared else None,
         critical=prepared.critical if prepared else None,
         without_evidence=prepared.without_evidence if prepared else None,
+        baseline_source=prepared.baseline_source if prepared else None,
+        baseline_drift=prepared.baseline_drift if prepared else None,
+        # What the Monday mail showed: Thursday's baseline (only a mail that went out is ever read back).
+        snapshot=(fh.snapshot_of(prepared.reference) if prepared and kind == KIND_CRITICAL
+                  and result.status == STATUS_OK else None),
         sent_at=datetime.now().astimezone().isoformat() if result.status == STATUS_OK else None,
     )
     _log(result, prepared)
