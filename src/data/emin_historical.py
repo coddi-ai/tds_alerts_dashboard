@@ -488,6 +488,9 @@ def _validate_beta_report(report, metadata):
         raise InvalidHistoricalBundle(error) from None
 
 
+_OPTIONAL_PROVENANCE_DIGESTS = frozenset({"source_columns_sha256", "base_package_manifest_sha256"})
+
+
 def _validate_condition_model(model, manifest_model, report):
     error = "El modelo de condición EMIN no coincide con su contrato"
     try:
@@ -500,20 +503,29 @@ def _validate_condition_model(model, manifest_model, report):
                 or not isinstance(manifest_model, dict)):
             raise ValueError
         provenance = model["provenance"]
-        for field in ("run_id", "sha256", "manifest_sha256", "base_package_run", "cutoff"):
+        # run_id / sha256 / manifest_sha256 / cutoff must agree with the manifest. The base-package fields
+        # (base_package_run, base_package_manifest_sha256, base_package_files_sha256), source_columns_sha256 and
+        # preview were published by earlier runs and are not in the current one: when present they are checked,
+        # when absent they are not required.
+        for field in ("run_id", "sha256", "manifest_sha256", "cutoff"):
             if provenance.get(field) != manifest_model.get(field):
                 raise ValueError
+        if provenance.get("base_package_run") != manifest_model.get("base_package_run"):
+            raise ValueError
         for field in ("sha256", "manifest_sha256", "source_columns_sha256", "base_package_manifest_sha256"):
             digest = provenance.get(field)
+            if digest is None and field in _OPTIONAL_PROVENANCE_DIGESTS:
+                continue
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise ValueError
         if (type(provenance.get("alerts_rows")) is not int or provenance["alerts_rows"] < 0
                 or not isinstance(provenance.get("coverage_limitations"), list)
-                or not isinstance(provenance.get("preview"), bool)
+                or (provenance.get("preview") is not None and not isinstance(provenance["preview"], bool))
                 or provenance.get("cutoff") != report["cutoff"]["cutoff"]):
             raise ValueError
         base_hashes = provenance.get("base_package_files_sha256")
-        if (not isinstance(base_hashes, dict)
+        if base_hashes is not None and (
+                not isinstance(base_hashes, dict)
                 or set(base_hashes) != {"daily.json", "observed.json", "dashboard.json.gz"}
                 or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
                        for value in base_hashes.values())):

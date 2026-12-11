@@ -145,7 +145,7 @@ FLEET_HISTORY_CLIENTS: frozenset = frozenset({"emin"})
 # Fixed in code on purpose, like MAILING_SCHEDULES (America/Santiago): a test in tests/test_fleet_history_mail.py guards
 # these exact values. "critical" = Problemas críticos (Monday), "evolution" = Evolución (Thursday).
 FLEET_HISTORY_SCHEDULES: Dict[str, dict] = {
-    "critical": {"weekday": "monday", "time": "08:00"},
+    "critical": {"weekday": "monday", "time": "16:30"},
     "evolution": {"weekday": "thursday", "time": "18:00"},
 }
 

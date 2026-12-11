@@ -1,7 +1,7 @@
 """
 Scheduling, gate and send of the two fleet-history e-mails of EMIN (requirement of 2026-12-09).
 
-    Problemas críticos   Monday   08:00  America/Santiago   (``critical``)
+    Problemas críticos   Monday   16:30  America/Santiago   (``critical``)
     Evolución            Thursday 18:00  America/Santiago   (``evolution``)
 
 The pieces

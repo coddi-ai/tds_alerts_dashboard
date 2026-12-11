@@ -6,8 +6,8 @@ The same two numbers feed three things, so they can never drift apart:
 * the three background zones and the dashed lines of the "Posición en la Flota" scatter,
 * the scheduled e-mails, which reuse the zone rule outside the UI.
 
-Order of precedence for the values: what the package publishes (`condition_model.alert_threshold` and
-`condition_model.threshold`, see `from_condition_model`) and, when the package publishes none, the
+Order of precedence for the values: what the package publishes (`condition_model.bands`, or the compatible
+`alert_threshold` and `threshold`; see `from_condition_model`) and, when the package publishes none, the
 constants below. Nothing here depends on Dash or on any other UI module.
 
 Vocabulary: ``green_max`` is the highest value still in the lowest zone (10); ``red_min`` is the first
@@ -78,13 +78,22 @@ def risk_thresholds_override(thresholds: RiskThresholds) -> Iterator[RiskThresho
         set_risk_thresholds(previous)
 
 
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+
+
 def from_condition_model(model: Optional[dict]) -> RiskThresholds:
-    """The thresholds the package publishes (`alert_threshold` = first Alerta point, `threshold` = first
-    Crítico point); the shared constants when the model is absent or does not publish them."""
+    """The thresholds the package publishes, in this order: `bands.green_max` / `bands.red_min` (the
+    producer's own fields), then the compatible `alert_threshold` (first Alerta point) and `threshold`
+    (first Crítico point). The shared constants when the model is absent or publishes neither."""
     if isinstance(model, dict):
+        bands = model.get("bands")
+        if isinstance(bands, dict):
+            green, red = bands.get("green_max"), bands.get("red_min")
+            if _is_number(green) and _is_number(red) and 0 <= green < red:
+                return RiskThresholds(green_max=green, red_min=red)
         alert, critical = model.get("alert_threshold"), model.get("threshold")
-        if (all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in (alert, critical))
-                and 1 <= alert < critical):
+        if _is_number(alert) and _is_number(critical) and 1 <= alert < critical:
             return RiskThresholds(green_max=alert - 1, red_min=critical)
     return get_risk_thresholds()
 

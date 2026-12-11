@@ -1,4 +1,4 @@
-"""The two weekly fleet-history e-mails of EMIN: Problemas críticos (Monday 08:00) and Evolución (Thursday 18:00)."""
+"""The two weekly fleet-history e-mails of EMIN: Problemas críticos (Monday 16:30) and Evolución (Thursday 18:00)."""
 
 import base64
 import json
@@ -62,7 +62,7 @@ def _run(world, kind, send_date, **extra):
 
 # ── schedule and gate ─────────────────────────────────────────────────────────────────────────────
 def test_schedule_values_are_guarded():
-    assert config.FLEET_HISTORY_SCHEDULES == {"critical": {"weekday": "monday", "time": "08:00"},
+    assert config.FLEET_HISTORY_SCHEDULES == {"critical": {"weekday": "monday", "time": "16:30"},
                                               "evolution": {"weekday": "thursday", "time": "18:00"}}
     assert config.FLEET_HISTORY_CLIENTS == frozenset({"emin"})
     assert config.fleet_history_button_url() == "https://poc.tds.coddi.ai/alerts-dashboard/"
@@ -72,12 +72,12 @@ def test_schedule_values_are_guarded():
 
 def test_due_checks_follow_the_santiago_clock():
     at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=SANTIAGO)
-    assert job.due_checks(at(7, 8, 0)) == [("emin", job.KIND_CRITICAL, date(2026, 12, 7))]            # Monday
-    assert job.due_checks(at(7, 8, 14)) == [("emin", job.KIND_CRITICAL, date(2026, 12, 7))]           # inside the grace
-    assert job.due_checks(at(7, 7, 59)) == [] and job.due_checks(at(7, 8, 16)) == []                  # outside it
-    assert job.due_checks(at(8, 8, 0)) == [] and job.due_checks(at(7, 18, 0)) == []                   # wrong day / hour
+    assert job.due_checks(at(7, 16, 30)) == [("emin", job.KIND_CRITICAL, date(2026, 12, 7))]          # Monday
+    assert job.due_checks(at(7, 16, 44)) == [("emin", job.KIND_CRITICAL, date(2026, 12, 7))]          # inside the grace
+    assert job.due_checks(at(7, 16, 29)) == [] and job.due_checks(at(7, 16, 46)) == []                # outside it
+    assert job.due_checks(at(8, 16, 30)) == [] and job.due_checks(at(7, 18, 0)) == []                  # wrong day / hour
     assert job.due_checks(at(10, 18, 0)) == [("emin", job.KIND_EVOLUTION, date(2026, 12, 10))]        # Thursday
-    utc = datetime(2026, 12, 7, 11, 0, tzinfo=ZoneInfo("UTC"))                                         # 08:00 in Santiago (UTC-3)
+    utc = datetime(2026, 12, 7, 19, 30, tzinfo=ZoneInfo("UTC"))                                        # 16:30 in Santiago (UTC-3)
     assert job.due_checks(utc) == [("emin", job.KIND_CRITICAL, date(2026, 12, 7))]
 
 
@@ -142,7 +142,7 @@ def test_client_switch_and_production_only(world, monkeypatch):
     assert _run(world, job.KIND_CRITICAL, date(2026, 12, 7)).status == "skipped"
     assert world.sent == [] and store.read(job.KIND_CRITICAL, "emin", date(2026, 12, 7)) is None
     monkeypatch.setattr(config, "FLEET_HISTORY_CLIENTS", frozenset({"emin", "capstone"}))
-    assert config.fleet_history_enabled("CAPSTONE") and job.due_checks(datetime(2026, 12, 7, 8, 0, tzinfo=SANTIAGO))[0][0] == "capstone"
+    assert config.fleet_history_enabled("CAPSTONE") and job.due_checks(datetime(2026, 12, 7, 16, 30, tzinfo=SANTIAGO))[0][0] == "capstone"
 
 
 def test_an_enabled_client_without_daily_objects_sends_nothing_and_logs_an_error_each_time(world, caplog):
@@ -383,7 +383,7 @@ def test_values_from_the_data_are_html_escaped():
 
 def test_the_footer_and_layout_rules():
     html = fleet_mail.build_critical("emin", _day("2026-12-06", **{"CT-1": 31}), "https://poc.tds.coddi.ai/alerts-dashboard/").html
-    assert "Se envía los lunes a las 08:00 (hora de Santiago)" in _text(html) and 'max-width:640px' in html
+    assert "Se envía los lunes a las 16:30 (hora de Santiago)" in _text(html) and 'max-width:640px' in html
     assert "padding:15px 24px" in html and "#1d4ed8" in html and "line-height:20px" in html   # a 50 px high button
     assert "width:100%;max-width:600px" in html and "<script" not in html
     evolution = fleet_mail.build_evolution("emin", fh.compare(_day("2026-12-06", **{"CT-1": 1}), _day("2026-12-09", **{"CT-1": 40}))).html
@@ -419,7 +419,7 @@ def test_formatting_helpers():
 def test_scheduler_starts_each_due_fleet_mail_once_per_slot():
     calls = []
     scheduler = MailingScheduler(fleet_runner=lambda *a: calls.append(a), runner=lambda *a: None, severity_runner=lambda *a: None)
-    now = datetime(2026, 12, 7, 8, 1, tzinfo=SANTIAGO)
+    now = datetime(2026, 12, 7, 16, 31, tzinfo=SANTIAGO)
     assert scheduler.tick_fleet_history(now) == [("emin", job.KIND_CRITICAL, date(2026, 12, 7))]
     assert scheduler.tick_fleet_history(now + timedelta(minutes=1)) == []     # already started in this process
     for worker in list(scheduler._workers):

@@ -183,6 +183,34 @@
 .eh-mark[aria-pressed="true"] { outline: 2px solid var(--eh-ink); outline-offset: 2px; }
 .eh-mark:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
+/* Weekly bars (average daily points per week, by source) and the group heat map share the lanes' week grid. */
+.eh-lane--bars { align-items: end; min-height: 10.5rem; padding: .75rem 0 .25rem; }
+.eh-lane--bars .eh-lane__label { align-self: stretch; justify-content: flex-start; }
+.eh-lane__scale { margin-top: .25rem; }
+.eh-wbar { grid-row: 1; align-self: end; justify-self: center; display: flex; flex-direction: column-reverse; width: 70%; min-width: 9px; max-width: 18px;
+    height: 8.5rem; border-bottom: 1px solid #94a3b8; }
+.eh-wbar__part { display: block; flex: none; width: 100%; }
+.eh-wbar--partial { opacity: .6; outline: 1px dashed #475569; outline-offset: 0; }
+.eh-wbar--gap { height: 3px; border-bottom: 0; background: #cbd5e1; border-radius: 2px; }
+.eh-lanes--heat { min-width: calc(13rem + var(--eh-weeks) * 24px); }
+.eh-lanes--heat .eh-lane { grid-template-columns: 13rem repeat(var(--eh-weeks), minmax(24px, 1fr)); }
+.eh-lane--heat { min-height: 2.1rem; }
+.eh-lane__label--group { display: block; align-self: stretch; padding: .3rem .75rem .3rem 0; font-size: .78rem; font-weight: 600; color: var(--eh-ink); }
+.eh-lane--muted .eh-lane__label--group { color: var(--eh-muted); font-weight: 500; font-style: italic; }
+.eh-heat { grid-row: 1; position: relative; align-self: stretch; display: flex; align-items: center; justify-content: center; margin: 4px 1px 6px;
+    border-radius: 3px; font-size: .66rem; font-weight: 700; line-height: 1; }
+.eh-heat--none { background: #f1f5f9; }
+.eh-heat--1 { background: #d6e6f6; color: #0b2e4f; }
+.eh-heat--2 { background: #8dbbe3; color: #0b2e4f; }
+.eh-heat--3 { background: #3f84c6; color: #fff; }
+.eh-heat--4 { background: #0f4c81; color: #fff; }
+.eh-heat--marked::after { content: ""; position: absolute; left: 1px; right: 1px; bottom: -5px; height: 3px; border-radius: 2px; background: #1f2937; }
+.eh-swatch--mark { width: 1rem; height: 3px; border-radius: 2px; background: #1f2937; }
+.eh-heat__legend { margin-top: .5rem; align-items: center; }
+.eh-legend__title { font-size: .75rem; color: var(--eh-muted); }
+.eh-chip--points { background: #eef4fb; border-color: #bcd3ec; color: #0f4c81; font-weight: 700; }
+.eh-highlight--ungrouped .eh-highlight__name { font-style: italic; font-weight: 600; }
+
 /* Sections in development: a grey preview of the final visual next to a short explanation. */
 .eh-pending { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(0, 2fr); gap: 1.25rem; align-items: center; margin: .5rem 0 1rem;
     padding: 1rem 1.25rem; border: 1px dashed #94a3b8; border-radius: 10px; background: var(--surface-2); color: var(--eh-muted); font-size: .88rem; }

@@ -329,7 +329,8 @@ def derived_scatter_model(report: dict, daily=None) -> dict:
     """A model-shaped dict for the scatter built only from published averages, used when the package has no
     `condition_model`. x = average of the daily score in the cut week (`comparison.current_average`), y = average
     of the earlier weeks (`comparison.previous_average`); the level is the shared 10 / 29 classification of x.
-    A unit with no observed day in the cut week is placed with its latest observed week from the daily rows
+    A unit with no observed day in the cut week is placed with its latest observed week, read from the
+    producer's `comparison.latest_*` fields and, for a package that lacks them, computed from the daily rows
     (`x_week` says which); a unit with neither is left out and counted as not plotted."""
     limits = from_condition_model(None)
     latest = last_observed_weeks(daily, report["cutoff"]["week"]) if daily else {}
@@ -338,8 +339,13 @@ def derived_scatter_model(report: dict, daily=None) -> dict:
         comparison = row.get("comparison") or {}
         current, previous = comparison.get("current_average"), comparison.get("previous_average")
         x_week = x_days = None
-        if current is None and previous is not None and row["unit"] in latest:
-            x_week, current, x_days = latest[row["unit"]]
+        if current is None and previous is not None:
+            if comparison.get("latest_average") is not None and comparison.get("latest_bucket"):
+                # The producer publishes the latest observed week itself (latest_average / _bucket / _days).
+                x_week, current, x_days = (comparison["latest_bucket"], comparison["latest_average"],
+                                           comparison.get("latest_days"))
+            elif row["unit"] in latest:
+                x_week, current, x_days = latest[row["unit"]]
         level = (classify_condition_level(current, limits.alert_min, limits.red_min) if current is not None else None)
         rows.append({"unit": row["unit"], "rank": row.get("rank"), "previous_average": previous,
                      "x_week": x_week, "x_days": x_days,

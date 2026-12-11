@@ -1,10 +1,10 @@
 """Historial por equipo tab of Análisis Histórico de Flota.
 
 Presentation only: it lays out the unit's published records, weeks and condition values. Weekly
-averages of daily points by source, points per group and per-week record counts per group are NOT
-in the package yet, so those three pieces are explicit "pending" placeholders (they are not derived
-here). Counts and sums shown (records by type, detention hours of the cut month) only add up the
-published records.
+averages of daily points by source, points per group and per-week record counts per group come from the
+producer's `weekly_scores`, `group_points` and `group_week_counts` (see `emin_evidence`); a package that does
+not carry them keeps the explicit "En desarrollo" placeholders (nothing is derived here). Counts and sums
+shown (records by type, detention hours of the cut month) only add up the published records.
 """
 
 from __future__ import annotations
@@ -16,6 +16,11 @@ from typing import Optional
 import dash_bootstrap_components as dbc
 from dash import html
 
+from dashboard.components.emin_evidence import (
+    group_points_chip, has_group_counts, has_group_points, heat_map, score_weeks,
+    ungrouped_points,
+    weekly_bars, weekly_bars_note,
+)
 from dashboard.components.emin_fleet import is_new_or_worse, model_unavailable, movement_text, row_level
 from dashboard.components.emin_refs import resolve_record, resolve_records
 from dashboard.components.emin_ui import (
@@ -77,6 +82,16 @@ def unit_weeks(view: dict, cutoff_week: str) -> list[str]:
     if not starts:
         return []
     return week_range(min(starts), week_monday(cutoff_week))
+
+
+def grid_weeks(view: dict, cutoff_week: str) -> list[str]:
+    """The week columns of the unit's lanes, bars and heat map: from the first record or published score,
+    whichever is earlier, to the week of the cut."""
+    weeks = unit_weeks(view, cutoff_week)
+    published = score_weeks(view)
+    if published and (not weeks or published[0] < weeks[0]):
+        weeks = week_range(week_monday(published[0]), week_monday(cutoff_week))
+    return weeks
 
 
 def _records_by_id(view: dict) -> dict:
@@ -187,9 +202,10 @@ def _highlight_rows(report: dict, view: dict, row: Optional[dict], beta: Optiona
                          className="eh-highlight__note") if intervention else None)
         items.append(html.Li([
             html.Div([html.Strong(group, className="eh-highlight__name"),
-                      html.Span([t("emin_view.points_dev_chip"),
-                                 html.Span(f" ({t('emin_view.in_development').lower()})", className="visually-hidden")],
-                                className="eh-chip eh-chip--ghost", title=t("emin_view.points_dev_hint"))],
+                      group_points_chip(view, group) or html.Span(
+                          [t("emin_view.points_dev_chip"),
+                           html.Span(f" ({t('emin_view.in_development').lower()})", className="visually-hidden")],
+                          className="eh-chip eh-chip--ghost", title=t("emin_view.points_dev_hint"))],
                      className="eh-highlight__head"),
             html.Div(html.Div(className="eh-bar__fill", style={
                 "width": f"{min(len(weeks) / total_weeks, 1) * 100 if total_weeks else 0:.1f}%",
@@ -197,6 +213,9 @@ def _highlight_rows(report: dict, view: dict, row: Optional[dict], beta: Optiona
             html.Div(t("emin_view.group_weeks", count=len(weeks), week=weeks[-1]), className="eh-highlight__caption"),
             note,
         ], className="eh-highlight"))
+    ungrouped = ungrouped_points(view) if items and has_group_points(view) else None
+    if ungrouped is not None:
+        items.append(html.Li(ungrouped.children, className="eh-highlight eh-highlight--ungrouped"))
     unit = beta["unit"] if beta else None
     current = (row or {}).get("current") or {}
     open_sum = (html.Div([html.Span(t("emin_view.open_sum")), html.Span(t("emin_view.open_sum_value",
@@ -204,7 +223,8 @@ def _highlight_rows(report: dict, view: dict, row: Optional[dict], beta: Optiona
                          className="eh-highlight__sum") if row is not None else None)
     return html.Div([
         html.Ul(items, className="eh-highlights") if items else empty_note(t("emin_view.no_recurring")),
-        html.P(t("emin_view.points_dev_note"), className="eh-note") if items else None,
+        (html.P(t("emin_view.points_group_note"), className="eh-note") if has_group_points(view)
+         else html.P(t("emin_view.points_dev_note"), className="eh-note")) if items else None,
         _domain_rows(report, unit, view, beta) if unit else None,
         _headline_records(report, unit, view) if unit else None,
         open_sum,
@@ -431,26 +451,33 @@ def _pending(title: str, text: str, ghost: html.Div) -> html.Div:
     ], className="eh-pending")
 
 
+def _month_row(weeks: list[str]) -> html.Div:
+    months = [html.Span(label, style={"gridColumn": index + 2}, className="eh-lane__month")
+              for index, label in _month_ticks(weeks)]
+    return html.Div([html.Span(), *months], className="eh-lane eh-lane--months")
+
+
 def unit_weekly(report: dict, unit: str):
     view = report["units"].get(unit)
     if view is None:
         return None
-    weeks = unit_weeks(view, report["cutoff"]["week"])
+    weeks = grid_weeks(view, report["cutoff"]["week"])
     lanes = weekly_lanes(view)
     legend = html.Div([html.Span([html.Span(className="eh-swatch", style={"background": SOURCE_COLORS[key]}),
                                   t(f"emin_view.legend_{key}")], className="eh-legend__item")
                        for key in ("alerts", "events", "oil")], className="eh-legend__items")
-    if not weeks or not any(lanes.values()):
+    bars = weekly_bars(view, weeks) if weeks else None
+    if not weeks or (bars is None and not any(lanes.values())):
         body = [empty_note(t("emin_view.no_records_unit"))]
     else:
         grid = {"--eh-weeks": len(weeks)}
-        months = [html.Span(label, style={"gridColumn": index + 2}, className="eh-lane__month")
-                  for index, label in _month_ticks(weeks)]
         body = [
-            _pending(t("emin_view.pending_bars_title"), t("emin_view.pending_bars_text"), _ghost_bars()),
+            *([] if bars is not None else [_pending(t("emin_view.pending_bars_title"),
+                                                    t("emin_view.pending_bars_text"), _ghost_bars())]),
             html.Div(html.Div([
+                *([bars] if bars is not None else []),
                 *[_lane(kind, weeks, lanes[kind]) for kind in ("event", "intervention", "downtime", "oil")],
-                html.Div([html.Span(), *months], className="eh-lane eh-lane--months"),
+                _month_row(weeks),
             ], className="eh-lanes", style=grid), className="eh-lanes__scroll", tabIndex=0, role="region",
                 **{"aria-label": t("emin_view.lanes_label")}),
             html.Div([
@@ -465,6 +492,7 @@ def unit_weekly(report: dict, unit: str):
                            t("emin_view.legend_oil_ring")], className="eh-legend__item"),
             ], className="eh-legend__items"),
             html.P(t("emin_view.lanes_caption"), className="eh-note"),
+            weekly_bars_note() if bars is not None else None,
         ]
     body.append(disclosure(t("emin_view.daily_how_title"), html.Ul([
         html.Li(t(f"emin_view.daily_how_{index}")) for index in range(1, 5)])))
@@ -535,10 +563,14 @@ def evidence_top(report: dict, unit: str):
     view = report["units"].get(unit)
     if view is None:
         return None
+    weeks = grid_weeks(view, report["cutoff"]["week"])
+    heat = (heat_map(view, weeks, _month_row(weeks), GROUP_MIN_WEEKS)
+            if weeks and has_group_counts(view) else None)
     return html.Div([
         _evidence_tiles(report, view),
         html.H4(t("emin_view.heatmap_title"), className="eh-subtitle"),
-        _pending(t("emin_view.pending_heatmap_title"), t("emin_view.pending_heatmap_text"), _ghost_heatmap()),
+        heat if heat is not None else _pending(t("emin_view.pending_heatmap_title"),
+                                               t("emin_view.pending_heatmap_text"), _ghost_heatmap()),
         html.H4(t("emin_view.stops_title"), className="eh-subtitle"),
         _recent_stops(view),
     ])

@@ -5,7 +5,7 @@ One daemon thread wakes every `poll_seconds`, asks which clients are due *right 
 Chilean local time* and runs them. Nothing here decides who sends: the persisted marker in
 `state.claim` does, so several workers (or a restart around the scheduled time) cannot double-send.
 
-It also starts the two weekly fleet-history e-mails (`fleet_history_job.due_checks`: Problemas críticos on Mondays 08:00,
+It also starts the two weekly fleet-history e-mails (`fleet_history_job.due_checks`: Problemas críticos on Mondays 16:30,
 Evolución on Thursdays 18:00, for every client that has them on); their record is `fleet_history_store`, one file per mail,
 client and date.
 
