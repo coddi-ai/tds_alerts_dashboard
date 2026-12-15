@@ -101,7 +101,7 @@ class EssayRow:
 class GroupTable:
     group: str
     rows: List[EssayRow] = field(default_factory=list)
-    without_limits: List[str] = field(default_factory=list)
+    without_limits: List[str] = field(default_factory=list)        # essays with a value but no limit: not rows (the oil report omits them)
 
 
 def estado_of(value: float, band: Dict[str, Any]) -> Optional[str]:
@@ -114,10 +114,17 @@ def estado_of(value: float, band: Dict[str, Any]) -> Optional[str]:
 
 
 def table_groups(example: dict, essay_groups: Dict[str, str]) -> List[GroupTable]:
-    """Every group with at least one essay that has a value in the sample, in reading order."""
+    """One table per group, in reading order, with the rows the oil report ("Último Ensayo") shows: an essay of the group that has a value
+    in the sample AND a limit band for the component and oil-hour range. A value of 0 is a value. Essays with a value but no limit are
+    not rows (the report leaves them out); they are listed in ``without_limits`` so the evaluator still knows they exist.
+
+    When the whole sample has no limits (component without a calibration) every essay with a value is a row without state, so the
+    evaluator is not left with an empty table.
+    """
     values = example.get("values") or {}
     previous = ((example.get("previous") or {}).get("values")) or {}
     limits = (example.get("limits") or {}).get("essays") or {}
+    no_limits_at_all = bool(values) and not limits and not (example.get("limits") or {}).get("found", True)
     tables: List[GroupTable] = []
     for group in ordered_groups(essay_groups):
         table = GroupTable(group)
@@ -130,10 +137,12 @@ def table_groups(example: dict, essay_groups: Dict[str, str]) -> List[GroupTable
                 row.lic, row.lim, row.lsm, row.lsc = band.get("LIC"), band.get("LIM"), band.get("LSM"), band.get("LSC")
                 row.has_limits = True
                 row.estado = estado_of(row.value, band)
+                table.rows.append(row)
+            elif no_limits_at_all:
+                table.rows.append(row)
             else:
                 table.without_limits.append(essay)
-            table.rows.append(row)
-        if table.rows:
+        if table.rows or table.without_limits:
             tables.append(table)
     return tables
 
@@ -162,6 +171,11 @@ def chart_series(example: dict, essay: str) -> dict:
         "band": band if band and band.get("LSM") is not None else None,
         "window": history.get("window") or {},
     }
+
+
+def chart_groups(example: dict, essay_groups: Dict[str, str]) -> List[str]:
+    """The groups of this sample that have something to plot (an essay with a value in the window or in the sample), in reading order."""
+    return [group for group in ordered_groups(essay_groups) if chart_essays(example, essay_groups, group)]
 
 
 def chart_essays(example: dict, essay_groups: Dict[str, str], group: str) -> List[str]:

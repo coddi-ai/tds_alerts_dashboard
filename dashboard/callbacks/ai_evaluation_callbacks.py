@@ -255,6 +255,21 @@ def render_detail(selected, reload_data, user_data):
 
 
 @callback(
+    Output(IDS["chart_group"], "options"), Output(IDS["chart_group"], "value"),
+    Input(IDS["selected"], "data"), State(IDS["chart_group"], "value"), USER,
+)
+def chart_group_options(selected, current, user_data):
+    """The trend selector lists the groups of the open report (not of the round); the chosen group stays when the next report has it."""
+    round_doc = _guard(user_data)
+    example = store.read_example(round_doc["round_id"], selected) if selected else None
+    if example is None:
+        return [], None
+    options = tab.trend_group_options(example, round_doc.get("essay_groups") or {})
+    values = [option["value"] for option in options]
+    return options, current if current in values else (values[0] if values else None)
+
+
+@callback(
     Output(IDS["charts"], "children"), Output(IDS["charts_note"], "children"),
     Input(IDS["selected"], "data"), Input(IDS["chart_group"], "value"), USER,
 )

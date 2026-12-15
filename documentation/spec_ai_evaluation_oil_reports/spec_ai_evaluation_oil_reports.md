@@ -205,3 +205,21 @@ Cambia dos puntos de este documento. El resto de la especificación sigue igual.
 3. Si `v1` ya existe (en disco o en S3, o con alguna evaluación) el comando se detiene sin cambiar nada. Nunca sobrescribe una ronda ni una nota.
 4. Imprime el resumen: reportes elegibles por cliente y por componente, y los excluidos con su motivo.
 5. `--dry-run` imprime el resumen sin escribir nada ni consultar S3.
+
+---
+
+## Addendum v1.1 (15 dic 2026): la página muestra los mismos datos que el informe de aceite
+
+* **Causa.** `oil_element_groups()` (src/campbell_ai/oil_limits.py) vuelve en silencio a 5 ensayos fijos cuando no puede leer `essays_elements.xlsx`.
+  La ronda v1 se construyó con el Python global (openpyxl antiguo, `pd.read_excel` falla) y guardó solo esos 5 ensayos por muestra. Además,
+  el selector de tendencia era fijo y partía en un grupo sin datos ("Sin datos de tendencia"), aunque el historial de Físico químico existía.
+* **Agrupación.** Igual que el informe: columna `GroupElement` de `essays_elements.xlsx` (Desgaste, Contaminante, Aditivo, Físico químico, Conteo de partículas).
+  Oxidación, Hollín, Agua, Refrigerante y Combustible están en **Conteo de partículas**, no en Físico químico ni Contaminante.
+* **Tabla de valores.** Un bloque por grupo, en el orden del informe. Solo se listan ensayos con valor **y** límite calibrado (como el informe); los que traen valor
+  pero no límite se nombran en un aviso "Sin límite calibrado para: …". El 0 se muestra como 0.
+* **Tendencias.** El selector lista todos los grupos de la muestra y se actualiza al cambiar de reporte; "Sin datos de tendencia para este grupo" solo aparece si no hay datos anteriores en la ventana.
+* **Comando.** `load_groups()` falla con un mensaje claro si no puede leer el mapeo; use el `.venv` del proyecto. Opción `--rebuild`: reconstruye una ronda
+  **solo si no tiene evaluaciones guardadas** (disco y S3), mismo orden S3 primero; si las tiene, se crea una ronda nueva y la anterior no se toca.
+  Es la única excepción a "nunca sobrescribe una ronda".
+* **Verificación.** `compare_report` (24 reportes, 12 EMIN y 12 ENEX, los cinco componentes, ambos estados): 470 filas, 0 diferencias en valor, estado, límites, anterior y puntos de tendencia.
+

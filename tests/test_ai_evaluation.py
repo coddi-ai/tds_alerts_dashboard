@@ -849,3 +849,115 @@ def test_round_ids_v1_and_r001_are_valid_and_others_are_not():
     for bad in ("v", "x1", "../v1", "v1/../r001", ""):
         with pytest.raises(store.RoundError):
             store.check_round_id(bad)
+
+
+# --------------------------------------------------------------------------- same data as the oil report (addendum)
+
+
+def _example_with_groups():
+    return {
+        "values": {"Hierro": 0.0, "Plata": 0.0, "Boro": 185.0, "Viscocidad": 14.06, "Oxidación": 0.09},
+        "previous": {"date": "2026-03-22", "values": {"Hierro": 7.0, "Boro": 147.0, "Viscocidad": 14.83}},
+        "limits": {"found": True, "failed": None, "missing": ["Plata"], "essays": {
+            "Hierro": {"LIC": None, "LIM": None, "LSM": 13.0, "LSC": 15.0},
+            "Boro": {"LIC": None, "LIM": None, "LSM": 179.0, "LSC": 192.0},
+            "Viscocidad": {"LIC": 12.0, "LIM": 13.0, "LSM": 16.0, "LSC": 17.0},
+            "Oxidación": {"LIC": None, "LIM": None, "LSM": 4.0, "LSC": 5.0}}},
+        "history": {"window": {"start": "2025-12-03", "end": "2026-10-14"}, "samples": [
+            {"date": "2025-12-03", "values": {"Hierro": 5.0, "Viscocidad": 15.15}},
+            {"date": "2026-10-14", "values": {"Hierro": 0.0, "Boro": 185.0, "Viscocidad": 14.06, "Oxidación": 0.09}}]},
+    }
+
+
+REPORT_GROUPS = {"Hierro": "Desgaste", "Plata": "Desgaste", "Boro": "Aditivo", "Silicio": "Contaminante", "Viscocidad": "Fisico Quimico",
+                 "Oxidación": "Conteo"}
+
+
+def test_the_values_table_has_a_block_per_group_with_the_rows_of_the_oil_report():
+    tables = view.table_groups(_example_with_groups(), REPORT_GROUPS)
+    assert [table.group for table in tables] == ["Desgaste", "Aditivo", "Fisico Quimico", "Conteo"]      # the order of OIL_GROUP_ORDER
+    wear = tables[0]
+    assert [row.essay for row in wear.rows] == ["Hierro"] and wear.rows[0].value == 0.0 and wear.rows[0].previous == 7.0   # a 0 is a value
+    assert wear.without_limits == ["Plata"]                                      # a value without a limit is not a row (the report omits it)
+    additive = tables[1].rows[0]
+    assert (additive.essay, additive.value, additive.estado, additive.lsm, additive.lsc) == ("Boro", 185.0, "marginal", 179.0, 192.0)
+    assert tables[2].rows[0].marginal == (13.0, 16.0) and tables[3].rows[0].essay == "Oxidación"
+    assert tab.num(wear.rows[0].value) == "0"
+
+
+def test_a_group_with_values_only_for_essays_without_limits_is_a_note_not_an_empty_table():
+    example = _example_with_groups()
+    example["values"]["Silicio"] = 5.0
+    tables = {table.group: table for table in view.table_groups(example, {**REPORT_GROUPS, "Cobre": "Desgaste", "Zinc": "Aditivo"})}
+    assert "Contaminante" in tables and tables["Contaminante"].rows == [] and tables["Contaminante"].without_limits == ["Silicio"]
+    html_text = str(tab.values_table(example, REPORT_GROUPS))
+    assert "Silicio" in html_text and html_text.count("aie-table") == 4            # four tables (Contaminante is only a note)
+
+
+def test_a_sample_whose_component_has_no_limits_still_lists_its_values():
+    example = _example_with_groups()
+    example["limits"] = {"found": False, "failed": "component", "essays": {}, "missing": list(example["values"])}
+    rows = [row for table in view.table_groups(example, REPORT_GROUPS) for row in table.rows]
+    assert {row.essay for row in rows} == {"Hierro", "Plata", "Boro", "Viscocidad", "Oxidación"} and all(row.estado is None for row in rows)
+
+
+def test_the_trend_selector_lists_every_group_of_the_report_and_charts_its_history():
+    example = _example_with_groups()
+    assert view.chart_groups(example, REPORT_GROUPS) == ["Desgaste", "Aditivo", "Fisico Quimico", "Conteo"]
+    assert [option["value"] for option in tab.trend_group_options(example, REPORT_GROUPS)] == ["Desgaste", "Aditivo", "Fisico Quimico", "Conteo"]
+    assert view.chart_essays(example, REPORT_GROUPS, "Fisico Quimico") == ["Viscocidad"]
+    assert [len(view.chart_series(example, essay)["dates"]) for essay in ("Hierro", "Viscocidad", "Boro")] == [2, 2, 1]
+    assert not any("Sin datos" in str(card) for card in tab.trend_charts(example, REPORT_GROUPS, "Fisico Quimico"))
+    nothing = {**example, "values": {}, "history": {"samples": []}}
+    assert tab.trend_group_options(nothing, REPORT_GROUPS) == [] and "Sin datos de tendencia" in str(tab.trend_charts(nothing, REPORT_GROUPS, "Desgaste"))
+
+
+def test_the_groups_of_a_round_come_from_the_workbook_and_the_command_fails_when_it_cannot_read_it(monkeypatch):
+    import src.data.loaders as loaders
+
+    def broken(path):
+        raise ImportError("openpyxl is too old")
+
+    monkeypatch.setattr(loaders, "load_essays_mapping", broken)
+    with pytest.raises(store.RoundError, match="essay groups"):
+        rounds.load_groups()
+    only_wear = pd.DataFrame({"ElementNameSpanish": ["Hierro"], "GroupElement": ["Desgaste"]})
+    monkeypatch.setattr(loaders, "load_essays_mapping", lambda path: only_wear)
+    with pytest.raises(store.RoundError, match="Aditivo"):
+        rounds.load_groups()
+    both = pd.DataFrame({"ElementNameSpanish": ["Hierro", "Boro", "Silicio", "Viscocidad"],
+                         "GroupElement": ["Desgaste", "Aditivo", "Contaminante", "Fisico Quimico"]})
+    monkeypatch.setattr(loaders, "load_essays_mapping", lambda path: both)
+    assert rounds.load_groups()["Boro"] == "Aditivo"
+
+
+def test_a_round_without_grades_can_be_rebuilt_and_one_with_grades_cannot(world):
+    first = _create(frames=_component_frames(), round_id="v1", selection=SELECTION)
+    root = world / "ai_evaluations" / "oil"
+    groups = dict(GROUPS, Plata="Desgaste")
+    second = rounds.create_round(clients=("ENEX",), mode="local", round_id="v1", selection=SELECTION, rebuild=True, frame_loader=lambda c: _component_frames()[c],
+                                 limits_loader=lambda c: {}, groups_loader=lambda: groups)
+    assert second["rebuilt_at"] and second["essay_groups"]["Plata"] == "Desgaste" and "Plata" not in first["essay_groups"]
+    assert json.loads((root / "rounds" / "v1" / "round.json").read_text())["essay_groups"]["Plata"] == "Desgaste"
+    assert store.read_master("v1")["total"] == 11
+    assert _evaluate("v1", _keys("v1")[0]).ok
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and ".locks" not in path.parts}
+    with pytest.raises(store.RoundError, match="saved evaluations"):
+        _create(frames=_component_frames(), round_id="v1", selection=SELECTION, rebuild=True)
+    assert before == {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and ".locks" not in path.parts}
+    with pytest.raises(store.RoundError, match="already exists"):
+        _create(frames=_component_frames(), round_id="v1", selection=SELECTION)               # without --rebuild nothing changes
+
+
+def test_a_rebuild_goes_to_s3_first_and_stops_when_s3_already_has_a_grade(world):
+    s3 = FakeS3(local_root=None)
+    _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION)
+    s3.order.clear()
+    _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION, rebuild=True)
+    names = [key.split("ai_evaluations/")[1] for key in s3.order]
+    assert names == ["oil/rounds/v1/examples.parquet", "oil/rounds/v1/master.json", "oil/rounds/v1/round.json", "oil/active_round.json"]
+    s3.objects["MultiTechnique Alerts/ai_evaluations/oil/rounds/v1/evaluations/enex__1.json"] = b"{}"      # a grade saved by another machine
+    s3.order.clear()
+    with pytest.raises(store.RoundError, match="saved evaluations"):
+        _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION, rebuild=True)
+    assert not s3.order

@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import pandas as pd
 
-from src.campbell_ai.oil_limits import four_limit_reference, oil_element_groups
+from src.campbell_ai.oil_limits import four_limit_reference
 from src.data import ai_evaluation_store as store
 from src.data.oil_limits_lookup import find_component_limits, fold
 
@@ -421,8 +421,27 @@ def load_limits(client: str) -> dict:
     return load_stewart_limits_four(path) if path.exists() else {}
 
 
+REQUIRED_GROUPS = ("Desgaste", "Contaminante", "Aditivo", "Fisico Quimico")
+
+
 def load_groups() -> Dict[str, str]:
-    return oil_element_groups(str(data_root() / "oil" / "essays_elements.xlsx"))
+    """``{essay: group}`` exactly as Monitoreo > Aceite groups them (``essays_elements.xlsx``: ``ElementNameSpanish`` -> ``GroupElement``,
+    read by ``load_essays_mapping``). It FAILS when the file cannot be read or lacks a main group: ``oil_element_groups`` quietly falls back
+    to five hard-coded essays when ``openpyxl`` is missing or too old, and a round built from that fallback loses every wear, additive and
+    contaminant essay (round v1 was first built that way)."""
+    from src.data.loaders import load_essays_mapping
+
+    path = data_root() / "oil" / "essays_elements.xlsx"
+    try:
+        frame = load_essays_mapping(path)
+        groups = {str(row["ElementNameSpanish"]): str(row["GroupElement"]) for _, row in frame.iterrows()}
+    except Exception as exc:  # noqa: BLE001 - a missing file, a bad workbook, an old openpyxl
+        raise store.RoundError(f"cannot read the essay groups from {path.name} ({type(exc).__name__}: {exc}); "
+                               "run the command with the project's virtual environment (.venv)") from exc
+    missing = [group for group in REQUIRED_GROUPS if group not in set(groups.values())]
+    if missing:
+        raise store.RoundError(f"{path.name} has no essays of the group(s): {', '.join(missing)}")
+    return groups
 
 
 # --------------------------------------------------------------------------- creating a round
@@ -457,19 +476,13 @@ def next_round_number(*, mode: str, s3_client: Any = None) -> int:
     return max(numbers, default=0) + 1
 
 
-def round_exists(round_id: str, *, mode: str, s3_client: Any = None) -> bool:
-    """Whether a round with this id is already there: its ``round.json`` or any saved grade, on this disk or (S3 mode) in S3.
-
-    A folder holding only the files of an interrupted run (no ``round.json``, no grade) does not count: nothing was ever graded in it.
-    """
-    if store.read_round(round_id) is not None:
-        return True
-    if any(store.evaluations_dir(round_id).glob("*.json")) if store.evaluations_dir(round_id).is_dir() else False:
+def has_evaluations(round_id: str, *, mode: str, s3_client: Any = None) -> bool:
+    """Whether any grade is saved in the round, on this disk or (S3 mode) in S3."""
+    folder = store.evaluations_dir(round_id)
+    if folder.is_dir() and any(folder.glob("*.json")):
         return True
     if mode != "s3":
         return False
-    if store.read_s3_json(store.round_relative(round_id, "round.json"), s3_client=s3_client) is not None:
-        return True
     try:
         target = store.s3_target()
         client = s3_client or store._default_s3_client(target.region)
@@ -482,18 +495,33 @@ def round_exists(round_id: str, *, mode: str, s3_client: Any = None) -> bool:
         raise store.StoreError("s3") from exc
 
 
+def round_exists(round_id: str, *, mode: str, s3_client: Any = None) -> bool:
+    """Whether a round with this id is already there: its ``round.json`` or any saved grade, on this disk or (S3 mode) in S3.
+
+    A folder holding only the files of an interrupted run (no ``round.json``, no grade) does not count: nothing was ever graded in it.
+    """
+    if store.read_round(round_id) is not None:
+        return True
+    if mode == "s3" and store.read_s3_json(store.round_relative(round_id, "round.json"), s3_client=s3_client) is not None:
+        return True
+    return has_evaluations(round_id, mode=mode, s3_client=s3_client)
+
+
 def create_round(*, clients: Sequence[str] = CLIENTS, min_samples: int = DEFAULT_MIN_SAMPLES, mode: str = "local",
                  created_by: str = "", s3_client: Any = None, now: Optional[datetime] = None,
                  frame_loader: Callable[[str], pd.DataFrame] = load_frame,
                  limits_loader: Callable[[str], dict] = load_limits,
                  groups_loader: Callable[[], Dict[str, str]] = load_groups,
-                 dry_run: bool = False, round_id: Optional[str] = None, selection: Optional[Selection] = None) -> dict:
+                 dry_run: bool = False, round_id: Optional[str] = None, selection: Optional[Selection] = None,
+                 rebuild: bool = False) -> dict:
     """Create a round and make it active. Returns the ``round.json`` document.
 
     ``round_id`` names the round (``"v1"``); without it the next ``rNNN`` number is used. ``selection`` (``config/ai_evaluation.yaml``)
     sets X and the components; without it only ``min_samples`` applies. A round that already exists is never touched
     (``store.RoundError``). Raises ``store.RoundError`` when nothing is eligible and ``store.StoreError`` on a write that failed.
     With ``dry_run`` nothing is written and S3 is not looked at.
+    With ``rebuild`` an existing round is built again (its stored data was wrong) and its files are replaced, S3 first; allowed ONLY while no grade
+    is saved in it (disk or S3), otherwise ``store.RoundError`` says to create a new round and the round is not touched.
 
     Order (S3 mode): examples, master and ``round.json`` go to S3; each object is then checked to exist with the size sent
     (an error otherwise); the disk copy is written; and last ``active_round.json`` goes to S3 (checked) and then to the disk. A failure
@@ -506,7 +534,11 @@ def create_round(*, clients: Sequence[str] = CLIENTS, min_samples: int = DEFAULT
     if round_id is None:
         round_id = f"r{next_round_number(mode='local' if dry_run else mode, s3_client=s3_client):03d}"
     store.check_round_id(round_id)
-    if not dry_run and round_exists(round_id, mode=mode, s3_client=s3_client):
+    if not dry_run and rebuild:
+        if has_evaluations(round_id, mode=mode, s3_client=s3_client):
+            raise store.RoundError(f"round {round_id} already has saved evaluations: it cannot be rebuilt; create a new round (--round-id) "
+                                   "and leave this one untouched")
+    elif not dry_run and round_exists(round_id, mode=mode, s3_client=s3_client):
         raise store.RoundError(f"round {round_id} already exists; nothing was changed")
     groups = groups_loader()
     frames = {client: frame_loader(client) for client in clients}
@@ -538,12 +570,16 @@ def create_round(*, clients: Sequence[str] = CLIENTS, min_samples: int = DEFAULT
         },
         "essays_elements": _file_version(root / "oil" / "essays_elements.xlsx", root),
     }
+    if rebuild:
+        round_doc["rebuilt_at"] = store.iso(moment)
     if selection is not None:
         round_doc["component_selection"] = selection.as_dict()
         round_doc["selection_summary"] = summarize_selection(frames, selection)
     if dry_run:
         return round_doc
 
+    if rebuild and has_evaluations(round_id, mode=mode, s3_client=s3_client):      # a grade arrived while the data was being built
+        raise store.RoundError(f"round {round_id} received an evaluation while it was being rebuilt; nothing was changed")
     store.reset_memory()
     # The master starts with every report pending; the evaluations/ folder starts empty.
     master = store.build_master(round_id, examples[list(store.META_COLUMNS)])
@@ -579,7 +615,7 @@ def _check_in_s3(files: Sequence[tuple], s3_client: Any) -> None:
 def format_summary(document: dict, *, dry_run: bool = False, mode: str = "local") -> str:
     """The text the command prints: eligible reports per client and component, and what was left out and why."""
     summary = document.get("selection_summary") or {}
-    lines = [("Dry run, nothing was written" if dry_run else "Round created and active") + f": {document['round_id']}"
+    lines = [("Dry run, nothing was written" if dry_run else ("Round rebuilt and active" if document.get("rebuilt_at") else "Round created and active")) + f": {document['round_id']}"
              + ("" if dry_run else f" ({'S3 and this disk' if mode == 's3' else 'this disk only'})"),
              f"X = {document['min_samples']}: a machine/component pair needs more than {document['min_samples']} samples", "",
              "Eligible reports (one pending row each in master.json):"]

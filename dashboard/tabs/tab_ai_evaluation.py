@@ -196,8 +196,8 @@ def _panel(groups: Sequence[str]) -> html.Div:
             html.Div(
                 [
                     html.H2(t("ai_eval.trend.title"), className="aie-card-title"),
-                    dcc.RadioItems(id=IDS["chart_group"], value=groups[0] if groups else None, className="aie-pills",
-                                   options=[{"label": group_label(group), "value": group} for group in groups], labelClassName="aie-pill",
+                    dcc.RadioItems(id=IDS["chart_group"], value=None, className="aie-pills",
+                                   options=[], labelClassName="aie-pill",     # filled per report by chart_group_options
                                    inputClassName="aie-pill__input"),
                     html.Div(id=IDS["charts"], className="aie-charts"),
                     html.P("", id=IDS["charts_note"], className="aie-caption"),
@@ -406,6 +406,11 @@ def values_table(example: dict, essay_groups: Dict[str, str]) -> html.Div:
     if not tables:
         blocks.append(html.P(t("ai_eval.values.empty"), className="aie-caption"))
     for table in tables:
+        if not table.rows:                    # only essays without a limit: the note below names them
+            if not problem:
+                blocks.append(html.P([html.Strong(group_label(table.group)), ": ", t("ai_eval.limits_missing.essays", essays=", ".join(str(essay_label(e)) for e in table.without_limits))],
+                                     className="aie-limits-note aie-limits-note--small", role="note"))
+            continue
         header = html.Tr([html.Th(group_label(table.group), scope="col", className="aie-th-name")] +
                          [html.Th(t(f"ai_eval.values.{name}"), scope="col", className="aie-th-num") for name in ("actual", "previous", "marginal", "condenatorio")] +
                          [html.Th(t("ai_eval.values.estado"), scope="col", className="aie-th-estado")])
@@ -454,6 +459,11 @@ def trend_figure(example: dict, essay: str) -> go.Figure:
         xaxis=dict(showgrid=False, tickformat="%d-%m-%y", nticks=4), yaxis=dict(gridcolor="#e2e8f0", zeroline=False), hovermode="x unified",
     )
     return figure
+
+
+def trend_group_options(example: dict, essay_groups: Dict[str, str]) -> List[dict]:
+    """The selector of the trend charts: every group of this sample that has data to plot."""
+    return [{"label": group_label(group), "value": group} for group in view.chart_groups(example, essay_groups)]
 
 
 def trend_charts(example: dict, essay_groups: Dict[str, str], group: Optional[str]) -> List[Any]:
