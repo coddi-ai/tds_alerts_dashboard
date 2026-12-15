@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -46,24 +47,172 @@ logger = logging.getLogger(__name__)
 CLIENTS = ("EMIN", "ENEX")
 STATUSES = ("Alerta", "Anormal")
 DEFAULT_MIN_SAMPLES = 20          # X: a pair needs MORE than this many samples
+DEFAULT_ROUND_ID = "v1"           # the round the command creates unless told otherwise
 EXAMPLES_ROW_GROUP = 200
+LEFT_OUT_SHOWN = 15               # names printed per client in the summary (all of them are in round.json)
+CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "ai_evaluation.yaml"
+
+# Why a report is left out of a round, in the order they are checked (the first that applies is the one reported).
+REASON_STATUS = "status_not_alerta_ni_anormal"
+REASON_COMPONENT = "componente_fuera_de_la_lista"
+REASON_COMMENT = "sin_comentario_de_la_ia"
+REASON_SAMPLES = "par_con_20_muestras_o_menos"
+REASONS = (REASON_STATUS, REASON_COMPONENT, REASON_COMMENT, REASON_SAMPLES)
+REASON_TEXT = {
+    REASON_STATUS: "status is not Alerta or Anormal (Normal samples are never graded)",
+    REASON_COMPONENT: "component is not one of the round's components",
+    REASON_COMMENT: "the AI comment is empty",
+    REASON_SAMPLES: "the machine/component pair has X samples or fewer",
+}
+
+
+# --------------------------------------------------------------------------- the selection (config/ai_evaluation.yaml)
+
+
+@dataclass(frozen=True)
+class Selection:
+    """Which reports a round grades: ``min_samples`` (X) and the components, per client, as folded ``componentName`` values."""
+
+    min_samples: int
+    components: Dict[str, Dict[str, tuple]]           # component -> client -> folded names
+
+    def component_of(self, client: str, name: Any) -> Optional[str]:
+        folded = fold(name)
+        for component, per_client in self.components.items():
+            if folded in per_client.get(str(client).upper(), ()):
+                return component
+        return None
+
+    def names_of(self, client: str) -> Dict[str, str]:
+        """``{folded name: component}`` of one client."""
+        return {name: component for component, per_client in self.components.items() for name in per_client.get(str(client).upper(), ())}
+
+    def as_dict(self) -> dict:
+        """What ``round.json`` records: X and the list, so a round says what it was built from."""
+        return {"min_samples": self.min_samples,
+                "components": {component: {client: list(names) for client, names in per_client.items()}
+                               for component, per_client in self.components.items()}}
+
+
+def parse_selection(document: Any) -> Selection:
+    """A :class:`Selection` from the parsed YAML. Raises ``store.RoundError`` when the file cannot be understood."""
+    if not isinstance(document, dict) or not isinstance(document.get("components"), dict) or not document["components"]:
+        raise store.RoundError("config/ai_evaluation.yaml: 'components' must list at least one component")
+    try:
+        min_samples = int(document.get("min_samples", DEFAULT_MIN_SAMPLES))
+    except (TypeError, ValueError):
+        raise store.RoundError("config/ai_evaluation.yaml: 'min_samples' must be a whole number") from None
+    if min_samples < 0:
+        raise store.RoundError("config/ai_evaluation.yaml: 'min_samples' cannot be negative")
+    components: Dict[str, Dict[str, tuple]] = {}
+    owner: Dict[tuple, str] = {}
+    for component, per_client in document["components"].items():
+        if not isinstance(per_client, dict):
+            raise store.RoundError(f"config/ai_evaluation.yaml: component '{component}' must list its names per client")
+        components[str(component)] = {}
+        for client, names in per_client.items():
+            if names is None:
+                names = []
+            if not isinstance(names, (list, tuple)):
+                raise store.RoundError(f"config/ai_evaluation.yaml: {component}/{client} must be a list of names")
+            folded = tuple(dict.fromkeys(fold(name) for name in names if fold(name)))
+            for name in folded:
+                other = owner.setdefault((str(client).upper(), name), str(component))
+                if other != str(component):
+                    raise store.RoundError(f"config/ai_evaluation.yaml: '{name}' ({client}) is under both '{other}' and '{component}'")
+            components[str(component)][str(client).upper()] = folded
+    return Selection(min_samples=min_samples, components=components)
+
+
+def load_selection(path: Optional[Path] = None) -> Selection:
+    """Read ``config/ai_evaluation.yaml`` (or ``path``). Edited by the team; no code change needed."""
+    import yaml
+
+    target = Path(path) if path else CONFIG_PATH
+    try:
+        document = yaml.safe_load(target.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise store.RoundError(f"cannot read {target.name}: {type(exc).__name__}") from exc
+    return parse_selection(document)
 
 
 # --------------------------------------------------------------------------- eligibility
 
 
-def eligible_reports(frame: pd.DataFrame, min_samples: int = DEFAULT_MIN_SAMPLES) -> pd.DataFrame:
-    """The rows of one client's classified frame that are graded in a round (spec §2)."""
-    if frame is None or frame.empty:
-        return pd.DataFrame()
+def _check_columns(frame: pd.DataFrame) -> None:
     needed = {"sampleNumber", "machineName", "componentName", "report_status", "ai_recommendation"}
     missing = needed - set(frame.columns)
     if missing:
         raise store.RoundError(f"the classified oil frame lacks columns: {', '.join(sorted(missing))}")
-    pair_size = frame.groupby(["machineName", "componentName"])["sampleNumber"].transform("size")
-    recommendation = frame["ai_recommendation"].map(lambda value: not store.is_blank(value))
-    mask = frame["report_status"].isin(STATUSES) & recommendation & (pair_size > int(min_samples))
-    return frame[mask].copy()
+
+
+def selection_reasons(frame: pd.DataFrame, min_samples: int = DEFAULT_MIN_SAMPLES, *, selection: Optional[Selection] = None,
+                      client: str = "") -> pd.Series:
+    """Per row of ``frame``: ``""`` when the report is graded, else the first reason in :data:`REASONS` that applies.
+
+    The sample count of a pair and the component filter read the SAME column: ``componentName``, compared ignoring case, accents and
+    repeated spaces, so "Transmisión" and "transmision" are one component. ``componentNameNormalized`` is not used: for ENEX it folds
+    every swing / propel / crowd / hoist transmission into plain "transmision".
+    """
+    _check_columns(frame)
+    folded = frame["componentName"].map(fold)
+    pair_size = frame.assign(_component=folded).groupby(["machineName", "_component"])["sampleNumber"].transform("size")
+    reason = pd.Series("", index=frame.index, dtype=object)
+    checks = [
+        (REASON_STATUS, ~frame["report_status"].isin(STATUSES)),
+        (REASON_COMPONENT, pd.Series(False, index=frame.index) if selection is None
+         else ~folded.isin(set(selection.names_of(client)))),
+        (REASON_COMMENT, ~frame["ai_recommendation"].map(lambda value: not store.is_blank(value))),
+        (REASON_SAMPLES, ~(pair_size > int(min_samples))),
+    ]
+    for name, failed in checks:
+        reason = reason.mask((reason == "") & failed, name)
+    return reason
+
+
+def eligible_reports(frame: pd.DataFrame, min_samples: int = DEFAULT_MIN_SAMPLES, *, selection: Optional[Selection] = None,
+                     client: str = "") -> pd.DataFrame:
+    """The rows of one client's classified frame that are graded in a round (spec §2 and the component limit)."""
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    if selection is not None:
+        min_samples = selection.min_samples
+    reason = selection_reasons(frame, min_samples, selection=selection, client=client or str(frame["client"].iloc[0] if "client" in frame else ""))
+    return frame[reason == ""].copy()
+
+
+def summarize_selection(frames: Dict[str, pd.DataFrame], selection: Selection) -> dict:
+    """What the round keeps and what it leaves out, for the summary the command prints and ``round.json`` records.
+
+    ``eligible``: per client and component; ``excluded``: per client and reason (every row of the golden layer is counted once);
+    ``left_out_components``: the ``componentName`` values of Alerta / Anormal reports that are not in the list, with their report count,
+    so the team can see what a name decision costs.
+    """
+    eligible: Dict[str, Dict[str, int]] = {}
+    excluded: Dict[str, Dict[str, int]] = {}
+    left_out: Dict[str, Dict[str, int]] = {}
+    for client, frame in frames.items():
+        eligible[client], excluded[client], left_out[client] = {}, {}, {}
+        if frame is None or frame.empty:
+            continue
+        reason = selection_reasons(frame, selection.min_samples, selection=selection, client=client)
+        names = selection.names_of(client)
+        kept = frame[reason == ""]
+        for name, count in kept["componentName"].map(fold).value_counts().items():
+            component = names[name]
+            eligible[client][component] = eligible[client].get(component, 0) + int(count)
+        for name in REASONS:
+            count = int((reason == name).sum())
+            if count:
+                excluded[client][name] = count
+        outside = frame[reason == REASON_COMPONENT]
+        outside = outside[outside["report_status"].isin(STATUSES)]
+        shown = outside["componentName"].map(lambda value: " ".join(str(value).split()))
+        for name, count in shown.value_counts().items():
+            left_out[client][str(name)] = int(count)
+    return {"eligible": eligible,
+            "eligible_total": {client: int(sum(parts.values())) for client, parts in eligible.items()},
+            "excluded": excluded, "left_out_components": left_out}
 
 
 # --------------------------------------------------------------------------- essays
@@ -154,13 +303,13 @@ def _window_tools() -> tuple:
 
 
 def build_examples(frames: Dict[str, pd.DataFrame], limits_by_client: Dict[str, dict], groups: Dict[str, str], *,
-                   min_samples: int = DEFAULT_MIN_SAMPLES) -> pd.DataFrame:
+                   min_samples: int = DEFAULT_MIN_SAMPLES, selection: Optional[Selection] = None) -> pd.DataFrame:
     """One row per eligible report of every client in ``frames`` (the classified frames, all samples)."""
     default_window, clip = _window_tools()
     rows: List[dict] = []
     seen: Dict[str, str] = {}
     for client, frame in frames.items():
-        eligible = eligible_reports(frame, min_samples)
+        eligible = eligible_reports(frame, min_samples, selection=selection, client=client)
         if eligible.empty:
             continue
         essays = essay_columns(frame, groups)
@@ -308,34 +457,69 @@ def next_round_number(*, mode: str, s3_client: Any = None) -> int:
     return max(numbers, default=0) + 1
 
 
+def round_exists(round_id: str, *, mode: str, s3_client: Any = None) -> bool:
+    """Whether a round with this id is already there: its ``round.json`` or any saved grade, on this disk or (S3 mode) in S3.
+
+    A folder holding only the files of an interrupted run (no ``round.json``, no grade) does not count: nothing was ever graded in it.
+    """
+    if store.read_round(round_id) is not None:
+        return True
+    if any(store.evaluations_dir(round_id).glob("*.json")) if store.evaluations_dir(round_id).is_dir() else False:
+        return True
+    if mode != "s3":
+        return False
+    if store.read_s3_json(store.round_relative(round_id, "round.json"), s3_client=s3_client) is not None:
+        return True
+    try:
+        target = store.s3_target()
+        client = s3_client or store._default_s3_client(target.region)
+        page = client.list_objects_v2(Bucket=target.bucket, Prefix=target.key(store.round_relative(round_id, "evaluations") + "/"), MaxKeys=1)
+        return bool(page.get("Contents"))
+    except store.StoreError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.error("ai evaluation: could not look for the evaluations of %s in S3 (%s)", round_id, type(exc).__name__)
+        raise store.StoreError("s3") from exc
+
+
 def create_round(*, clients: Sequence[str] = CLIENTS, min_samples: int = DEFAULT_MIN_SAMPLES, mode: str = "local",
                  created_by: str = "", s3_client: Any = None, now: Optional[datetime] = None,
                  frame_loader: Callable[[str], pd.DataFrame] = load_frame,
                  limits_loader: Callable[[str], dict] = load_limits,
                  groups_loader: Callable[[], Dict[str, str]] = load_groups,
-                 dry_run: bool = False) -> dict:
-    """Create the next round and make it active. Returns the ``round.json`` document.
+                 dry_run: bool = False, round_id: Optional[str] = None, selection: Optional[Selection] = None) -> dict:
+    """Create a round and make it active. Returns the ``round.json`` document.
 
-    Everything is uploaded (examples, master, ``round.json``) before ``active_round.json`` changes, so a failure leaves the previous round
-    active; an earlier round is never modified. Raises ``store.RoundError`` when nothing is eligible and ``store.StoreError`` on a write
-    that failed. With ``dry_run`` nothing is written.
+    ``round_id`` names the round (``"v1"``); without it the next ``rNNN`` number is used. ``selection`` (``config/ai_evaluation.yaml``)
+    sets X and the components; without it only ``min_samples`` applies. A round that already exists is never touched
+    (``store.RoundError``). Raises ``store.RoundError`` when nothing is eligible and ``store.StoreError`` on a write that failed.
+    With ``dry_run`` nothing is written and S3 is not looked at.
+
+    Order (S3 mode): examples, master and ``round.json`` go to S3; each object is then checked to exist with the size sent
+    (an error otherwise); the disk copy is written; and last ``active_round.json`` goes to S3 (checked) and then to the disk. A failure
+    anywhere leaves the previous round active and writes no disk copy of what S3 does not have. Local mode never touches S3.
     """
     clients = tuple(str(client).upper() for client in clients)
     moment = now or store.utc_now()
+    if selection is not None:
+        min_samples = selection.min_samples
+    if round_id is None:
+        round_id = f"r{next_round_number(mode='local' if dry_run else mode, s3_client=s3_client):03d}"
+    store.check_round_id(round_id)
+    if not dry_run and round_exists(round_id, mode=mode, s3_client=s3_client):
+        raise store.RoundError(f"round {round_id} already exists; nothing was changed")
     groups = groups_loader()
     frames = {client: frame_loader(client) for client in clients}
     limits = {client: limits_loader(client) for client in clients}
-    examples = build_examples(frames, limits, groups, min_samples=min_samples)
+    examples = build_examples(frames, limits, groups, min_samples=min_samples, selection=selection)
     if examples.empty:
         raise store.RoundError("no eligible reports: nothing to grade")
-    number = next_round_number(mode=mode, s3_client=s3_client)
-    round_id = f"r{number:03d}"
     root = data_root()
     counts = {client: int((examples["client"] == client).sum()) for client in clients}
     round_doc = {
         "schema_version": store.SCHEMA_VERSION,
         "round_id": round_id,
-        "number": number,
+        "number": store.round_number(round_id),
         "created_at": store.iso(moment),
         "created_by": created_by or None,
         "clients": list(clients),
@@ -354,18 +538,65 @@ def create_round(*, clients: Sequence[str] = CLIENTS, min_samples: int = DEFAULT
         },
         "essays_elements": _file_version(root / "oil" / "essays_elements.xlsx", root),
     }
+    if selection is not None:
+        round_doc["component_selection"] = selection.as_dict()
+        round_doc["selection_summary"] = summarize_selection(frames, selection)
     if dry_run:
         return round_doc
 
-    existing = store.read_round(round_id)
-    if existing is not None:
-        raise store.RoundError(f"round {round_id} already exists")
-    # Files of this round, then the pointer. The master starts with every report pending.
-    store.write_file(store.round_relative(round_id, "examples.parquet"), examples_bytes(examples), mode=mode, s3_client=s3_client,
-                     content_type="application/octet-stream")
     store.reset_memory()
+    # The master starts with every report pending; the evaluations/ folder starts empty.
     master = store.build_master(round_id, examples[list(store.META_COLUMNS)])
-    store.write_json(store.master_relative(round_id), master, indent=None, mode=mode, s3_client=s3_client)
-    store.write_json(store.round_relative(round_id, "round.json"), round_doc, mode=mode, s3_client=s3_client)
-    store.write_json(store.active_round_relative(), {"round_id": round_id, "activated_at": store.iso(moment)}, mode=mode, s3_client=s3_client)
+    files = [
+        (store.round_relative(round_id, "examples.parquet"), examples_bytes(examples), "application/octet-stream"),
+        (store.master_relative(round_id), store.json_bytes(master, indent=None), store.CONTENT_TYPE),
+        (store.round_relative(round_id, "round.json"), store.json_bytes(round_doc), store.CONTENT_TYPE),
+    ]
+    pointer = (store.active_round_relative(), store.json_bytes({"round_id": round_id, "activated_at": store.iso(moment)}), store.CONTENT_TYPE)
+    if mode == "s3":
+        for relative, body, content_type in files:
+            store.put_s3(relative, body, s3_client=s3_client, content_type=content_type)
+        _check_in_s3(files, s3_client)
+    for relative, body, content_type in files:
+        store.write_file(relative, body, mode="local", content_type=content_type)
+    if mode == "s3":
+        store.put_s3(pointer[0], pointer[1], s3_client=s3_client, content_type=pointer[2])
+        _check_in_s3([pointer], s3_client)
+    store.write_file(pointer[0], pointer[1], mode="local", content_type=pointer[2])
     return round_doc
+
+
+def _check_in_s3(files: Sequence[tuple], s3_client: Any) -> None:
+    """Every uploaded object must exist in S3 with the size that was sent; otherwise stop with an error."""
+    for relative, body, _content_type in files:
+        size = store.s3_object_size(relative, s3_client=s3_client)
+        if size != len(body):
+            logger.error("ai evaluation: %s is %s in S3 after the upload (expected %d bytes)", relative,
+                         "missing" if size is None else f"{size} bytes", len(body))
+            raise store.StoreError("s3", f"{relative} is not in S3 as uploaded")
+
+
+def format_summary(document: dict, *, dry_run: bool = False, mode: str = "local") -> str:
+    """The text the command prints: eligible reports per client and component, and what was left out and why."""
+    summary = document.get("selection_summary") or {}
+    lines = [("Dry run, nothing was written" if dry_run else "Round created and active") + f": {document['round_id']}"
+             + ("" if dry_run else f" ({'S3 and this disk' if mode == 's3' else 'this disk only'})"),
+             f"X = {document['min_samples']}: a machine/component pair needs more than {document['min_samples']} samples", "",
+             "Eligible reports (one pending row each in master.json):"]
+    for client in document["clients"]:
+        parts = (summary.get("eligible") or {}).get(client) or {}
+        detail = ", ".join(f"{component} {count}" for component, count in sorted(parts.items(), key=lambda item: -item[1]))
+        lines.append(f"  {client}: {document['examples_by_client'].get(client, 0)}" + (f"  ({detail})" if detail else ""))
+    lines.append(f"  Total: {document['examples']}")
+    if summary:
+        lines += ["", "Excluded reports, by the first reason that applies (every row of the golden layer is counted once):"]
+        for client in document["clients"]:
+            excluded = (summary.get("excluded") or {}).get(client) or {}
+            lines.append(f"  {client}: " + ("; ".join(f"{REASON_TEXT[reason]}: {excluded[reason]}" for reason in REASONS if reason in excluded) or "none"))
+        lines += ["", "Alerta / Anormal reports left out because their component is not in the list (name: reports):"]
+        for client in document["clients"]:
+            names = (summary.get("left_out_components") or {}).get(client) or {}
+            ranked = sorted(names.items(), key=lambda item: (-item[1], item[0]))
+            more = f", ... and {len(ranked) - LEFT_OUT_SHOWN} more names (all of them are in round.json)" if len(ranked) > LEFT_OUT_SHOWN else ""
+            lines.append(f"  {client}: " + (", ".join(f"{name}: {count}" for name, count in ranked[:LEFT_OUT_SHOWN]) + more or "none"))
+    return "\n".join(lines)

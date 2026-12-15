@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import pandas as pd
 
 from src.campbell_ai.oil_limits import OIL_GROUP_ORDER, classify_four_limit
 from src.data import ai_evaluation_store as store
+from src.data.oil_limits_lookup import fold
 
 # Estado of an essay value against its limits (the oil report's five tiers).
 ESTADO_NORMAL = "normal"
@@ -181,7 +182,7 @@ def filter_master(reports: Sequence[dict], *, status: str, client: Optional[str]
         if row["status"] == status
         and (not client or row["client"] == client)
         and (not machine or row["machine"] == machine)
-        and (not component or row["component"] == component)
+        and (not component or fold(row["component"]) == fold(component))
     ]
     rows.sort(key=lambda row: row["report_key"])
     rows.sort(key=lambda row: row.get("sample_date") or "", reverse=True)
@@ -194,8 +195,19 @@ def filter_options(reports: Sequence[dict], *, client: Optional[str] = None, mac
     in_client = [row for row in reports if not client or row["client"] == client]
     machines = sorted({row["machine"] for row in in_client})
     in_machine = [row for row in in_client if not machine or row["machine"] == machine]
-    components = sorted({row["component"] for row in in_machine})
-    return {"clients": clients, "machines": machines, "components": components}
+    return {"clients": clients, "machines": machines, "components": component_options(row["component"] for row in in_machine)}
+
+
+def component_options(names: Iterable[Any]) -> List[str]:
+    """The component names to offer, one per component: spellings that differ only in case, accents or spaces ("transmisión",
+    "Transmision ") are one component, shown with the spelling that has most reports."""
+    spellings: Dict[str, Dict[str, int]] = {}
+    for name in names:
+        if name is None or str(name).strip() == "":
+            continue
+        counts = spellings.setdefault(fold(name), {})
+        counts[str(name)] = counts.get(str(name), 0) + 1
+    return sorted((max(counts, key=lambda spelling: (counts[spelling], spelling)) for counts in spellings.values()), key=fold)
 
 
 def next_pending_key(ordered_pending: Sequence[str], current: Optional[str]) -> Optional[str]:
@@ -265,7 +277,7 @@ def _apply(frame: pd.DataFrame, filters: Filters, *, evaluator: bool) -> pd.Data
     if filters.machine:
         keep &= frame["machine"] == filters.machine
     if filters.component:
-        keep &= frame["component"] == filters.component
+        keep &= frame["component"].map(fold) == fold(filters.component)
     if evaluator and filters.evaluator:
         keep &= frame["evaluator"] == filters.evaluator
     if filters.date_from:
@@ -329,6 +341,6 @@ def summary_options(evaluations: Dict[str, dict], meta: pd.DataFrame) -> dict:
     return {
         "clients": sorted(meta["client"].unique()) if not meta.empty else [],
         "machines": sorted(meta["machine_name"].unique()) if not meta.empty else [],
-        "components": sorted(meta["component_name"].unique()) if not meta.empty else [],
+        "components": component_options(meta["component_name"]) if not meta.empty else [],
         "evaluators": sorted({str(item.get("updated_by")) for item in evaluations.values() if item.get("updated_by")}),
     }

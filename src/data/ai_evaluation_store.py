@@ -66,8 +66,14 @@ GOOD, BAD = "good", "bad"
 LABEL_VALUES = (GOOD, BAD)
 PENDING, RESOLVED = "pending", "resolved"
 
-# Round ids are r001, r002...; a report key is "{client}__{sample number}" with anything unsafe escaped (see report_key()).
-_ROUND_ID = re.compile(r"^r\d{3,6}$")
+# Round ids are v1, v2... (named by the team) or r001, r002... (numbered by the command); a report key is "{client}__{sample number}"
+# with anything unsafe escaped (see report_key()).
+_ROUND_ID = re.compile(r"^(?:r\d{3,6}|v\d{1,4})$")
+
+
+def round_number(round_id: str) -> int:
+    """``v1`` -> 1, ``r002`` -> 2."""
+    return int(re.sub(r"\D", "", check_round_id(round_id)))
 _REPORT_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}__[A-Za-z0-9._~-]{1,120}$")
 
 JSON_COLUMNS = ("values_json", "previous_json", "limits_json", "history_json")
@@ -318,9 +324,41 @@ def write_file(relative: str, body: bytes, *, mode: Optional[str] = None, s3_cli
     return result
 
 
-def write_json(relative: str, document: Any, *, indent: Optional[int] = 2, **kwargs: Any) -> WriteResult:
+def put_s3(relative: str, body: bytes, *, s3_client: Any = None, content_type: str = CONTENT_TYPE, retry_delays: Sequence[float] = ()) -> None:
+    """Upload one file to S3 only (the disk is not touched). Raises ``StoreError("s3")``."""
+    try:
+        target = s3_target()
+        put_with_retry(s3_client or _default_s3_client(target.region), target.bucket, target.key(relative), body,
+                       delays=retry_delays, content_type=content_type)
+    except StoreError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.error("ai evaluation: the S3 put of %s FAILED (%s): %s", relative, type(exc).__name__, exc)
+        raise StoreError("s3") from exc
+
+
+def s3_object_size(relative: str, *, s3_client: Any = None) -> Optional[int]:
+    """The size of the object in S3, ``None`` when it does not exist. Any other failure raises ``StoreError("s3")``."""
+    try:
+        target = s3_target()
+        head = (s3_client or _default_s3_client(target.region)).head_object(Bucket=target.bucket, Key=target.key(relative))
+        return int(head.get("ContentLength"))
+    except StoreError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if is_not_found(exc):
+            return None
+        logger.error("ai evaluation: the S3 check of %s FAILED (%s): %s", relative, type(exc).__name__, exc)
+        raise StoreError("s3") from exc
+
+
+def json_bytes(document: Any, *, indent: Optional[int] = 2) -> bytes:
     separators = None if indent else (",", ":")
-    return write_file(relative, json.dumps(document, ensure_ascii=False, indent=indent, separators=separators, default=str).encode("utf-8"), **kwargs)
+    return json.dumps(document, ensure_ascii=False, indent=indent, separators=separators, default=str).encode("utf-8")
+
+
+def write_json(relative: str, document: Any, *, indent: Optional[int] = 2, **kwargs: Any) -> WriteResult:
+    return write_file(relative, json_bytes(document, indent=indent), **kwargs)
 
 
 def read_s3_json(relative: str, *, s3_client: Any = None) -> Optional[dict]:
@@ -376,7 +414,7 @@ def list_rounds() -> List[dict]:
                 document = _read_local_json(entry / "round.json")
                 if document:
                     rounds.append(document)
-    return sorted(rounds, key=lambda item: int(item.get("number") or 0))
+    return sorted(rounds, key=lambda item: (int(item.get("number") or 0), str(item.get("round_id"))))
 
 
 def round_label(round_doc: Optional[dict]) -> str:

@@ -176,3 +176,32 @@ Sample data is invented. The notes "Visible solo para admin" and "datos de ejemp
 ### Resumen
 
 ![Resumen](mockups/02_resumen.png)
+
+---
+
+## Addendum v1 (15 dic 2026): cinco componentes y ronda v1
+
+Cambia dos puntos de este documento. El resto de la especificación sigue igual.
+
+**Elegibilidad (sección 2).** Se agrega un requisito: el componente del reporte es uno de los cinco de la ronda
+(motor, transmisión, convertidor, diferencial y mandos finales). Siguen valiendo: cliente EMIN o ENEX, estado Alerta o Anormal,
+`ai_recommendation` no vacío y más de X = 20 muestras en el par máquina–componente.
+
+* La lista vive en `config/ai_evaluation.yaml` (X y, por cliente, los valores de `componentName` de cada componente). Cambiarla no requiere
+  cambiar código. El comando copia la lista y X en `round.json`; una ronda no cambia después: una lista o X distintos valen solo para una ronda nueva.
+* La lista y el conteo de 20 muestras leen la **misma columna: `componentName`**, comparada sin mayúsculas, tildes ni espacios repetidos.
+  `componentNameNormalized` no sirve: en ENEX agrupa toda "transmision swing / propel / crowd / hoist" bajo "transmision".
+* Un nombre que no es claramente uno de los cinco queda fuera y se informa (el comando imprime los nombres excluidos de reportes Alerta / Anormal).
+* El filtro Componente de la página muestra solo los componentes presentes en la ronda; las grafías que difieren solo en mayúsculas,
+  tildes o espacios se muestran como un solo componente.
+
+**Creación de la ronda (sección 3).** La ronda se crea con `python scripts/create_ai_evaluation_round.py` (por defecto la ronda `v1`):
+
+1. Lee EMIN y ENEX con `load_oil_classified`, deja los reportes elegibles y escribe `rounds/v1/round.json`, `examples.parquet` y
+   `master.json` (todos pendientes; `evaluations/` vacía).
+2. Con `--sync-s3`: sube los tres archivos a S3 (`MultiTechnique Alerts/ai_evaluations/oil/rounds/v1/`), comprueba que cada objeto existe con el tamaño
+   enviado (si falta alguno, termina con error y no escribe nada local), escribe la copia local y, al final, `active_round.json` (primero S3, luego local).
+   Sin `--sync-s3` no se escribe nada en el bucket.
+3. Si `v1` ya existe (en disco o en S3, o con alguna evaluación) el comando se detiene sin cambiar nada. Nunca sobrescribe una ronda ni una nota.
+4. Imprime el resumen: reportes elegibles por cliente y por componente, y los excluidos con su motivo.
+5. `--dry-run` imprime el resumen sin escribir nada ni consultar S3.

@@ -1,0 +1,54 @@
+# Evaluación IA (Reportes de aceite): which oil reports a NEW round grades.
+#
+# Read only by the command that creates a round (scripts/create_ai_evaluation_round.py). The values used are copied into the round's
+# round.json, and a round never changes afterwards: editing this file affects the NEXT round only, never v1 or any round that exists.
+# Editing it needs no code change.
+#
+# A report is graded when ALL of these hold: client EMIN or ENEX; report_status Alerta or Anormal; a non-empty ai_recommendation;
+# its (client, machine type, component) pair has MORE than `min_samples` samples (Normal samples count); and its component is one of
+# the `components` below.
+
+# X: a pair needs MORE than this many samples (so 21 or more).
+min_samples: 20
+
+# Round v1 grades five components. Each one lists, per client, the componentName values that belong to it.
+# Names are matched on the `componentName` column ignoring case, accents and repeated spaces ("Transmisión" = "transmision").
+#
+# WHY componentName AND NOT componentNameNormalized: the normalized column folds every ENEX "transmision swing / propel / crowd /
+# hoist" into plain "transmision", so it cannot tell the vehicle's transmission from a swing or propel one. The 20-sample count uses
+# the same column (componentName, folded), so the count and the filter always talk about the same component.
+#
+# A name that is not clearly one of the five is NOT listed here (it is reported by the command instead of guessed). The names that
+# were looked at and left out on purpose, with the reason, are at the bottom of this file.
+components:
+  motor:
+    EMIN: [motor]
+    ENEX: [motor diesel]
+  transmision:
+    EMIN: [transmision]
+    ENEX: [transmision]
+  convertidor:
+    EMIN: []
+    ENEX: [convertidor]
+  diferencial:
+    EMIN: [diferencial delantero, diferencial trasero, diferencial trasero primer puente, diferencial trasero segundo puente]
+    ENEX: [diferencial, diferencial delantero, diferencial trasero]
+  mandos_finales:
+    EMIN: [mando final derecho, mando final izquierdo]
+    ENEX:
+      - mando final derecho
+      - mando final izquierdo
+      - mando final delantero derecho
+      - mando final delantero izquierdo
+      - mando final trasero derecho
+      - mando final trasero izquierdo
+      - mando final posicion 2
+
+# Looked at and LEFT OUT of v1 (not clearly one of the five). Informational: the command does not read this block.
+#   motor diesel delantero / trasero (ENEX)   a diesel engine, but "front / rear engine" of a two-engine machine; not settled that it is "the" motor
+#   motor de giro, motor giro, motor de giro - caja tornamesa, ... delantero / trasero (ENEX, EMIN)   swing motors, not the engine
+#   motor de traccion derecho / izquierdo (ENEX)   electric traction motors, not the engine
+#   transmision crowd / hoist / propel / swing ... (ENEX)   mechanism transmissions of a shovel, not the vehicle's transmission
+#   caja cambio (EMIN)   a gearbox; not settled that it is the "transmision" component
+#   mando de giro, mando rotacion (EMIN)   swing / rotation drives, not final drives
+#   cubo reductor delantero / trasero derecho / izquierdo (EMIN), reductor, reductor der / izq (ENEX)   hub / gear reducers; not settled they are final drives

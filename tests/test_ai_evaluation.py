@@ -77,6 +77,7 @@ class FakeS3:
         self.order: list[str] = []
         self.fail_keys, self.fail_all, self.local_root = tuple(fail_keys), fail_all, local_root
         self.disk_existed_at_put: list[bool] = []
+        self.hidden: set[str] = set()      # objects that were accepted but cannot be found afterwards
 
     def put_object(self, Bucket, Key, Body, **extra):
         if self.fail_all or any(fragment in Key for fragment in self.fail_keys):
@@ -94,9 +95,17 @@ class FakeS3:
             raise error
         return {"Body": io.BytesIO(self.objects[Key])}
 
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects or Key in self.hidden:
+            error = RuntimeError("missing")
+            error.response = {"Error": {"Code": "404"}}
+            raise error
+        return {"ContentLength": len(self.objects[Key])}
+
     def list_objects_v2(self, Bucket, Prefix, Delimiter=None, **kwargs):
         prefixes = sorted({Prefix + key[len(Prefix):].split("/")[0] + "/" for key in self.objects if key.startswith(Prefix) and "/" in key[len(Prefix):]})
-        return {"CommonPrefixes": [{"Prefix": value} for value in prefixes], "IsTruncated": False}
+        contents = [{"Key": key} for key in sorted(self.objects) if key.startswith(Prefix)]
+        return {"CommonPrefixes": [{"Prefix": value} for value in prefixes], "Contents": contents, "IsTruncated": False}
 
 
 @pytest.fixture(autouse=True)
@@ -658,3 +667,185 @@ def test_number_text_keeps_the_zeros_of_whole_numbers():
     from src.data.ai_evaluation_view import number_text
     assert number_text(100.0, 0) == "100" and number_text(3120.0, 0) == "3120" and number_text(0.0, 0) == "0"
     assert number_text(12.5, 2) == "12,5" and number_text(3120.0, 2) == "3120" and number_text(5.0, 1, fixed=True) == "5,0"
+
+
+# --------------------------------------------------------------------------- round v1: five components (addendum)
+
+
+SELECTION = rounds.parse_selection({"min_samples": 20, "components": {
+    "motor": {"EMIN": ["motor"], "ENEX": ["Motor  Diesel"]},
+    "transmision": {"EMIN": ["transmision"], "ENEX": ["transmision"]},
+}})
+
+
+def _component_frames():
+    """ENEX: an accented 'Transmisión' (21 samples, 3 alerts), a swing transmission whose normalized name is 'transmision' (22, alerts),
+    a diesel engine (22, alerts), a hydraulic system (22, alerts) and a transmission split over two spellings (12 + 10)."""
+    rows = []
+
+    def add(component, normalized, count, alerts, machine="shovel", unit="U1", start=0):
+        for index in range(count):
+            number = 10_000 + len(rows)
+            status = "Alerta" if index >= count - alerts else "Normal"
+            rows.append({
+                "client": "ENEX", "sampleNumber": str(number), "sampleDate": pd.Timestamp("2025-01-10") + pd.DateOffset(months=index),
+                "unitId": unit, "machineName": machine, "componentName": component, "componentNameNormalized": normalized,
+                "oilMeter": 300.0, "componentHours": None, "oilHourRange": "ALL", "report_status": status,
+                "anomalyType": "Desgaste" if alerts else "Normal", "trackingState": "Seguimiento" if status != "Normal" else "Normal",
+                "ai_recommendation": "Diagnóstico: revisar." if status != "Normal" else None,
+                "Hierro": 20.0 + index, "Silicio": 10.0, "Calcio": 3000.0, "Viscocidad": 14.0,
+            })
+
+    add("Transmisión ", "transmision", 21, 3, unit="U1")
+    add("transmision swing derecha", "transmision", 22, 4, unit="U2")
+    add("motor diesel", "motor diesel", 22, 4, unit="U3")
+    add("sistema hidraulico", "hidraulico", 22, 4, unit="U4")
+    add("TRANSMISIÓN", "transmision", 12, 2, machine="truck", unit="U5")
+    add("transmision", "transmision", 10, 2, machine="truck", unit="U6")
+    return {"ENEX": pd.DataFrame(rows)}
+
+
+def test_names_match_ignoring_case_accents_and_spaces_and_only_the_listed_components_are_graded():
+    assert SELECTION.component_of("ENEX", "  MOTOR   diésel ") == "motor"
+    assert SELECTION.component_of("ENEX", "Transmisión") == "transmision"
+    assert SELECTION.component_of("ENEX", "transmision swing derecha") is None        # not clearly the transmission: left out, not guessed
+    assert SELECTION.component_of("EMIN", "motor diesel") is None                      # the lists are per client
+    eligible = rounds.eligible_reports(_component_frames()["ENEX"], selection=SELECTION, client="ENEX")
+    assert set(eligible["componentName"].map(rounds.fold)) == {"transmision", "motor diesel"}
+    assert len(eligible) == 3 + 4 + 2 + 2
+
+
+def test_the_sample_count_and_the_component_filter_read_the_same_column_componentName():
+    frame = _component_frames()["ENEX"]
+    # 'TRANSMISIÓN' (12) and 'transmision' (10) of one machine are one pair of 22 samples: both are graded, neither would be alone.
+    truck = rounds.eligible_reports(frame, selection=SELECTION, client="ENEX")
+    assert set(truck[truck["machineName"] == "truck"]["unitId"]) == {"U5", "U6"}
+    # componentNameNormalized says 'transmision' for the swing transmission, but it is not used: that pair stays out.
+    assert "U2" not in set(truck["unitId"])
+
+
+def test_a_report_says_why_it_is_left_out():
+    frame = _component_frames()["ENEX"]
+    frame.loc[frame.index[19], "ai_recommendation"] = " "          # an alert of the first pair without a comment
+    reasons = rounds.selection_reasons(frame, 20, selection=SELECTION, client="ENEX")
+    assert reasons.iloc[0] == rounds.REASON_STATUS                    # a Normal sample
+    assert reasons.iloc[19] == rounds.REASON_COMMENT
+    assert set(reasons[frame["unitId"] == "U2"]) == {rounds.REASON_STATUS, rounds.REASON_COMPONENT}
+    short = frame.assign(componentName="motor diesel", machineName="small").iloc[6:21]       # 15 samples, the last 3 of them alerts
+    assert rounds.REASON_SAMPLES in set(rounds.selection_reasons(short, 20, selection=SELECTION, client="ENEX"))
+
+
+def test_round_v1_has_the_name_the_list_and_x_and_a_master_with_one_pending_row_per_report(world):
+    document = _create(frames=_component_frames(), round_id="v1", selection=SELECTION)
+    root = world / "ai_evaluations" / "oil"
+    assert document["round_id"] == "v1" and document["number"] == 1
+    for name in ("round.json", "examples.parquet", "master.json"):
+        assert (root / "rounds" / "v1" / name).is_file()
+    assert json.loads((root / "active_round.json").read_text())["round_id"] == "v1"
+    recorded = json.loads((root / "rounds" / "v1" / "round.json").read_text())
+    assert recorded["min_samples"] == 20 and recorded["component_selection"]["components"]["motor"]["ENEX"] == ["motor diesel"]
+    master = store.read_master("v1")
+    assert master["total"] == len(master["reports"]) == document["examples"] == recorded["selection_summary"]["eligible_total"]["ENEX"] == 11
+    assert {row["status"] for row in master["reports"]} == {"pending"}
+    assert not list((root / "rounds" / "v1" / "evaluations").glob("*")) if (root / "rounds" / "v1" / "evaluations").exists() else True
+    assert store.active_round()["round_id"] == "v1" and store.list_rounds()[0]["round_id"] == "v1"
+    text = rounds.format_summary(document, mode="local")
+    assert "ENEX: 11" in text and "Total: 11" in text and "transmision swing derecha: 4" in text and "sistema hidraulico: 4" in text
+
+
+def test_the_component_filter_lists_only_components_of_the_round(world):
+    _create(frames=_component_frames(), round_id="v1", selection=SELECTION)
+    reports = store.read_master("v1")["reports"]
+    options = view.filter_options(reports)
+    assert [rounds.fold(name) for name in options["components"]] == ["motor diesel", "transmision"]       # one entry per component
+    assert not {"sistema hidraulico", "transmision swing derecha"} & {rounds.fold(name) for name in options["components"]}
+    # choosing it keeps every spelling of it: "Transmisión " and "TRANSMISIÓN" and "transmision" are one component
+    chosen = view.filter_master(reports, status="pending", component=options["components"][1])
+    assert len(chosen) == 3 + 2 + 2 and len(view.filter_master(reports, status="pending", component="motor diesel")) == 4
+
+
+def test_running_it_again_changes_nothing_and_never_overwrites_a_saved_grade(world):
+    _create(frames=_component_frames(), round_id="v1", selection=SELECTION)
+    key = _keys("v1")[0]
+    assert _evaluate("v1", key).ok
+    root = world / "ai_evaluations" / "oil"
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and ".locks" not in path.parts}
+    with pytest.raises(store.RoundError, match="already exists"):
+        _create(frames=_component_frames(), round_id="v1", selection=SELECTION)
+    after = {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and ".locks" not in path.parts}
+    assert before == after
+    s3 = FakeS3()
+    with pytest.raises(store.RoundError):
+        _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION)
+    assert not s3.objects                                                  # the bucket was not written
+
+
+def test_a_round_in_s3_is_never_overwritten_either(world):
+    s3 = FakeS3()
+    _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION)
+    objects = dict(s3.objects)
+    for path in (world / "ai_evaluations").rglob("*"):                      # a machine that has no local copy yet
+        if path.is_file():
+            path.unlink()
+    with pytest.raises(store.RoundError, match="already exists"):
+        _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION)
+    assert s3.objects == objects and not any((world / "ai_evaluations").rglob("*.json"))
+
+
+def test_every_file_is_in_s3_before_the_disk_and_is_checked(world):
+    s3 = FakeS3(local_root=world / "ai_evaluations")
+    _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION)
+    names = [key.split("ai_evaluations/")[1] for key in s3.order]
+    assert names[:3] == ["oil/rounds/v1/examples.parquet", "oil/rounds/v1/master.json", "oil/rounds/v1/round.json"]
+    assert names[3] == "oil/active_round.json" and len(names) == 4 and not any(s3.disk_existed_at_put)
+    assert all(key.startswith("MultiTechnique Alerts/ai_evaluations/oil/") for key in s3.order)
+
+
+def test_an_object_that_is_not_in_s3_after_the_upload_stops_the_run_before_the_disk_and_the_pointer(world):
+    class Vanishing(FakeS3):
+        def put_object(self, Bucket, Key, Body, **extra):
+            super().put_object(Bucket, Key, Body, **extra)
+            if Key.endswith("master.json"):
+                self.hidden.add(Key)
+
+    s3 = Vanishing()
+    with pytest.raises(store.StoreError):
+        _create(mode="s3", s3=s3, frames=_component_frames(), round_id="v1", selection=SELECTION)
+    assert not any(key.endswith("active_round.json") for key in s3.objects)
+    assert not list((world / "ai_evaluations").rglob("*.json")) and not list((world / "ai_evaluations").rglob("*.parquet"))
+
+
+def test_without_the_s3_setting_nothing_is_written_to_the_bucket(world):
+    class Forbidden:
+        def __getattr__(self, name):
+            raise AssertionError(f"S3 was used: {name}")
+
+    _create(mode="local", s3=Forbidden(), frames=_component_frames(), round_id="v1", selection=SELECTION)
+    assert store.read_master("v1")["total"] == 11
+    before = list((world / "ai_evaluations").rglob("*"))
+    rounds.create_round(clients=("ENEX",), mode="s3", s3_client=Forbidden(), dry_run=True, round_id="v9", selection=SELECTION,
+                        frame_loader=lambda c: _component_frames()[c], limits_loader=lambda c: {}, groups_loader=lambda: dict(GROUPS))
+    assert list((world / "ai_evaluations").rglob("*")) == before            # a dry run writes nothing and does not look at S3
+
+
+def test_the_shipped_config_lists_five_components_and_x(world):
+    selection = rounds.load_selection()
+    assert selection.min_samples == 20 and set(selection.components) == {"motor", "transmision", "convertidor", "diferencial", "mandos_finales"}
+    assert selection.component_of("EMIN", "mando final derecho") == "mandos_finales"
+    assert selection.component_of("ENEX", "Transmisión") == "transmision"
+    assert selection.component_of("ENEX", "transmision swing derecha") is None
+    assert selection.component_of("ENEX", "motor diesel delantero") is None and selection.component_of("EMIN", "caja cambio") is None
+
+
+def test_a_name_under_two_components_in_the_config_is_refused():
+    with pytest.raises(store.RoundError, match="both"):
+        rounds.parse_selection({"components": {"a": {"EMIN": ["Motor"]}, "b": {"EMIN": ["motor"]}}})
+    with pytest.raises(store.RoundError):
+        rounds.parse_selection({"min_samples": 20, "components": {}})
+
+
+def test_round_ids_v1_and_r001_are_valid_and_others_are_not():
+    assert store.check_round_id("v1") == "v1" and store.round_number("v2") == 2 and store.round_number("r003") == 3
+    for bad in ("v", "x1", "../v1", "v1/../r001", ""):
+        with pytest.raises(store.RoundError):
+            store.check_round_id(bad)
