@@ -42,6 +42,7 @@ DIRECT_READERS = {
     "dashboard/callbacks/data_freshness_callbacks.py": "its public loader is decorated (unit_filter.scoped)",
     "dashboard/callbacks/health_index_callbacks.py": "Health Index is not a client service (config/client_services.py)",
     "dashboard/callbacks/limits_callbacks.py": "oil limits per machine family / component, no units",
+    "src/data/ai_evaluation_store.py": "reads the frozen examples.parquet of a round, built under the admin viewer (units the platform excludes never enter a round)",
     "src/auth_events/migration.py": "login events, no units",
     "src/auth_events/parquet_io.py": "login events, no units",
     "src/campbell_ai/data.py": "narrowed in DashboardDataRepository.load / alerts_detail_* (viewing_as)",

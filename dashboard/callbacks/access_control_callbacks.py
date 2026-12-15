@@ -9,6 +9,8 @@ navigation, whether the requested page can be shown:
 
 - "/" (root) resolves to the client's first enabled service (spec 2.7).
 - "/admin/*" requires the admin role, independent of client services.
+- "/evaluation/*" (Evaluación IA) requires a role allowed by src/data/ai_evaluation_access.py (admin today), checked on the server from
+  the verified session, independent of client services. Without this branch an unknown route is let through (see below).
 - any other known service route requires the currently selected client to
   have that service enabled (config/client_services.py::is_service_enabled).
 - a service enabled but marked "dummy" for the client redirects to the
@@ -25,8 +27,9 @@ from dash.exceptions import PreventUpdate
 
 from dashboard.auth import allowed_clients, is_admin
 from dashboard.services_registry import (
-    LEGACY_USER_ACTIVITY_PATH, NAV_PATHS, first_enabled_service_path, resolve_service_id_for_pathname,
+    EVALUATION_ROUTE_PREFIX, LEGACY_USER_ACTIVITY_PATH, NAV_PATHS, first_enabled_service_path, resolve_service_id_for_pathname,
 )
+from src.data.ai_evaluation_access import can_evaluate
 from config.client_services import is_service_dummy, is_service_enabled
 from src.utils.logger import get_logger
 
@@ -72,6 +75,12 @@ def register_access_control_callbacks(app: dash.Dash) -> None:
                 # Renamed section: only the pathname changes, so the Location keeps its
                 # `search` and bookmarks such as ?client=cda&period=7 survive the redirect.
                 return dash.get_relative_path(NAV_PATHS["admin-user-registry"])
+            raise PreventUpdate
+
+        if rel_path == EVALUATION_ROUTE_PREFIX or rel_path.startswith(EVALUATION_ROUTE_PREFIX + "/"):
+            if not can_evaluate(user_data):
+                logger.warning(f"Blocked non-admin access to '{rel_path}' for user {user_data.get('username')}")
+                return _fallback()
             raise PreventUpdate
 
         service_id = resolve_service_id_for_pathname(rel_path)

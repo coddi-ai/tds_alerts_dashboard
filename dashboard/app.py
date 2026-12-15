@@ -74,6 +74,9 @@ import dashboard.callbacks.hot_sheet_callbacks
 # Import Conexión ERP callbacks (uses @callback decorator, auto-registered on import)
 import dashboard.callbacks.integration_avisos_callbacks
 
+# Import Evaluación IA callbacks (uses @callback decorator, auto-registered on import)
+import dashboard.callbacks.ai_evaluation_callbacks
+
 # Import health index callbacks module
 from dashboard.callbacks.health_index_callbacks import register_health_index_callbacks
 
@@ -198,6 +201,7 @@ import dashboard.pages.reporting_informe_falla
 import dashboard.pages.admin_main
 import dashboard.pages.admin_user_registry
 import dashboard.pages.admin_mailing
+import dashboard.pages.evaluation_oil
 import dashboard.pages.no_services
 
 # Set app layout
