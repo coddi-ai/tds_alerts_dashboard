@@ -1,6 +1,6 @@
 # Alerts V2: the ONE place that says where the V2 data lives and which alert set each client reads.
 #
-# Nothing else in the code names a `test/` or `_prueba_modelo_v2/` folder (a test guards that).
+# Nothing else in the code names a V2 folder such as `_prueba_modelo_v2/` (a test guards that).
 # Changing a V2 location, or switching a client to another alert set, is a change in this file.
 #
 # All paths are relative to the data root (DASHBOARD_DATA_ROOT, default `data/`). `{client}` is
@@ -12,17 +12,16 @@
 # for a single process, for development.
 enabled: false
 
-# Named alert sets. `alerts` is the folder that holds the three tables of the set (`alerts`,
-# `alert_evidence`, `ai_analyses`), each either as one file (`alerts.parquet`) or as a folder of
+# The alert set. One location for every client: the package the alerts pipeline publishes (handoff of
+# 2026-12-10). `alerts` is the folder that holds the tables of the set (`alerts`, `alert_evidence`,
+# `ai_analyses`, `pre_alert_decisions`), each either as one file (`alerts.parquet`) or as a folder of
 # month partitions (`alert_evidence/month=YYYY-MM/part-0.parquet`); both layouts are read.
-# `pre_alerts` is the folder of the pre-alerts the set's alerts point to (`source=*/month=*`).
+# `pre_alerts` is the folder of the pre-alerts the alerts point to (`pre_alerts_{source}.parquet`, or
+# `source=*/month=*`); a client whose folder is missing (today CDA) has no pre-alert detail.
 sources:
-  test:                      # temporary subsets built from the replay of the telemetry model
-    alerts: alerts/{client}/gold/subsets/test
-    pre_alerts: _prueba_modelo_v2/alerts/silver/{client}/pre_alerts
-  live:                      # what the scheduled pipeline writes
-    alerts: alerts/{client}/gold
-    pre_alerts: alerts/silver/{client}/pre_alerts
+  release:
+    alerts: alerts/gold/{client}/alerts_v2
+    pre_alerts: alerts/silver/{client}/alerts_v2
 
 # Telemetry tables: `{root}/gold/signal_daily`, `{root}/gold/limits`, `{root}/gold/events`,
 # `{root}/gold/component_status`. The MINUTE series of the signal windows is not here: see `minute_series`.
@@ -72,9 +71,9 @@ oil_compartments: config/alert_oil_compartments_v2.yaml
 
 clients:
   cda:
-    alert_source: test
+    alert_source: release
   capstone:
-    alert_source: test       # use `live` to see oil and multi-technique alerts (24 alerts)
+    alert_source: release
   emin:
-    alert_source: test
+    alert_source: release
     telemetry: telemetry/emin   # events and component status only: no minute signals, no limits
