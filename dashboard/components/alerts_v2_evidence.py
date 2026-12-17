@@ -80,7 +80,12 @@ def evidence_key(ctx: v2.AlertContext) -> dict:
 
 # ----------------------------------------------------------------------------- small pieces
 def state_name(fixed: Optional[ev.FixedState]) -> str:
-    return "" if fixed is None else t(f"alerts_v2.ev_state_{fixed.key}")
+    """The state's name in the page's language; a state the configuration does not name is shown as the data writes it."""
+    if fixed is None:
+        return ""
+    if fixed.key in set(config.evidence_settings()["state_names"].values()):
+        return t(f"alerts_v2.ev_state_{fixed.key}")
+    return str(fixed.state).replace("_", " ").capitalize()
 
 
 def graph(figure, label: str, *, height: Optional[int] = None) -> html.Div:
@@ -453,12 +458,9 @@ def safe_criticality_body(ctx: v2.AlertContext, window: int) -> html.Div:
         return page._note(t("alerts_v2.ev_crit_error"), "danger", "fa-triangle-exclamation", "mb-0 mt-2")
 
 
-def no_minute_view() -> html.Div:
-    """"Tendencia" of a client without minute data: the card's title and one message, no control, no chart."""
-    return html.Div([page._card([
-        html.Div(t("alerts_v2.tab_window"), className="fw-bold"),
-        page._note(t("alerts_v2.ev_no_minute_data"), "info", "fa-circle-info", "mb-0 mt-2"),
-    ])])
+def no_minute_note() -> html.Div:
+    """Why "Tendencia" of a client without minute data is the event timeline and not a trend."""
+    return html.Div([html.I(className="fas fa-circle-info me-2"), t("alerts_v2.ev_no_minute_data")], className="small text-muted mb-2")
 
 
 def criticality_view(ctx: v2.AlertContext) -> html.Div:

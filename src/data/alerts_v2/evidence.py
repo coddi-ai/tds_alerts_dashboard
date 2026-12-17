@@ -123,6 +123,72 @@ def flat_limits(limits: pd.DataFrame, levels: Sequence[str], group: Optional[str
     return out
 
 
+# ----------------------------------------------------------------------------- the limits the pre-alert recorded (spec 4, B-2)
+PRE_ALERT_LEVELS = ("marginal", "condemning", "critical")
+_SIDES = {"ABOVE": "ABOVE", "HIGH": "ABOVE", "BELOW": "BELOW", "LOW": "BELOW"}
+
+
+@dataclass(frozen=True)
+class PreAlertLimits:
+    """What the trigger pre-alert itself says about its limits: the flat levels it was judged against, the minute of its
+    peak and the minutes of its evaluated window per operating state."""
+
+    limits: Tuple[FlatLimit, ...]
+    peak_ts: Optional[pd.Timestamp]                # UTC naive
+    minutes_by_state: Dict[str, int]               # as the pre-alert writes the states
+
+
+def _number(value) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def prealert_limits(ctx: v2.AlertContext) -> Optional[PreAlertLimits]:
+    """The limits of a signal alert's trigger as its pre-alert recorded them (``metrics``: ``marginal_limit``,
+    ``condemning_limit``, ``critical_limit``, ``direction``, ``peak_ts``, ``minutes_by_state``). They are the levels of the
+    state the signal was in at its peak, so they are drawn as they are and never looked up again in the limits table. None
+    when the alert is not a signal alert, has no pre-alert, or the pre-alert carries no limit: the page then falls back to
+    the pre-alert's ``limits_version`` and, failing that, says the limits are not available."""
+    pre = ctx.pre_alert
+    if ctx.trigger_kind != v2.SIGNAL or pre is None or not str(pre.get("rule_id") or "").startswith("T_LIMIT_FRACTION"):
+        return None
+    metrics = ctx.metrics
+    side = _SIDES.get(str(metrics.get("direction") or "").upper())
+    if side is None:
+        return None
+    limits = tuple(FlatLimit(level, side, value) for level in PRE_ALERT_LEVELS if (value := _number(metrics.get(f"{level}_limit"))) is not None)
+    if not limits:
+        return None
+    by_state = metrics.get("minutes_by_state")
+    minutes = {str(state): int(count) for state, count in by_state.items() if _number(count) is not None} if isinstance(by_state, dict) else {}
+    return PreAlertLimits(limits, v2._ts(metrics.get("peak_ts")), minutes)
+
+
+def fired_state(own: PreAlertLimits, minutes: pd.DataFrame, aliases: Dict[str, str]) -> Optional[str]:
+    """The operating state the pre-alert's limits belong to: the state of the minute of its peak (the limits written in the
+    pre-alert match that state's row of the limits table in every case checked) or, when that minute has no reading, the state
+    with most minutes in the window it evaluated. Never a guess beyond those two."""
+    if own.peak_ts is not None and not minutes.empty and "operating_state" in minutes.columns:
+        at_peak = minutes.loc[minutes["ts"].dt.floor("min").eq(own.peak_ts.floor("min")), "operating_state"].dropna().astype(str)
+        if not at_peak.empty and at_peak.iloc[0].upper() != "UNKNOWN":
+            return at_peak.iloc[0].upper()
+    counts: Dict[str, int] = {}
+    for state, count in own.minutes_by_state.items():
+        key = telemetry.state_key(state, aliases)
+        if key != "UNKNOWN":
+            counts[key] = counts.get(key, 0) + count
+    return max(counts, key=counts.__getitem__) if counts else None
+
+
+def fixed_state_of(state: str) -> FixedState:
+    """A :class:`FixedState` for the state a trigger fired in (named through ``evidence.state_names``)."""
+    names = config.evidence_settings()["state_names"]
+    return FixedState(names.get(state, state.lower()), (state,), state)
+
+
 # ----------------------------------------------------------------------------- gaps
 @dataclass(frozen=True)
 class Gap:
@@ -206,7 +272,7 @@ def _grid(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
 
 def _moment_series(
     minutes: pd.DataFrame, grid: pd.DatetimeIndex, signal: str, role: str, table: pd.DataFrame, levels: Tuple[str, ...],
-    group: Optional[str], with_limits: bool, no_table: bool,
+    group: Optional[str], with_limits: bool, no_table: bool, own: Optional[PreAlertLimits] = None, own_state: Optional[str] = None,
 ) -> Optional[MomentSeries]:
     if signal not in minutes.columns:
         return None
@@ -228,6 +294,15 @@ def _moment_series(
         if fixed is not None:
             series.fixed = fixed
             series.frame["in_fixed"] = series.frame["state"].astype(str).str.upper().eq(fixed.state).to_numpy() & series.frame["value"].notna().to_numpy()
+    if with_limits and own is not None:
+        # The trigger's limits are the ones its pre-alert recorded, for the state it fired in (spec 4, B-2).
+        if own_state is None:
+            series.limits_reason = LIMITS_NO_STATE
+            return series
+        series.fixed = fixed_state_of(own_state)
+        series.limits = list(own.limits)
+        series.frame["in_fixed"] = series.frame["state"].astype(str).str.upper().eq(own_state).to_numpy() & series.frame["value"].notna().to_numpy()
+        return series
     if with_limits:
         reading_states = set(frame["state"].dropna().astype(str))
         if no_table:
@@ -272,7 +347,15 @@ def moment(ctx: v2.AlertContext) -> Moment:
         return result
     result.minutes = minutes
     result.minute_states = sorted(set(minutes["operating_state"].dropna().astype(str))) if "operating_state" in minutes.columns else []
-    table, levels, group, result.limits_version = _limits(ctx, ordered, day)
+    own = None if oil else prealert_limits(ctx)
+    if own is not None:
+        # the trigger signal's limits come from its pre-alert: the limits table is not asked for (supports carry no limits)
+        table, levels, group = pd.DataFrame(), (), None
+        result.limits_version = _version_of(ctx, [], None)[0]
+        own_state = fired_state(own, minutes, config.minute_state(ctx.client)[1])
+    else:
+        table, levels, group, result.limits_version = _limits(ctx, ordered, day)
+        own_state = None
     no_table = table.empty
     grid = _grid(start, end)
     for signal in ordered:
@@ -282,12 +365,12 @@ def moment(ctx: v2.AlertContext) -> Moment:
         else:
             role = "TRIGGER" if signal == ctx.trigger_signal else "SUPPORT"
             with_limits = role == "TRIGGER"
-        series = _moment_series(minutes, grid, signal, role, table, levels, group, with_limits, no_table)
+        series = _moment_series(minutes, grid, signal, role, table, levels, group, with_limits, no_table, own if role == "TRIGGER" else None, own_state)
         if series is not None:
             result.series.append(series)
         elif role in ("TRIGGER", "CORROBORATING"):
             result.missing_signals.append(signal)
-    if no_table:
+    if no_table and own is None:
         result.limits_reason = LIMITS_NO_VERSION
     if not result.series:
         result.reason = v2.NO_SIGNAL_DATA

@@ -470,7 +470,8 @@ def telemetry_section(ctx: v2.AlertContext) -> html.Div:
         return html.Div(parts, className="mb-4")
     settings = evid.config.evidence_settings()
     if not evidence_data.has_minute_data(ctx.client):
-        trend_panel = _guard(evid.no_minute_view, "alerts_v2.tab_window")        # no minute files: "Tendencia" says so, nothing else
+        # no minute files (EMIN): "Tendencia" is the unit's event timeline, with a line that says why there is no minute trend
+        trend_panel = html.Div([evid.no_minute_note(), _guard(lambda: event_window_view(ctx), "alerts_v2.tab_window")])
     elif _has_signal_view(ctx):
         trend_panel = html.Div([
             evid.view_control(),

@@ -391,8 +391,9 @@ def test_oil_triggered_alert_with_corroboration_puts_the_corroborating_signal_fi
 
 def test_a_client_without_minute_data_has_an_empty_trend_and_event_counts(world):
     shown = detail("emin", "al_emin_evt")
-    assert "Este cliente no tiene datos de telemetría por minuto, por eso no hay tendencia que mostrar." in shown
-    assert "Línea de tiempo de eventos" not in shown and "Momento de la alerta | Largo plazo" not in shown
+    assert "Este cliente no tiene datos de telemetría por minuto: en lugar de la tendencia se muestran los eventos de la unidad." in shown
+    # Spec 4 (B-4): without minute data the "Tendencia" is the unit's event timeline, not an empty box.
+    assert "Línea de tiempo de eventos" in shown and "Momento de la alerta | Largo plazo" not in shown
     assert "Análisis de criticidad · por día" in shown and "Eventos del equipo por día y severidad, últimos 30 días" in shown
     from dashboard.components import alerts_v2_evidence as evw
 

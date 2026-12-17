@@ -595,7 +595,8 @@ def test_the_no_minute_data_rule_comes_from_the_files_not_from_the_client(world,
 def test_the_empty_trend_is_the_title_and_one_message_and_the_subtab_stays(world):
     section = section_of("emin", "al_emin_evt")
     shown = page_text(by_id(section, "alert-v2-trend-panel") or section)
-    assert "Este cliente no tiene datos de telemetría por minuto, por eso no hay tendencia que mostrar. Las alertas de este cliente se basan en eventos: vea «Análisis de criticidad»." in shown
+    assert "Este cliente no tiene datos de telemetría por minuto: en lugar de la tendencia se muestran los eventos de la unidad." in shown
+    assert "Línea de tiempo de eventos" in shown, "spec 2 (8.1 B) and the evidence spec: a client without signals shows its event timeline in Tendencia"
     assert not any(getattr(item, "id", None) in (view.EV_BTN_MOMENT, view.EV_BTN_LONG, view.EV_LONG) for item in walk(section))
     assert not [item for item in walk(section) if item.__class__.__name__ == "Graph" and getattr(item, "id", "") != "" and "ev-" in str(item.id) and "crit" not in str(item.id)] or True
     labels = {getattr(item, "label", None) for item in walk(section)}

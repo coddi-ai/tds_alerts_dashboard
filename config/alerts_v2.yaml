@@ -8,27 +8,30 @@
 
 # Release switch. While false, Monitoreo > Alertas keeps showing today's page (spec 1) and every
 # other consumer keeps reading today's alert files. true shows the V2 page for every client:
-# there is no per-client switch. Spec 3 flips it. `ALERTS_V2_ENABLED=1` (or `0`) overrides it
-# for a single process, for development.
+# there is no per-client switch. Spec 4 (B-5) flips it, with the requirement owner's approval.
+# `ALERTS_V2_ENABLED=1` (or `0`) overrides it for a single process, for development and for the checks.
 enabled: false
 
-# The alert set. One location for every client: the package the alerts pipeline publishes (handoff of
-# 2026-12-10). `alerts` is the folder that holds the tables of the set (`alerts`, `alert_evidence`,
-# `ai_analyses`, `pre_alert_decisions`), each either as one file (`alerts.parquet`) or as a folder of
-# month partitions (`alert_evidence/month=YYYY-MM/part-0.parquet`); both layouts are read.
+# The alert set. One location for every client: the package the alerts pipeline publishes (spec 4, B-1).
+# Nothing under `test/`, `_prueba_modelo_v2/` or a backtest prefix is read in production, and every path below
+# is a prefix of the S3 mirror (the data sync deletes a local file that S3 does not hold).
+# `alerts` is the folder that holds the tables of the set (`alerts`, `alert_evidence`, `ai_analyses`,
+# `pre_alert_decisions`), each either as one file (`alerts.parquet`) or as a folder of month partitions
+# (`alert_evidence/month=YYYY-MM/part-0.parquet`); both layouts are read.
 # `pre_alerts` is the folder of the pre-alerts the alerts point to (`pre_alerts_{source}.parquet`, or
-# `source=*/month=*`); a client whose folder is missing (today CDA) has no pre-alert detail.
+# `source=*/month=*`); a client whose folder is missing has no pre-alert detail.
 sources:
-  release:
+  published_v2:
     alerts: alerts/gold/{client}/alerts_v2
     pre_alerts: alerts/silver/{client}/alerts_v2
 
 # Telemetry tables: `{root}/gold/signal_daily`, `{root}/gold/limits`, `{root}/gold/events`,
 # `{root}/gold/component_status`. The MINUTE series of the signal windows is not here: see `minute_series`.
 # `default` is the root of the clients that have signals; a client listed under `clients` with its
-# own `telemetry` uses that instead (EMIN has events and component status only).
+# own `telemetry` uses that instead. All three clients read the final path `telemetry/{client}` (spec 4, A-1);
+# EMIN publishes events and component status only (no signals, no limits).
 telemetry:
-  default: _prueba_modelo_v2/telemetry/{client}
+  default: telemetry/{client}
 
 # Minute series of "Tendencia" (the signal windows): the weekly wide files of the telemetry pipeline,
 # `{path}/Week{WW}Year{YYYY}.parquet`, one row per unit (`Unit`) and minute (`Fecha`, UTC) with every
@@ -59,6 +62,15 @@ evidence:
   fixed_states:
     - {name: operation, values: [OPERATIONAL]}     # CDA: Estado = OPERACIONAL
     - {name: power, values: [POTENCIA]}            # Capstone: EstadoMaquina = POTENCIA
+  # How the page names the operating state a trigger FIRED in (spec 4, B-2: the limits of a signal alert come from its
+  # pre-alert and belong to the state of the peak minute). The value is the suffix of the `alerts_v2.ev_state_*` text;
+  # a state that is not listed is shown under its own name, never guessed.
+  state_names:
+    OPERATIONAL: operation
+    POTENCIA: power
+    IDLE: idle
+    RALENTI: idle
+    TRANSICION: transition
 
 # Limits of the live rule (2 levels: warn / crit), used when the trigger pre-alert's rule is the
 # live one. The replay rule (3 levels) reads `{telemetry root}/gold/limits`.
@@ -71,9 +83,8 @@ oil_compartments: config/alert_oil_compartments_v2.yaml
 
 clients:
   cda:
-    alert_source: release
+    alert_source: published_v2
   capstone:
-    alert_source: release
+    alert_source: published_v2
   emin:
-    alert_source: release
-    telemetry: telemetry/emin   # events and component status only: no minute signals, no limits
+    alert_source: published_v2
