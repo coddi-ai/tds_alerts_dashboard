@@ -5,7 +5,7 @@ Evidencia por unidad). Three selections tie the views together:
 
 - the unit under analysis (`opp-unit`, the one selector at the top left of the unit's view): chosen
   there, or by clicking a unit on the fleet view's scatter or table, which also opens the unit's
-  view. It redraws the unit's card, possible causes, weeks, curve, ramp list and map, outlines it in
+  view. It redraws the unit's card, possible causes, alerts of the week, weeks, curve, ramp list and map, outlines it in
   the ramp boxes, and moves the fleet's ramp selection to the ramp where it loses most;
 - the fleet's ramp (`opp-ramp-select`, in the fleet view): chosen in its dropdown or by clicking the
   fleet map. It redraws the ramp boxes and outlines the ramp on the fleet map;
@@ -51,6 +51,12 @@ def week_data(client: Optional[str], folder: Optional[str], fleet: Optional[str]
     if not client or week is None:
         return None
     return op.filter_fleet(op.load_week(client, week), fleet)
+
+
+def fleet_card_data(client: Optional[str], folder: Optional[str], fleet: Optional[str] = None
+                    ) -> Optional[op.WeekData]:
+    """What the fleet card (scatter and table) reads: the week, or its window of weeks (Capstone: 2)."""
+    return op.fleet_window(week_data(client, folder, fleet))
 
 
 def _date(value) -> str:
@@ -181,16 +187,14 @@ def _clicked_unit(click, index: int = 0) -> Optional[str]:
     Output("opp-view-tabs", "value"),
     Input("opp-fleet-graph", "clickData"),
     Input({"type": "opp-fleet-unit", "unit": ALL}, "n_clicks"),
-    Input({"type": views.CAUSES_UNIT, "unit": ALL}, "n_clicks"),
     State("opp-unit", "options"),
     prevent_initial_call=True,
 )
-def select_unit(click, _unit_clicks, _cause_clicks, options):
+def select_unit(click, _unit_clicks, options):
     """A unit clicked on the fleet card (a bubble of the scatter: customdata[0]; a unit of the table: the
-    unit in its button's id) or on the strip of units with possible causes becomes the unit under
-    analysis and its evidence opens."""
+    unit in its button's id) becomes the unit under analysis and its evidence opens."""
     trigger = ctx.triggered_id
-    if isinstance(trigger, dict) and trigger.get("type") in ("opp-fleet-unit", views.CAUSES_UNIT):
+    if isinstance(trigger, dict) and trigger.get("type") == "opp-fleet-unit":
         if not (ctx.triggered and ctx.triggered[0].get("value")):     # the buttons redrawn, not a click
             raise PreventUpdate
         unit = trigger.get("unit")
@@ -227,6 +231,21 @@ def update_unit_causes(unit, client, folder, fleet):
     if data is None:
         raise PreventUpdate
     return views.unit_causes(data, unit)
+
+
+@callback(
+    Output("opp-unit-alerts", "children"),
+    Input("opp-unit", "value"),
+    *PAGE_STATE,
+    prevent_initial_call=True,
+)
+def update_unit_alerts(unit, client, folder, fleet):
+    """The unit's alerts of the week (Monitoreo > Alertas), redrawn when the unit changes; each row's
+    "Ir" opens the alert in Alertas > Vista Detallada."""
+    week = _week(folder)
+    if not client or week is None:
+        raise PreventUpdate
+    return views.unit_alerts(client, week, unit)
 
 
 @callback(
@@ -463,7 +482,7 @@ FLEET_PARTS = {"dispersion": (True, False, True, False), "tabla": (False, True, 
 )
 def update_fleet(view, x, client, folder, fleet):
     """The scatter is drawn here; the table comes with the page (and is redrawn by sort_fleet_table)."""
-    data = week_data(client, folder, fleet)
+    data = fleet_card_data(client, folder, fleet)
     if data is None:
         raise PreventUpdate
     view = view if view in tab.FLEET_VIEWS else tab.FLEET_VIEWS[0]
@@ -499,6 +518,7 @@ def sort_fleet_table(_clicks, sort, client, folder, fleet):
     if data is None:
         raise PreventUpdate
     sort = views.next_fleet_sort(sort, trigger.get("col"))
+    data = op.fleet_window(data)
     stress = op.unit_stress(data.pasadas, data.camiones)
     table = views.fleet_table(stress, tab.fleet_table_columns(stress, data.measured_payload),
                               tab.fleet_table_extra(stress, data.measured_payload), data.measured_payload, sort)

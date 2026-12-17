@@ -1,7 +1,7 @@
 """Evidence behind each possible cause of Operación y rendimiento > Evidencia por unidad.
 
 Everything comes from the week's gold, written by OP-PE's verification of causes next to its verdicts
-(OP-PE verificacion/evidencia.py; spec OP-PE docs/verificacion_causas.md §7):
+(OP-PE verificacion/evidencia.py; columns in documentation/operation_performance/causas_motor.md, annex A.6):
 
     verificacion_senales.parquet   per unit, hypothesis and signal: the week's value, the fleet median, the
                                    percentile, the correlation with the IV and the thresholds that decide
@@ -11,9 +11,12 @@ Everything comes from the week's gold, written by OP-PE's verification of causes
                                    (`senal == "iv_rel_p50"`) and the file each row came from (`fuente`)
     verificacion_aceite.parquet    per unit, hypothesis and oil element: mean, fleet median, breaches
     evidencia_aceite.parquet       per unit, element and sample: value, limit breached, whether it counts
-    escape.parquet                 per unit and cylinder (thermocouples)
     verificacion_fuentes.json      rules version, windows, conditions and every file read (also in the
                                    manifest, section `verificacion`)
+
+Rules 0.3-motor check eight engine causes per client, each with 1 to 4 signals and up to 3 oil elements,
+so one cause draws at most two charts: its telemetry (with the unit's IV below) and its oil samples. The
+conclusion "Sin causa mecánica" has no evidence of its own: it shows the verdicts of the causes it sums up.
 
 The dashboard does not recompute anything: the charts show the series the verdict was decided on. The
 evidence files are written with one row group per unit, so a click reads only that unit (a filtered read).
@@ -38,33 +41,38 @@ OIL_TABLE = "evidencia_aceite"
 TRACE_FILE = "verificacion_fuentes.json"
 IV = "iv_rel_p50"                   # the IV travels in evidencia_senales as one more signal
 OIL_DAYS = 60                       # an oil sample out of limits counts up to 60 days before the week
-IMPOSSIBLE_C = 100.0                # a cylinder >= 100 °C away from the fleet is an impossible reading
 MIN_R = 0.3                         # OP-PE catalogo.MIN_R: from here a signal goes with the slow days
 MIN_DAYS_R = 8                      # OP-PE catalogo.MIN_DIAS_R: days needed for that correlation
 
 # Spanish description of each signal (OP-PE verificacion/catalogo.py ETIQUETAS). Data values, like the
 # causes and notes of the table, are not translated.
 SIGNAL_LABELS = {
+    # CDA (Cat 789C)
+    "restriccion_admision_kPa": "Restricción de admisión (atmosférica − entrada del turbo)",
+    "AirFltr": "Restricción del filtro de aire",
     "BoostPres": "Presión de sobrealimentación (boost)",
     "TrboOutPres": "Presión de salida del turbocompresor",
-    "AirFltr": "Restricción del filtro de aire",
-    "EngCoolTemp": "Temperatura del refrigerante del motor",
     "RAftrclrTemp": "Temperatura del posenfriador derecho",
-    "TrnSlip": "Deslizamiento de la transmisión",
-    "LckupSlip": "Deslizamiento del embrague de bloqueo",
-    "restriccion_admision_kPa": "Restricción de admisión (atmosférica − entrada del turbo)",
+    "aftercooler_sobre_amb_C": "Temperatura del posenfriador sobre la ambiente",
     "dif_escape_abs_C": "Diferencia de escape izquierda/derecha (valor absoluto)",
-    "payload_p90_cargado": "Payload cargado (p90 del día)",
-    "engine_load_pct": "Carga del motor",
+    "EngCoolTemp": "Temperatura del refrigerante del motor",
+    "EngOilPres": "Presión de aceite del motor",
+    "EngOilFltr": "Diferencial del filtro de aceite",
+    "CnkcasePres": "Presión del cárter (blow-by)",
+    # Capstone (Komatsu 830E)
     "turbo_speed_rpm": "Velocidad del turbo",
-    "coolant_temp_c": "Temperatura del refrigerante",
-    "oil_temp_c": "Temperatura del aceite",
     "imp_media_psi": "Presión de admisión (promedio de bancos)",
     "imt_media_c": "Temperatura de admisión (promedio de los 4 sensores)",
+    "imt_sobre_compresor_c": "Temperatura de admisión sobre la entrada del compresor",
     "egt_disp_c": "Dispersión de escape entre cilindros",
-    "masa_aparente_t": "Masa aparente por viaje (estimada)",
-    "v_rel_cargado": "Velocidad cargado relativa a la flota",
-    "v_rel_vacio": "Velocidad vacío relativa a la flota",
+    "coolant_temp_c": "Temperatura del refrigerante",
+    "oil_temp_c": "Temperatura del aceite",
+    "engine_load_pct": "Carga del motor",
+    "rifle_oil_pressure_psi": "Presión de aceite en la galería principal",
+    "oil_filter_dp_psi": "Diferencial del filtro de aceite",
+    "crankcase_pressure_inh2o": "Presión del cárter (blow-by)",
+    "fuel_pump_intake_pressure_psi": "Presión a la entrada de la bomba de combustible",
+    "coolant_pressure_psi": "Presión del refrigerante",
 }
 
 
@@ -133,10 +141,13 @@ class SignalEvidence:
     r_iv: Optional[float]           # oriented correlation with the IV: > 0 the IV drops as the signal worsens
     days_r: int
     abnormal: bool
-    threshold: Optional[float]      # the week's value the unit must cross to be abnormal (percentile and 3 %)
+    threshold: Optional[float]      # the week's value the unit must cross to be abnormal (percentile and 3 %,
+                                    # or, against its own history, its base +- the catalog's minimum change)
     condition: str                  # OP-PE's technical description (kept for traceability, not shown)
     group: str                      # plena | oper | pot | pasadas: how the signal was measured
     daily: pd.DataFrame             # dia, valor, n, cuenta, flota_p10..p90, flota_n, referencia, fuente
+    own_history: bool = False       # compared with the unit's own 3 months before (rules 0.3), not the fleet
+    base_value: Optional[float] = None   # the unit's median over those 3 months
 
 
 @dataclass
@@ -160,14 +171,18 @@ class CauseEvidence:
     signals: List[SignalEvidence] = field(default_factory=list)
     iv: pd.DataFrame = field(default_factory=pd.DataFrame)      # dia, iv_rel_p50, pasadas, cuenta
     oil: List[OilEvidence] = field(default_factory=list)
-    escape: Optional[pd.DataFrame] = None       # cilindro, desv_vs_flota_c, imposible
+    checked: pd.DataFrame = field(default_factory=pd.DataFrame)  # Sin causa mecánica: causa, veredicto of the rest
     sources: List[str] = field(default_factory=list)            # files the rows came from
     rules_version: str = ""
     published: bool = True                      # False: the week has no evidence tables yet
 
     @property
     def empty(self) -> bool:
-        return not self.signals and not self.oil and (self.escape is None or self.escape.empty)
+        return not self.signals and not self.oil and self.checked.empty
+
+    @property
+    def no_mechanical_cause(self) -> bool:
+        return self.hypothesis == op.NO_MECHANICAL_CAUSE
 
 
 def _num(value) -> Optional[float]:
@@ -181,6 +196,15 @@ def _threshold(row) -> Optional[float]:
     if not values:
         return None
     return min(values) if row.get("direccion") == "bajo" else max(values)
+
+
+def _checked_causes(verificacion: pd.DataFrame, unit: str) -> pd.DataFrame:
+    """The engine causes behind "Sin causa mecánica": each with its verdict, strongest first."""
+    rows = verificacion[(verificacion["unidad"] == unit) & (verificacion["hipotesis"] != op.NO_MECHANICAL_CAUSE)]
+    order = {v: i for i, v in enumerate(op.VERDICTS)}
+    rows = rows.assign(_orden=rows["veredicto"].map(order).fillna(len(order)))
+    rows = rows.sort_values(["_orden", "causa"], kind="stable")
+    return rows[["hipotesis", "causa", "veredicto", "telemetria", "aceite"]].reset_index(drop=True)
 
 
 def cause_evidence(data: op.WeekData, unit: Optional[str], hypothesis: Optional[str],
@@ -198,6 +222,10 @@ def cause_evidence(data: op.WeekData, unit: Optional[str], hypothesis: Optional[
                              rules_version=str(row.get("reglas_version") or ""),
                              published=has_evidence(client, week, root))
     sources = set()
+    if evidence.no_mechanical_cause:
+        evidence.checked = _checked_causes(data.verificacion, unit)
+        evidence.published = True               # it comes from the verdicts themselves
+        return evidence
 
     signals = op.load_table(client, week, "verificacion_senales", root=root)
     if signals is not None and not signals.empty:
@@ -220,7 +248,7 @@ def cause_evidence(data: op.WeekData, unit: Optional[str], hypothesis: Optional[
             r_iv=_num(s.get("r_iv")), days_r=int(_num(s.get("dias_r")) or 0),
             abnormal=bool(s.get("anormal")) if pd.notna(s.get("anormal")) else False,
             threshold=_threshold(s), condition=str(s.get("condicion") or ""), group=str(s.get("grupo") or ""),
-            daily=series,
+            daily=series, own_history=s.get("referencia") == "propia", base_value=_num(s.get("valor_base")),
         ))
 
     oil_rows = op.load_table(client, week, "verificacion_aceite", root=root)
@@ -241,14 +269,5 @@ def cause_evidence(data: op.WeekData, unit: Optional[str], hypothesis: Optional[
                 breaches=int(_num(o.get("n_fuera_limite")) or 0),
             ))
 
-    if hypothesis == "termocupla" and data.escape is not None and not data.escape.empty:
-        escape = data.escape[data.escape["unidad"] == unit]
-        if not escape.empty:
-            escape = escape.groupby("cilindro").agg(
-                desv_vs_flota_c=("desv_vs_flota_c", lambda s: s.loc[s.abs().idxmax()]),
-                sensor_sospechoso=("sensor_sospechoso", "max")).reset_index()
-            escape["imposible"] = escape["sensor_sospechoso"].astype(bool) | (escape["desv_vs_flota_c"].abs() >= IMPOSSIBLE_C)
-            evidence.escape = escape
-            sources.add(f"oro/{str(client).lower()}/{week.folder}/escape.parquet")
     evidence.sources = sorted(sources)
     return evidence

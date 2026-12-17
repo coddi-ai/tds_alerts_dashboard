@@ -142,25 +142,24 @@ def _calidad(days):
 
 
 def _verificacion(week):
-    """The pipeline's verification of causes: T3 with a confirmed, a supported and a bad-data finding;
-    T1 with the standing "No descartable" (no finding of its own) and the rest ruled out."""
+    """The pipeline's verification of causes (rules 0.2-motor and later): T3 with a confirmed, a supported and a
+    partial cause; T1 with everything ruled out; T4 slow with no engine cause that explains it."""
     def row(unidad, flota, hipotesis, causa, veredicto, telemetria="—", aceite="—", desde="", nota=""):
         return dict(semana=week, unidad=unidad, flota=flota, hipotesis=hipotesis, causa=causa, veredicto=veredicto,
                     orden=op.VERDICTS.index(veredicto), telemetria=telemetria, aceite=aceite, desde=desde, nota=nota)
     return pd.DataFrame([
-        row("T3", "F1", "termocupla", "Termocupla de escape", op.DATO_MALO, "cil 07 -348 °C"),
         row("T3", "F1", "temperatura", "Derrateo por temperatura", op.APOYADA,
             "Temperatura del refrigerante 87.3 vs 82.2 °C (p97)", desde="solo en la semana"),
         row("T3", "F1", "turbo", "Turbo / admisión de aire", op.CONFIRMADA,
             "Boost 128.9 vs 175.6 kPa (p0) · Salida turbo 218.5 vs 268.1 kPa (p0)",
             "Silicio 12.0 fuera de límite (21-may)", "crónico (ya en los 3 meses previos)"),
-        row("T3", "F1", "transmision", "Transmisión (slip)", op.PARCIAL, "Slip 1.9 vs 0.6 (p100)"),
-        row("T1", "F1", "sobrecarga", "Sobrecarga (sin pesaje)", op.NO_DESCARTABLE, "normal contra la flota",
-            nota="sin pesaje no se puede descartar"),
+        row("T3", "F1", "filtro", "Filtro de aire restringido", op.PARCIAL, "Restricción 4.75 vs 3.58 kPa (p100)"),
+        row("T1", "F1", "temperatura", "Derrateo por temperatura", op.DESCARTADA, "normal contra la flota"),
         row("T1", "F1", "turbo", "Turbo / admisión de aire", op.DESCARTADA, "normal contra la flota"),
-        row("T4", "F2", "sobrecarga", "Sobrecarga (sin pesaje)", op.NO_DESCARTABLE,
-            "Masa aparente 364.7 vs 340.1 t (p94)", nota="masa aparente +25 t"),
-        row("T4", "F2", "turbo", "Turbo / admisión de aire", op.SIN_VERIFICAR),
+        row("T4", "F2", op.NO_MECHANICAL_CAUSE, "Pérdida de rendimiento no justificada por la mecánica del motor",
+            op.SIN_CAUSA_MECANICA, "1 de 1 causas del motor con datos y ninguna explica la pérdida",
+            nota="revisar dato, operación y tren de potencia"),
+        row("T4", "F2", "turbo", "Turbo / admisión de aire", op.DESCARTADA, "normal contra la flota"),
     ])
 
 
@@ -375,15 +374,24 @@ def test_unit_stress(week47):
     stress = op.unit_stress(week47.pasadas, week47.camiones).set_index("unidad")
     # The fixture has trips, distance, payload, engine load, grade; no power, rpm or fuel.
     assert op.stress_metrics(stress.reset_index()) == ["viajes", "km_rampa", "carga_t", "h_carga_alta",
-                                                       "carga_motor", "pend_subida"]
+                                                       "carga_motor", "carga_motor_cargado", "pend_subida"]
     assert stress.loc["T2", "viajes"] == 4 and stress.loc["T3", "viajes"] == 3
     assert stress.loc["T1", "km_rampa"] == pytest.approx(7 * 0.5)            # every ramp pass
     assert stress.loc["T1", "carga_t"] == pytest.approx(200.0)
     # Every T1 pass is at 95 % engine load (>= 90): 7 passes of 100 s; T3 runs at 80 %, never high.
     assert stress.loc["T1", "h_carga_alta"] == pytest.approx(700 / 3600)
     assert stress.loc["T3", "h_carga_alta"] == 0
+    # Engine load on loaded climbs only (full throttle or not), time-weighted: T3 runs at 80 %.
+    assert stress.loc["T1", "carga_motor_cargado"] == pytest.approx(95.0)
+    assert stress.loc["T3", "carga_motor_cargado"] == pytest.approx(80.0)
     # Worked like its fleet on everything = index 1; T3's lower engine load puts it under.
     assert stress.loc["T3", "indice_estres"] < 1
+    # The loaded engine load repeats `carga_motor`: shown, but not averaged into the index.
+    ratios = []
+    for metric in ["viajes", "km_rampa", "carga_t", "h_carga_alta", "carga_motor", "pend_subida"]:
+        median = stress.groupby("flota")[metric].transform("median")
+        ratios.append(stress[metric] / median.where(median > 0))
+    assert stress["indice_estres"].tolist() == pytest.approx(pd.concat(ratios, axis=1).mean(axis=1).tolist())
     assert set(op.PERFORMANCE_METRICS) <= set(stress.columns)
     assert op.unit_stress(None, None).empty
 
@@ -758,23 +766,17 @@ def test_unit_callbacks(data_root):
     # A unit clicked on the fleet card (a scatter bubble: customdata[0]; a unit of the table: its
     # button's id) becomes the unit under analysis, and its evidence opens.
     _trigger("opp-fleet-graph.clickData", {})
-    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, [], [], options) == ("T2", "unidad")
-    assert cb.select_unit({"points": [{"customdata": "T4"}]}, [], [], options) == ("T4", "unidad")
+    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, [], options) == ("T2", "unidad")
+    assert cb.select_unit({"points": [{"customdata": "T4"}]}, [], options) == ("T4", "unidad")
     with pytest.raises(PreventUpdate):
-        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, [], [], options)
+        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, [], options)
     with pytest.raises(PreventUpdate):
-        cb.select_unit(None, [], [], options)
+        cb.select_unit(None, [], options)
     _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 1)
-    assert cb.select_unit(None, [1], [], options) == ("T5", "unidad")
+    assert cb.select_unit(None, [1], options) == ("T5", "unidad")
     _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 0)
     with pytest.raises(PreventUpdate):                                # the table redrawn is not a click
-        cb.select_unit(None, [0], [], options)
-    # A unit of the strip of units with possible causes, the same way.
-    _trigger('{"type":"opp-causes-unit","unit":"T3"}.n_clicks', 1)
-    assert cb.select_unit(None, [], [1], options) == ("T3", "unidad")
-    _trigger('{"type":"opp-causes-unit","unit":"T3"}.n_clicks', 0)
-    with pytest.raises(PreventUpdate):                                # the strip redrawn is not a click
-        cb.select_unit(None, [], [0], options)
+        cb.select_unit(None, [0], options)
     assert cb.remember_view("unidad") == "unidad"
     assert cb.update_unit_focus("T2", CLIENT, folder, "all") is not None
     figure, caption = cb.update_curve("T4", CLIENT, folder, "all")
@@ -906,9 +908,29 @@ def test_fleet_card_figures(data_root):
     # The vertical axis is always the IV against the curve, with the curve's 1,00 marked.
     assert figure.layout.yaxis.title.text == charts.stress_label("iv_p50")
     assert any(shape.y0 == 1.0 and shape.y1 == 1.0 for shape in figure.layout.shapes)
-    # The fixture weighs every cycle, so the payload is offered; an unknown axis falls back to it.
+    # The default (and the fallback for an unknown axis) is the engine load on loaded climbs.
     figure = cb.update_fleet("dispersion", "nope", CLIENT, folder, "all")[0]
-    assert figure.layout.xaxis.title.text == charts.stress_label("carga_t")
+    assert figure.layout.xaxis.title.text == charts.stress_label("carga_motor_cargado")
+
+
+def test_scatter_color_follows_the_curve_iv():
+    from dashboard.components import operation_performance_charts as charts
+
+    stress = pd.DataFrame({
+        "unidad": ["A", "B", "C", "D"], "flota": "F", "viajes": 10, "km_rampa": [1.0, 2.0, 3.0, 4.0],
+        # B is over the curve though its relative IV says "Revisar"; D has too few climbs
+        "decision": [op.CONFORME, op.REVISAR, op.REVISAR, op.SIN_DATOS],
+        "iv_p50": [1.02, 1.05, 0.90, 0.80],
+    })
+    figure = charts.stress_scatter_figure(stress, "km_rampa", "iv_p50")
+    units = {trace.name: list(trace.text) for trace in figure.data}
+    assert units == {charts.curve_band_label(op.CURVE_OVER): ["A", "B"],
+                     charts.curve_band_label(op.CURVE_UNDER): ["C"], op.SIN_DATOS: ["D"]}
+    colors = {trace.name: trace.marker.color for trace in figure.data}
+    assert colors[charts.curve_band_label(op.CURVE_OVER)] == charts.decision_color(op.CONFORME)
+    assert colors[charts.curve_band_label(op.CURVE_UNDER)] == charts.decision_color(op.REVISAR)
+    assert op.curve_band(0.98) == op.CURVE_NEAR
+    assert any(shape.y0 == op.IV_REL_REVIEW for shape in figure.layout.shapes)
 
 
 def test_scatter_and_table_without_payload_use_the_distance(week47):
@@ -917,6 +939,9 @@ def test_scatter_and_table_without_payload_use_the_distance(week47):
     nominal = op.filter_fleet(week47, None)
     nominal.pasadas = nominal.pasadas.drop(columns=["payload_t_media"])
     assert not nominal.measured_payload
+    assert tab.scatter_x_options(nominal) == ["carga_motor_cargado", "km_rampa"]
+    # Without the engine load signal, only what the client has.
+    nominal.pasadas = nominal.pasadas.drop(columns=["carga_motor_pct_media"])
     assert tab.scatter_x_options(nominal) == ["km_rampa"]
     stress = op.unit_stress(nominal.pasadas, nominal.camiones)
     assert tab.fleet_table_columns(stress, False) == ["km_rampa", "iv_rel_p50"]
@@ -924,6 +949,46 @@ def test_scatter_and_table_without_payload_use_the_distance(week47):
     # Capstone's apparent mass (an estimate) is never the default load column.
     with_mass = stress.assign(carga_t=330.0)
     assert tab.fleet_table_columns(with_mass, False) == ["km_rampa", "iv_rel_p50"]
+
+
+def test_fleet_window_joins_the_earlier_weeks(week47):
+    """Capstone's fleet card reads 2 weeks: the climbs of both, the medians and the decision over them."""
+    one = op.fleet_window(week47, 1)
+    assert one is week47 and one.window == ()                     # a window of 1 is the week itself
+    two = op.fleet_window(week47, 2)
+    assert [w.folder for w in two.window] == ["Week46Year2026", "Week47Year2026"]
+    assert len(two.pasadas) == 2 * len(week47.pasadas)
+    camiones = two.camiones.set_index("unidad")
+    # Twice the climbs; the fixture's weeks are alike, so the medians stay and so does the decision.
+    assert camiones.loc["T1", "pasadas_capacidad"] == 2 * 4
+    assert camiones.loc["T3", "iv_rel_p50"] == pytest.approx(0.96)
+    assert camiones.loc["T3", "decision"] == op.decision_of(camiones.loc["T3", "iv_rel_p50"], 8)
+    assert camiones.loc["T1", "min_perdidos_flota"] == pytest.approx(2 * 2.0)   # summed over the weeks
+    # Trip ids restart every week: made unique, so trips add up.
+    stress = op.unit_stress(two.pasadas, two.camiones).set_index("unidad")
+    assert stress.loc["T2", "viajes"] == 2 * 4
+    # The first week has nothing before it: the week itself.
+    first = op.load_week(CLIENT, op.Week(2026, 46))
+    assert op.fleet_window(first, 2) is first
+    # A fleet-restricted week keeps its units.
+    assert set(op.fleet_window(op.filter_fleet(week47, "F2"), 2).camiones["unidad"]) == {"T4", "T5"}
+
+
+def test_fleet_card_reads_the_clients_window(data_root, monkeypatch):
+    from dashboard.callbacks import operation_performance_callbacks as cb
+    from dashboard.tabs import tab_operation_performance as tab
+
+    assert op.fleet_window_weeks("Capstone") == 2 and op.fleet_window_weeks("cda") == 1
+    assert cb.fleet_card_data(CLIENT, "Week47Year2026").window == ()
+    monkeypatch.setitem(op.FLEET_WINDOW_WEEKS, CLIENT.lower(), 2)
+    data = cb.fleet_card_data(CLIENT, "Week47Year2026", "all")
+    assert len(data.window) == 2
+    assert tab.window_caption(data) == tab.t("opp.fleet.window", weeks="46", last="47")
+    assert tab.window_caption(op.load_week(CLIENT, op.Week(2026, 47))) is None
+    page = tab.build_page(op.load_week(CLIENT, op.Week(2026, 47)), all_fleets=True)
+    texts = " ".join(str(getattr(n, "children", "")) for n in _walk(page))
+    assert tab.t("opp.fleet.window", weeks="46", last="47") in texts
+    assert cb.update_fleet("dispersion", None, CLIENT, "Week47Year2026", "all")[0].data
 
 
 def test_fleet_heatmap_puts_the_best_unit_on_top(week47):
@@ -1296,7 +1361,7 @@ def test_fleet_table_callbacks(data_root):
 # ------------------------------------------------------------------------------------------------
 
 def test_load_week_reads_the_verification_when_the_week_has_it(data_root, week47):
-    assert len(week47.verificacion) == 8
+    assert len(week47.verificacion) == 7
     assert op.load_week(CLIENT, op.Week(2026, 46)).verificacion is None
     f2 = op.filter_fleet(week47, "F2")
     assert set(f2.verificacion["unidad"]) == {"T4"}
@@ -1304,17 +1369,15 @@ def test_load_week_reads_the_verification_when_the_week_has_it(data_root, week47
 
 def test_unit_causes_lists_the_possible_ones_strongest_first(week47):
     causes = op.unit_causes(week47.verificacion, "T3")
-    assert causes["veredicto"].tolist() == [op.CONFIRMADA, op.APOYADA, op.DATO_MALO]     # Parcial only counted
-    assert op.unit_checked(week47.verificacion, "T3") == {
-        op.CONFIRMADA: 1, op.APOYADA: 1, op.DATO_MALO: 1, op.PARCIAL: 1}
+    assert causes["veredicto"].tolist() == [op.CONFIRMADA, op.APOYADA]     # Parcial only counted
+    assert op.unit_checked(week47.verificacion, "T3") == {op.CONFIRMADA: 1, op.APOYADA: 1, op.PARCIAL: 1}
 
 
-def test_no_descartable_is_listed_only_with_a_finding_of_its_own(week47):
-    # T1: the standing caveat (no weighing), telemetry normal -> not a possible cause of T1.
+def test_no_mechanical_cause_is_listed_but_not_counted_as_a_hypothesis(week47):
     assert op.unit_causes(week47.verificacion, "T1").empty
-    assert op.unit_checked(week47.verificacion, "T1") == {op.NO_DESCARTABLE: 1, op.DESCARTADA: 1}
-    # T4: an apparent mass above the fleet -> listed.
-    assert op.unit_causes(week47.verificacion, "T4")["veredicto"].tolist() == [op.NO_DESCARTABLE]
+    assert op.unit_checked(week47.verificacion, "T1") == {op.DESCARTADA: 2}
+    assert op.unit_causes(week47.verificacion, "T4")["veredicto"].tolist() == [op.SIN_CAUSA_MECANICA]
+    assert op.unit_checked(week47.verificacion, "T4") == {op.DESCARTADA: 1}
     assert op.unit_causes(None, "T3").empty and op.unit_causes(week47.verificacion, None).empty
 
 
@@ -1332,39 +1395,35 @@ def test_unit_causes_table(data_root, week47):
 
     table = views.unit_causes(week47, "T3")
     rows = [n for n in _walk(table) if type(n).__name__ == "Tr"]
-    assert len(rows) == 4                                                  # header + 3 causes
+    assert len(rows) == 3                                                  # header + 2 causes
     shown = texts(table)
-    assert "Turbo / admisión de aire" in shown and "Transmisión (slip)" not in shown
+    assert "Turbo / admisión de aire" in shown and "Filtro de aire restringido" not in shown
     # Several signals of one cause: one line each.
     assert "Boost 128.9 vs 175.6 kPa (p0)" in shown and "Salida turbo 218.5 vs 268.1 kPa (p0)" in shown
-    assert any(t("opp.causes.checked", n=4) in x for x in shown)
+    assert any(t("opp.causes.checked", n=3) in x for x in shown)
     assert any(t("opp.causes.none", unit="T1") in x for x in texts(views.unit_causes(week47, "T1")))
     week46 = op.load_week(CLIENT, op.Week(2026, 46))
     assert texts(views.unit_causes(week46, "T3")) == [t("opp.causes.not_verified")]
-    # The strip of units with causes heads the card whatever the unit.
-    assert texts(views.unit_causes(week47, None))[-1] == t("opp.causes.select_unit")
-    assert texts(views.unit_causes(week47, "T2"))[-1] == t("opp.causes.unit_not_verified", unit="T2")
-    assert t("opp.causes.units", n=2) in texts(views.unit_causes(week47, "T2"))
+    assert texts(views.unit_causes(week47, None)) == [t("opp.causes.select_unit")]
+    assert texts(views.unit_causes(week47, "T2")) == [t("opp.causes.unit_not_verified", unit="T2")]
 
 
-def test_units_with_causes_strongest_first(week47):
+def test_unit_causes_show_only_the_selected_unit(week47):
     from dashboard.components import operation_performance_views as views
 
-    assert op.units_with_causes(week47.verificacion) == [("T3", op.CONFIRMADA), ("T4", op.NO_DESCARTABLE)]
-    assert op.units_with_causes(None) == []
     assert op.unit_causes(week47.verificacion, "T2").empty                # a unit the week did not verify
-    strip = views.causes_units_strip(week47.verificacion, "T4")
-    buttons = [n for n in _walk(strip) if type(n).__name__ == "Button"]
-    assert [b.id["unit"] for b in buttons] == ["T3", "T4"]
-    assert "opp-causes__unit--current" in buttons[1].className
-    assert views.causes_units_strip(None, "T4") is None
+    # No strip of other units: only the unit chosen at the top of the page.
+    card = views.unit_causes(week47, "T4")
+    assert not [n for n in _walk(card) if type(n).__name__ == "Button" and "T3" in str(n.children)]
+    assert "T3" not in str(card)
 
 
 def test_unit_causes_callback_follows_the_unit(data_root):
     from dashboard.callbacks import operation_performance_callbacks as cb
 
     redrawn = cb.update_unit_causes("T4", CLIENT, "Week47Year2026", "all")
-    assert any(getattr(n, "children", None) == "Sobrecarga (sin pesaje)" for n in _walk(redrawn))
+    assert any(getattr(n, "children", None) == "Pérdida de rendimiento no justificada por la mecánica del motor"
+               for n in _walk(redrawn))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1402,6 +1461,15 @@ def _write_evidence_client(root, evidence=True):
                        causa="Turbo / admisión de aire", veredicto=op.CONFIRMADA, orden=0,
                        telemetria="Presión de sobrealimentación (boost) 120.0 vs 181.0 kPa (p0)",
                        aceite="Silicio 12.0 fuera de límite (10-nov)", desde="", nota="",
+                       reglas_version="v1"),
+                  dict(semana=EV_WEEK.folder, unidad="12", flota="789C", hipotesis=op.NO_MECHANICAL_CAUSE,
+                       causa="Pérdida de rendimiento no justificada por la mecánica del motor",
+                       veredicto=op.SIN_CAUSA_MECANICA, orden=2,
+                       telemetria="1 de 1 causas del motor con datos y ninguna explica la pérdida",
+                       aceite="—", desde="", nota="revisar dato, operación y tren de potencia", reglas_version="v1"),
+                  dict(semana=EV_WEEK.folder, unidad="12", flota="789C", hipotesis="turbo",
+                       causa="Turbo / admisión de aire", veredicto=op.DESCARTADA, orden=6,
+                       telemetria="normal contra la flota", aceite="—", desde="", nota="",
                        reglas_version="v1")]).to_parquet(gold / "verificacion.parquet")
     pd.DataFrame([dict(semana=EV_WEEK.folder, unidad="11", hipotesis="turbo", senal="BoostPres", direccion="bajo",
                        unidad_medida="kPa", valor_unidad=120.0, mediana_flota=181.0, pct_semana=0.0, pct_base=0.0,
@@ -1532,15 +1600,20 @@ def test_cause_detail_and_figures(evidence_root):
     signals = charts.cause_signals_figure(evidence)
     names = {tr.name for tr in signals.data}
     assert names >= {"11", t_("opp.cause_detail.fleet_median"), t_("opp.cause_detail.iv_day"),
-                     t_("opp.cause_detail.threshold"), t_("opp.cause_detail.week_value")}
+                     t_("opp.cause_detail.threshold")}
+    # no week-value line; the fleet band starts hidden (a click on its legend entry shows it)
+    band = [tr for tr in signals.data if tr.legendgroup == "band"]
+    assert band and all(tr.visible == "legendonly" for tr in band)
     [threshold] = [tr for tr in signals.data if tr.name == t_("opp.cause_detail.threshold")]
     assert list(threshold.y) == pytest.approx([181.0 * 0.97] * 2)   # over the evaluated week only
     oil = charts.cause_oil_figure(evidence)
     oil_names = [tr.name for tr in oil.data]
-    assert t_("opp.cause_detail.oil_breach") in oil_names and t_("opp.cause_detail.oil_breach_soft") in oil_names
+    assert oil_names.count(t_("opp.cause_detail.oil_breach")) == 1    # only the breach that counts is marked
+    [breach] = [tr for tr in oil.data if tr.name == t_("opp.cause_detail.oil_breach")]
+    assert len(breach.x) == 1
     detail = views.cause_detail(evidence)
     graphs = [n for n in _walk(detail) if type(n).__name__ == "Graph"]
-    assert len(graphs) == 2                                    # telemetry + oil
+    assert len(graphs) == 2                                    # telemetry + oil: never more
     texts = " ".join(n.children for n in _walk(detail) if isinstance(getattr(n, "children", None), str))
     # how it was measured, in plain words; no file names nor rule versions (the user has no access to them)
     assert t_("opp.cause_detail.measured.plena") in texts
@@ -1548,6 +1621,21 @@ def test_cause_detail_and_figures(evidence_root):
     title = charts._signal_title(evidence.signals[0])
     assert t_("opp.cause_detail.standing.low") in title and t_("opp.cause_detail.follows") in title
     assert views.cause_detail(None) is not None
+
+
+def test_no_mechanical_cause_lists_the_causes_it_sums_up(evidence_root):
+    from dashboard.components import operation_performance_views as views
+    from src.data import operation_performance_evidence as ev
+
+    evidence = ev.cause_evidence(op.load_week("cda", EV_WEEK), "12", op.NO_MECHANICAL_CAUSE)
+    assert evidence.no_mechanical_cause and evidence.published and not evidence.empty
+    assert evidence.checked[["causa", "veredicto"]].values.tolist() == [["Turbo / admisión de aire", op.DESCARTADA]]
+    assert evidence.signals == [] and evidence.oil == []
+    detail = views.cause_detail(evidence)
+    assert not [n for n in _walk(detail) if type(n).__name__ == "Graph"]      # no charts: a table
+    texts = [n.children for n in _walk(detail) if isinstance(getattr(n, "children", None), str)]
+    assert t_("opp.cause_detail.checked_title") in texts and "Turbo / admisión de aire" in texts
+    assert t_("opp.cause_detail.no_evidence") not in texts
 
 
 def t_(key, **kwargs):
@@ -1604,3 +1692,134 @@ def test_real_evidence_matches_the_verdict_and_draws(client, number, monkeypatch
             checked += 1
         assert views.cause_detail(evidence) is not None
     assert checked > 20
+
+
+# ------------------------------------------------------------------------------------------------
+# The unit's alerts of the week (cross with Monitoreo > Alertas)
+# ------------------------------------------------------------------------------------------------
+
+def test_alert_units_match_across_spellings():
+    from src.data.operation_performance_alerts import same_unit
+
+    assert same_unit("CA-81", "CA-81") and same_unit("T_09", "T_9") and same_unit("T-9", "T9")
+    assert same_unit("09", "T_9")                       # CDA: bare number in OP-PE, T_ in the alerts
+    assert not same_unit("CA-8", "CA-81") and not same_unit("T_9", "CA-9") and not same_unit("09", "T_19")
+    assert not same_unit(None, "T_9") and not same_unit("09", float("nan"))
+
+
+def _alerts_frame():
+    # 2026-W47 is 16-11 to 22-11; Chile is UTC-3 then, so the week is [16-11 03:00, 23-11 03:00) UTC.
+    return pd.DataFrame({
+        "FusionID": ["A-in", "A-other-unit", "A-before", "A-sunday-night", "A-after"],
+        "UnitId": ["T_3", "T_4", "T_3", "T_03", "T_3"],
+        "Timestamp": pd.to_datetime(["2026-11-18 10:00", "2026-11-18 11:00", "2026-11-16 02:59",
+                                     "2026-11-23 02:30", "2026-11-23 03:00"]),
+        "Trigger_type": ["Telemetria", "Telemetria", "Telemetria", "Mixto", "Tribologia"],
+        "sistema": ["Motor"] * 5, "componente": ["Motor"] * 5, "Trigger_Var": ["['boost']"] * 5,
+        "mensaje_ia": [""] * 5, "has_telemetry": [True] * 5, "has_tribology": [False] * 5,
+    })
+
+
+@pytest.fixture
+def alerts_scope(monkeypatch):
+    import config.client_services as services
+    import src.data.loaders as loaders
+
+    asked = {}
+
+    def fake_scope(client, *, units=None, start_date=None, end_date=None):
+        asked.update(client=client, start=start_date, end=end_date)
+        return _alerts_frame()
+
+    monkeypatch.setattr(loaders, "load_alerts_for_scope", fake_scope)
+    monkeypatch.setattr(services, "is_service_enabled", lambda client, service: True)
+    return asked
+
+
+def test_unit_week_alerts_keeps_the_units_alerts_of_the_chile_week(alerts_scope):
+    from src.data.operation_performance_alerts import unit_week_alerts
+
+    week = op.Week(2026, 47)
+    found = unit_week_alerts(CLIENT, week.monday, week.sunday, "3")
+    assert found["FusionID"].tolist() == ["A-sunday-night", "A-in"]          # newest first
+    assert alerts_scope == {"client": CLIENT, "start": week.monday, "end": week.sunday}
+    assert unit_week_alerts(CLIENT, week.monday, week.sunday, None).empty
+
+
+def test_unit_alerts_table_links_each_alert_to_its_detail(alerts_scope):
+    from dash import dcc
+
+    from dashboard.components import operation_performance_views as views
+    from src.i18n import t
+
+    week = op.Week(2026, 47)
+    table = views.unit_alerts(CLIENT, week, "T3")
+    links = [n for n in _walk(table) if isinstance(n, dcc.Link)]
+    assert [link.href for link in links] == ["/monitoring/alerts?alert=A-sunday-night", "/monitoring/alerts?alert=A-in"]
+    rows = [n for n in _walk(table) if type(n).__name__ == "Tr"]
+    assert len(rows) == 3                                                   # header + 2 alerts
+    none = views.unit_alerts(CLIENT, week, "T9")
+    assert t("opp.alerts.none", unit="T9", period=t("opp.alerts.period", start="16-11", end="22-11-2026")) in str(none)
+    assert t("opp.alerts.select_unit") in str(views.unit_alerts(CLIENT, week, None))
+
+
+def test_unit_alerts_without_the_alerts_service(monkeypatch):
+    import config.client_services as services
+    from dashboard.components import operation_performance_views as views
+    from src.i18n import t
+
+    monkeypatch.setattr(services, "is_service_enabled", lambda client, service: False)
+    assert t("opp.alerts.no_service") in str(views.unit_alerts(CLIENT, op.Week(2026, 47), "T3"))
+
+
+def test_unit_alerts_callback_follows_the_unit(data_root, alerts_scope):
+    from dash import dcc
+
+    from dashboard.callbacks import operation_performance_callbacks as cb
+
+    redrawn = cb.update_unit_alerts("T3", CLIENT, "Week47Year2026", "all")
+    assert len([n for n in _walk(redrawn) if isinstance(n, dcc.Link)]) == 2
+
+
+def test_oil_finding_is_listed_after_no_mechanical_cause_and_has_its_chip():
+    """Rules 0.3: an oil limit breached that nothing ties to the slow days is listed (a risk for the engine),
+    after "Sin causa mécanica", with its own chip."""
+    from dashboard.components import operation_performance_views as views
+
+    verificacion = pd.DataFrame([
+        {"unidad": "T4", "hipotesis": "refrigerante", "causa": "Refrigerante en el aceite", "veredicto": op.HALLAZGO_ACEITE},
+        {"unidad": "T4", "hipotesis": op.NO_MECHANICAL_CAUSE, "causa": "Pérdida no justificada",
+         "veredicto": op.SIN_CAUSA_MECANICA},
+        {"unidad": "T4", "hipotesis": "turbo", "causa": "Turbo degradado", "veredicto": op.DESCARTADA},
+    ])
+    assert op.unit_causes(verificacion, "T4")["veredicto"].tolist() == [op.SIN_CAUSA_MECANICA, op.HALLAZGO_ACEITE]
+    assert op.unit_checked(verificacion, "T4") == {op.HALLAZGO_ACEITE: 1, op.DESCARTADA: 1}
+    chip = views.verdict_chip(op.HALLAZGO_ACEITE)
+    assert chip.children == t_("opp.causes.verdict.hallazgo_aceite") != "opp.causes.verdict.hallazgo_aceite"
+    assert chip.style["background"] == views.OIL_FINDING_TONE["bg"]
+
+
+def test_signal_against_its_own_history_says_so_and_draws_its_base():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dashboard.components import operation_performance_charts as charts
+    from src.data import operation_performance_evidence as ev
+
+    week = op.Week(2026, 47)
+    dias = pd.date_range(week.monday, week.sunday)
+    daily = pd.DataFrame({"dia": dias, "valor": 49.0, "n": 60, "cuenta": True, "flota_p25": 60.0, "flota_p50": 70.0,
+                          "flota_p75": 76.0, "flota_n": 20, "referencia": np.nan, "fuente": "x"})
+    signal = ev.SignalEvidence(signal="fuel_pump_intake_pressure_psi", label=ev.signal_label("fuel_pump_intake_pressure_psi"),
+                               direction="bajo", unit_of_measure="psi", value=49.0, fleet_value=70.0, percentile=5.0,
+                               r_iv=None, days_r=0, abnormal=True, threshold=65.2, condition="", group="pot",
+                               daily=daily, own_history=True, base_value=70.2)
+    title = charts._signal_title(signal)
+    assert t_("opp.cause_detail.own.changed") in title and t_("opp.cause_detail.standing.low") not in title
+    evidence = ev.CauseEvidence(client="capstone", week=week, unit="CA-49", hypothesis="combustible", row={},
+                                window=ev.window(week), signals=[signal])
+    fig = charts.cause_signals_figure(evidence)
+    [base] = [tr for tr in fig.data if tr.name == t_("opp.cause_detail.own.base")]
+    assert list(base.y) == [70.2, 70.2]
+    assert charts._signal_title(replace(signal, abnormal=False)).count(t_("opp.cause_detail.own.stable")) == 1

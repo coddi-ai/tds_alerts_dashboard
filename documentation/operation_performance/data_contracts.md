@@ -9,8 +9,9 @@ fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **
 
 - **Flota** (la decisión): los **indicadores de la semana** (desempeño ligado a la operación, con su
   color contra las semanas anteriores); una tarjeta a todo el ancho con un selector de vista: el
-  **scatter carga vs IV contra la curva** (vista principal; eje horizontal en un desplegable: payload
-  medio o distancia en rampa; eje vertical siempre el IV contra la curva, con 1,00 marcado) o el
+  **scatter carga de motor vs IV contra la curva** (vista principal; eje horizontal en un desplegable:
+  carga de motor cargado —por defecto—, payload medio (CDA) o distancia en rampa; eje vertical siempre
+  el IV contra la curva, con 1,00 marcado) o el
   **tabla ¿Quién va a fondo de mina?** (como "Estado por Componente y Máquina" del monitor de aceite:
   una fila por unidad, mejor IV relativo arriba, ordenable por cualquier columna; unidad, decisión,
   carga —payload medido; distancia en rampa sin payload— e IV relativo, que es el que decide, quedan
@@ -86,24 +87,22 @@ un día aparece en dos semanas se queda la más nueva.
 
 ### Posibles causas (`verificacion`)
 
-La escribe la etapa `verificacion/` de OP-PE (spec: `OP-PE/docs/verificacion_causas.md`; causas:
-[causas_perdida_rendimiento.md](causas_perdida_rendimiento.md)). Trae un veredicto por camión e
-hipótesis: Confirmada, Apoyada, No descartable, Dato malo, Parcial, Descartada o Sin datos. Una semana
+La escribe la etapa `verificacion/` de OP-PE, reglas `0.3-motor`. Causas, reglas, veredictos y columnas:
+[causas_motor.md](causas_motor.md), copia de `OP-PE/docs/causas_motor_evaluadas.md`. Trae un veredicto por
+camión e hipótesis: Confirmada, Apoyada, Hallazgo en aceite, Parcial, Descartada o Sin datos, más la fila
+"Sin causa mecánica" en los camiones que rinden bajo sin una causa del motor que lo explique. Una semana
 procesada antes de la etapa no la tiene, y la tarjeta lo dice.
 
 El dashboard no recalcula nada; solo elige qué mostrar (`unit_causes`):
 
-- La tabla lista Confirmada, Apoyada, No descartable y Dato malo, de la más fuerte a la más débil.
+- La tabla lista Confirmada, Apoyada, Sin causa mecánica y Hallazgo en aceite, de la más fuerte a la más débil.
   Parcial, Descartada y Sin datos solo se cuentan bajo la tabla.
-- "No descartable" se lista solo si trae un hallazgo propio: telemetría o aceite distinto de "—" y de
-  "normal contra la flota". Sin eso es la advertencia fija de Capstone (no hay pesaje), que el
-  pipeline pone a todos los camiones y no dice nada de la unidad.
 - Sobre la tabla va una fila con los camiones de la semana que tienen alguna causa posible, teñidos
   por su veredicto más fuerte. Un clic abre la evidencia de ese camión.
 
 Al pinchar una fila, la tarjeta se gira y muestra la evidencia de esa causa
 (`src/data/operation_performance_evidence.py`). La evidencia también la publica OP-PE en gold, junto a
-los veredictos (`verificacion/evidencia.py`; spec §7 de `OP-PE/docs/verificacion_causas.md`). El
+los veredictos (`verificacion/evidencia.py`; columnas en el anexo A.6 de [causas_motor.md](causas_motor.md)). El
 dashboard no recalcula nada: dibuja las mismas series con que se decidió el veredicto.
 
 Se publica aparte, y no se calcula desde la telemetría que ya tiene el dashboard, por tres razones:
@@ -116,7 +115,7 @@ Se publica aparte, y no se calcula desde la telemetría que ya tiene el dashboar
 | Tabla (oro, por semana) | Grano | Lo que dibuja |
 |---|---|---|
 | `verificacion_senales` | unidad × hipótesis × señal | Título de cada fila: percentil y r con el IV. La mediana de la semana (`valor_unidad`) y el umbral que la decide (`umbral_pct`, `umbral_desvio`), con su `grupo` y `condicion` |
-| `evidencia_senales` | unidad × señal × día de la ventana | La serie diaria de la unidad (`valor`, `n`, `cuenta`), la banda `flota_p10`…`flota_p90` del resto de su flota (`flota_n` camiones), la referencia del payload (`referencia`) y el archivo de origen (`fuente`). El IV diario viaja como una señal más (`senal == "iv_rel_p50"`; `n` = subidas) |
+| `evidencia_senales` | unidad × señal × día de la ventana | La serie diaria de la unidad (`valor`, `n`, `cuenta`), la banda `flota_p10`…`flota_p90` del resto de su flota (`flota_n` camiones) y el archivo de origen (`fuente`). `referencia` viene siempre nula: era la línea del payload, que ya no se evalúa. El IV diario viaja como una señal más (`senal == "iv_rel_p50"`; `n` = subidas) |
 | `verificacion_aceite` | unidad × hipótesis × elemento | Percentil, mediana de la flota y límites que cuentan |
 | `evidencia_aceite` | unidad × elemento × muestra | Valor de cada muestra, el límite superado (`nivel_limite`, `valor_limite`, `sentido`) y si cuenta para la semana (`cuenta`: Condenatorio o Crítico, en el sentido de la causa, dentro de los 60 días) |
 | `escape` | unidad × cilindro | Termocuplas (ya existía) |
@@ -134,7 +133,8 @@ Cómo se dibuja:
 - Sobre la semana se dibujan:
   - la mediana semanal de la unidad;
   - el umbral del veredicto, en rojo discontinuo. Como deben cumplirse el percentil y el 3 %, el umbral es la línea más exigente: la menor si la anomalía es baja y la mayor si es alta.
-- Los días que no cuentan van con punto hueco (payload sin carga). En rojo, las lecturas de payload imposibles (bajo el 75 % de la flota).
+  - en las señales comparadas con su propia historia (`verificacion_senales.referencia = propia`, reglas `0.3-motor`): su nivel de los 3 meses previos (`valor_base`), punteado; el umbral es esa base ∓ el cambio mínimo, y el título dice "cambió / estable contra su propia historia" en vez de la posición en la flota.
+- Los días que no cuentan van con punto hueco (en el IV, los días con menos de 5 subidas).
 - La banda de la flota solo existe los días con al menos 3 camiones más.
 - En aceite:
   - las muestras que cuentan van en rojo y las fuera de límite que no cuentan, en ámbar;
@@ -148,9 +148,9 @@ Cómo se dibuja:
 
 Consistencia:
 
-- OP-PE la comprueba al generar. Las 10 semanas actuales (CDA S25–S29, Capstone S43–S47) cuadran:
-  - mediana semanal de la evidencia = `valor_unidad` en 2.451 de 2.451 valores;
-  - suma de `cuenta` = `n_fuera_limite` en 1.261 de 1.261.
+- OP-PE la comprueba al generar. Las 12 semanas actuales (CDA S25–S29, Capstone S43–S49; reglas `0.3-motor`, 16-12-2026) cuadran:
+  - mediana semanal de la evidencia = `valor_unidad` en 4.261 de 4.261 valores;
+  - suma de `cuenta` = `n_fuera_limite` en 2.578 de 2.578.
 - En el dashboard, `test_real_evidence_matches_the_verdict_and_draws` repite la primera comprobación con la data local y arma la vista de cada causa.
 
 ## Reglas que aplica el dashboard
@@ -201,8 +201,17 @@ Consistencia:
   señales que el cliente tiene: viajes, km en rampa (toda pasada), carga (payload medio por viaje en
   CDA; **`masa_aparente_t`** mediana de las subidas cargadas en Capstone, una estimación del pipeline
   desde potencia, pendiente y velocidad), horas de motor ≥ 90 %, carga de motor en subida y rpm (y
-  potencia en Capstone) ponderadas por tiempo, litros por km subido cargado y pendiente mediana de sus
-  rutas. *Índice de estrés* = promedio de cada valor / mediana de su flota. "Desempeño según la carga"
+  potencia en Capstone) ponderadas por tiempo, **carga de motor cargado** (`carga_motor_cargado`:
+  `carga_motor_pct_media` de las subidas cargadas, a fondo o no, ponderada por tiempo; en la 830-E5 de
+  Capstone "a fondo" se define con esa misma carga, por eso conviene leerla por flota), litros por km
+  subido cargado y pendiente mediana de sus rutas. *Índice de estrés* = promedio de cada valor / mediana
+  de su flota (sin `carga_motor_cargado`, que repite la carga de motor).
+- **Ventana de la tarjeta Flota** (`fleet_window`, `FLEET_WINDOW_WEEKS`): en Capstone el scatter y la
+  tabla leen **2 semanas** (la elegida y la anterior; las unidades de la elegida). Con las subidas
+  cargadas a fondo de ambas se recalculan IV e IV relativo (medianas), subidas, minutos perdidos (suma) y
+  la decisión con los cortes del pipeline (`decision_of`); los ids de viaje se hacen únicos por semana.
+  Los indicadores, el mapa, las rampas y la evidencia por unidad siguen siendo de la semana elegida, así
+  que la decisión de la tarjeta puede diferir de la de `camiones` de esa semana. CDA: 1 semana. "Desempeño según la carga"
   corta las subidas cargadas en 6 grupos de igual tamaño (cuantiles de la flota; una por valor si hay
   ≤ 6 valores distintos) y compara la mediana de la unidad (≥ 3 subidas en el grupo) con la de la flota.
 - **Semanas anteriores**: `camion_dia` de cada semana completa hasta la elegida. Línea de la unidad =

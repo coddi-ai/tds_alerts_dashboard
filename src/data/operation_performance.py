@@ -7,12 +7,15 @@ silver -> gold) and uploads it to S3; the S3 downloader mirrors it under
     data/operation-performance/<client>/silver/WeekNNYearYYYY/calidad.parquet  data quality
 
 The gold week also carries the pipeline's verification of causes (`verificacion.parquet`: one row per
-unit and hypothesis with its verdict; OP-PE docs/verificacion_causas.md). A week without it (processed
+unit and hypothesis with its verdict; documentation/operation_performance/causas_motor.md, a copy of OP-PE
+docs/causas_motor_evaluadas.md). A week without it (processed
 before the stage existed) shows the unit's evidence without its causes.
 
 A week folder is complete only when it holds ``manifest.json`` (the pipeline writes it last), so a
 week without one is never listed. The dashboard does not recompute the method: it reads, filters
-and aggregates the gold tables. The rules (decision thresholds, base population, main ramp) are the
+and aggregates the gold tables. One exception: the fleet card of a client with a window of more than
+one week (FLEET_WINDOW_WEEKS, Capstone) takes the medians and the decision over the loaded full-throttle
+climbs of the window (fleet_window), with the pipeline's own thresholds. The rules (decision thresholds, base population, main ramp) are the
 ones of the OP-PE specification, summarized in documentation/operation_performance/data_contracts.md.
 
 No Dash import: the rules are tested on their own (tests/test_operation_performance.py).
@@ -82,20 +85,23 @@ MIN_CLIMBS = 10             # fewer loaded full-throttle climbs in the week: Sin
 DECISION_TIER = {CONFORME: "bajo", SEGUIMIENTO: "atencion", REVISAR: "alto", SIN_DATOS: None}
 
 # --- Verification of causes (verificacion.veredicto), strongest first (its `orden`) --------------
+# Rules 0.3-motor: the engine causes (CDA 8: filter, turbo, aftercooler, injection, wear / blow-by,
+# temperature, oil pressure, coolant in the oil; Capstone 8: turbo, aftercooler, combustion, fuel restriction,
+# wear / blow-by, temperature, oil pressure, coolant in the oil) and, for a slow unit none of them explains,
+# "Sin causa mecánica" (hypothesis `sin_causa_mecanica`, no evidence of its own: it sums up the others).
+# Weeks processed with 0.2-motor keep their verdicts (refrigerante in the oil as Apoyada).
 CONFIRMADA = "Confirmada"           # telemetry and oil agree
 APOYADA = "Apoyada"                 # one source abnormal and it goes with the slow days
-NO_DESCARTABLE = "No descartable"   # no direct measure to rule it out (Capstone: overload, no weighing)
-DATO_MALO = "Dato malo"             # the finding is an impossible reading (a sensor, not the truck)
+SIN_CAUSA_MECANICA = "Sin causa mecánica"   # slow, and no engine cause with data explains it
+HALLAZGO_ACEITE = "Hallazgo en aceite"      # an oil limit breached that nothing ties to the slow days
 PARCIAL = "Parcial"                 # abnormal, but it does not go with the slow days
 DESCARTADA = "Descartada"
 SIN_VERIFICAR = "Sin datos"
-VERDICTS = (CONFIRMADA, APOYADA, NO_DESCARTABLE, DATO_MALO, PARCIAL, DESCARTADA, SIN_VERIFICAR)
-# The unit's possible causes: the verdicts its table lists. Parcial, Descartada and Sin datos are only
-# counted under it.
-POSSIBLE_VERDICTS = (CONFIRMADA, APOYADA, NO_DESCARTABLE, DATO_MALO)
-# "No descartable" with no finding of its own (the telemetry normal or missing) is the pipeline's
-# standing caveat for every Capstone truck (no weighing), not something the unit shows: not listed.
-NO_FINDING = ("", "—", "normal contra la flota")
+VERDICTS = (CONFIRMADA, APOYADA, SIN_CAUSA_MECANICA, HALLAZGO_ACEITE, PARCIAL, DESCARTADA, SIN_VERIFICAR)
+# The unit's possible causes: the verdicts its table lists. An oil finding does not explain the loss but is
+# listed (a risk for the engine, a work order). Parcial, Descartada and Sin datos are only counted under it.
+POSSIBLE_VERDICTS = (CONFIRMADA, APOYADA, SIN_CAUSA_MECANICA, HALLAZGO_ACEITE)
+NO_MECHANICAL_CAUSE = "sin_causa_mecanica"
 
 # Causes that do not point at the engine (CDA: road, traffic or load; Capstone: electric drive,
 # load or road). They are drawn neutral so the engine causes stand out.
@@ -257,6 +263,8 @@ class WeekData:
     escape: Optional[pd.DataFrame] = None
     calidad: Optional[pd.DataFrame] = None
     verificacion: Optional[pd.DataFrame] = None
+    # Weeks behind `camiones` and `pasadas` when they span more than the selected week (fleet_window).
+    window: Tuple[Week, ...] = ()
 
     @property
     def fleets(self) -> List[str]:
@@ -321,45 +329,84 @@ def filter_fleet(data: WeekData, fleet: Optional[str]) -> WeekData:
     )
 
 
+# --- The fleet card over a window of weeks ------------------------------------------------------
+# Weeks the fleet card (scatter and table) reads, by client; 1 = the selected week only. Capstone has
+# ~80 full-throttle climbs per truck and week (CDA ~120): with 2 weeks half as many trucks change their
+# decision from one window to the next (notebooks/flota_dispersion_variables.ipynb, section 8).
+FLEET_WINDOW_WEEKS = {"capstone": 2}
+
+
+def fleet_window_weeks(client: Optional[str]) -> int:
+    return FLEET_WINDOW_WEEKS.get(str(client or "").strip().lower(), 1)
+
+
+def fleet_window(data: Optional[WeekData], weeks: Optional[int] = None, root=None) -> Optional[WeekData]:
+    """The week (already restricted to a fleet) joined with the weeks before it, for the fleet card:
+    `pasadas` of every week of the window (trip ids made unique per week) and `camiones` rebuilt over
+    them, with the IV and relative IV medians of the loaded full-throttle climbs of the window, those
+    climbs, the minutes lost summed and the decision by the pipeline's thresholds (decision_of). Only
+    the units of the selected week. Without earlier complete weeks, the week itself."""
+    if data is None or data.camiones is None or data.pasadas is None:
+        return data
+    n = weeks or fleet_window_weeks(data.client)
+    earlier = [w for w in available_weeks(data.client, GOLD, root) if w < data.week][-(n - 1):] if n > 1 else []
+    if not earlier:
+        return data
+    units = set(data.camiones["unidad"])
+    columns = [c for c in PASADAS_COLUMNS if c in data.pasadas.columns]
+
+    def trips(frame: pd.DataFrame, week: Week) -> pd.DataFrame:
+        if "viaje" in frame.columns:
+            frame = frame.assign(viaje=frame["viaje"].where(frame["viaje"].isna(),
+                                                            week.folder + "-" + frame["viaje"].astype(str)))
+        return frame
+
+    passes, lost = [], [data.camiones[["unidad", "min_perdidos_flota"]]]
+    for week in earlier:
+        pasadas = load_table(data.client, week, "pasadas_eval", GOLD, PASADAS_COLUMNS, root)
+        camiones = load_table(data.client, week, "camiones", GOLD, ("unidad", "min_perdidos_flota"), root)
+        if pasadas is not None:
+            passes.append(trips(pasadas[pasadas["unidad"].isin(units)].reindex(columns=columns), week))
+        if camiones is not None:
+            lost.append(camiones[camiones["unidad"].isin(units)])
+    if not passes:
+        return data
+    pasadas = pd.concat([*passes, trips(data.pasadas[columns], data.week)], ignore_index=True)
+    climbs = base_climbs(pasadas)
+    perf = climbs.groupby("unidad").agg(iv_p50=("iv", "median"), iv_rel_p50=("iv_rel", "median"),
+                                        pasadas_capacidad=("iv", "size"))
+    camiones = data.camiones[["unidad", "flota"]].join(perf, on="unidad")
+    camiones["pasadas_capacidad"] = camiones["pasadas_capacidad"].fillna(0).astype(int)
+    total = pd.concat(lost, ignore_index=True)
+    camiones["min_perdidos_flota"] = camiones["unidad"].map(
+        pd.to_numeric(total["min_perdidos_flota"], errors="coerce").groupby(total["unidad"]).sum(min_count=1))
+    camiones["decision"] = [decision_of(iv, int(n_)) for iv, n_ in
+                            zip(camiones["iv_rel_p50"], camiones["pasadas_capacidad"])]
+    return replace(data, camiones=camiones.reset_index(drop=True), pasadas=pasadas,
+                   window=tuple(earlier) + (data.week,))
+
+
 # ------------------------------------------------------------------------------------------------
 # Verification of causes
 # ------------------------------------------------------------------------------------------------
 
-def _has_finding(texts: pd.Series) -> pd.Series:
-    """True where the pipeline's evidence text says something (not "—" nor "normal contra la flota")."""
-    return ~texts.astype(object).fillna("").astype(str).str.strip().isin(NO_FINDING).astype(bool)
-
-
 def unit_causes(verificacion: Optional[pd.DataFrame], unit: Optional[str]) -> pd.DataFrame:
-    """The unit's possible causes, strongest verdict first: Confirmada, Apoyada, No descartable (only
-    with a finding of its own: an abnormal value or an oil sample out of limits) and Dato malo."""
+    """The unit's possible causes, strongest verdict first: Confirmada, Apoyada, Sin causa mecánica and
+    Hallazgo en aceite."""
     if verificacion is None or verificacion.empty or not unit:
         return pd.DataFrame()
-    rows = verificacion[(verificacion["unidad"] == unit) & verificacion["veredicto"].isin(POSSIBLE_VERDICTS)]
-    standing = (rows["veredicto"] == NO_DESCARTABLE) & ~(_has_finding(rows["telemetria"]) | _has_finding(rows["aceite"]))
-    rows = rows[~standing].copy()
+    rows = verificacion[(verificacion["unidad"] == unit) & verificacion["veredicto"].isin(POSSIBLE_VERDICTS)].copy()
     rows["_orden"] = rows["veredicto"].map({v: i for i, v in enumerate(VERDICTS)})
     return rows.sort_values(["_orden", "causa"], kind="stable").drop(columns="_orden").reset_index(drop=True)
 
 
-def units_with_causes(verificacion: Optional[pd.DataFrame]) -> List[Tuple[str, str]]:
-    """(unit, strongest verdict) of every unit with a possible cause in the week: strongest first,
-    then in natural unit order."""
-    if verificacion is None or verificacion.empty:
-        return []
-    found = []
-    for unit in verificacion["unidad"].dropna().unique():
-        causes = unit_causes(verificacion, unit)
-        if not causes.empty:
-            found.append((str(unit), causes["veredicto"].iloc[0]))
-    return sorted(found, key=lambda item: (VERDICTS.index(item[1]), unit_sort_key(item[0])))
-
-
 def unit_checked(verificacion: Optional[pd.DataFrame], unit: Optional[str]) -> Dict[str, int]:
-    """How many hypotheses of the unit got each verdict ({} when the week was not verified)."""
+    """How many hypotheses of the unit got each verdict ({} when the week was not verified). "Sin causa
+    mecánica" is a conclusion over the others, not a hypothesis: not counted."""
     if verificacion is None or verificacion.empty or not unit:
         return {}
-    counts = verificacion.loc[verificacion["unidad"] == unit, "veredicto"].value_counts()
+    rows = verificacion[(verificacion["unidad"] == unit) & (verificacion["hipotesis"] != NO_MECHANICAL_CAUSE)]
+    counts = rows["veredicto"].value_counts()
     return {v: int(counts[v]) for v in VERDICTS if v in counts}
 
 
@@ -524,11 +571,14 @@ STRESS_METRICS = (
     "carga_t",          # load: measured payload per trip (CDA) or apparent mass (Capstone, estimated)
     "h_carga_alta",     # hours with the engine at >= HIGH_ENGINE_LOAD %
     "carga_motor",      # engine load on climbs, time-weighted (%)
+    "carga_motor_cargado",  # engine load on loaded climbs only (full throttle or not), time-weighted (%)
     "potencia_hp",      # engine power on loaded climbs, time-weighted (Capstone)
     "rpm",              # engine rpm on loaded climbs, time-weighted
     "combustible_l_km",  # fuel per km climbed loaded
     "pend_subida",      # median grade of its loaded climbs: how demanding the routes it was sent to are
 )
+# Shown and compared, but left out of the stress index: it repeats `carga_motor` (the same signal).
+NOT_IN_STRESS_INDEX = ("carga_motor_cargado",)
 PERFORMANCE_METRICS = ("iv_rel_p50", "iv_p50", "s_perdidos_viaje")
 # Pass-level variables the performance is binned by ("Desempeño según la carga").
 LOAD_VARIABLES = ("carga_t", "pend_pct", "carga_motor_pct_media", "rpm_media", "potencia_hp_media")
@@ -558,7 +608,8 @@ def _weighted(values: pd.Series, weights: pd.Series, by: pd.Series) -> pd.Series
 def unit_stress(pasadas: Optional[pd.DataFrame], camiones: Optional[pd.DataFrame]) -> pd.DataFrame:
     """How hard each truck of `camiones` was worked in the week (STRESS_METRICS present in the data),
     next to its performance (PERFORMANCE_METRICS), `flota` and `decision`, and `indice_estres`: the mean
-    of its stress figures each divided by its fleet's median (1 = worked like its fleet)."""
+    of its stress figures each divided by its fleet's median (1 = worked like its fleet; the figures of
+    NOT_IN_STRESS_INDEX are shown but not averaged in)."""
     if camiones is None or camiones.empty:
         return pd.DataFrame(columns=["unidad", "flota", "decision", "indice_estres"])
     table = camiones[["unidad", "flota", "decision", "iv_rel_p50", "iv_p50"]].copy().reset_index(drop=True)
@@ -575,6 +626,7 @@ def unit_stress(pasadas: Optional[pd.DataFrame], camiones: Optional[pd.DataFrame
         per_unit["carga_motor"] = _weighted(_number(pasadas, "carga_motor_pct_media").where(up), dur, unit)
         loaded = loaded_climbs(pasadas)
         lu, ldur = loaded["unidad"], _number(loaded, "dur_s")
+        per_unit["carga_motor_cargado"] = _weighted(_number(loaded, "carga_motor_pct_media"), ldur, lu)
         if "potencia_hp_media" in loaded:
             per_unit["potencia_hp"] = _weighted(_number(loaded, "potencia_hp_media"), ldur, lu)
         per_unit["rpm"] = _weighted(_number(loaded, "rpm_media"), ldur, lu)
@@ -592,7 +644,7 @@ def unit_stress(pasadas: Optional[pd.DataFrame], camiones: Optional[pd.DataFrame
         table = table.join(per_unit, on="unidad")
     present = [m for m in STRESS_METRICS if m in table.columns and table[m].notna().any()]
     ratios = []
-    for metric in present:
+    for metric in [m for m in present if m not in NOT_IN_STRESS_INDEX]:
         median = table.groupby("flota")[metric].transform("median")
         ratios.append(table[metric] / median.where(median > 0))
     table["indice_estres"] = pd.concat(ratios, axis=1).mean(axis=1) if ratios else np.nan
@@ -850,6 +902,25 @@ def unit_operation(pasadas: Optional[pd.DataFrame], camiones: Optional[pd.DataFr
     trips = pd.to_numeric(table["viajes"], errors="coerce")
     table["s_perdidos_viaje"] = 60 * table["unidad"].map(lost) / trips.where(trips > 0)
     return table[list(OPERATION_COLUMNS)].reset_index(drop=True)
+
+
+# --- Where a truck stands against its manufacturer curve (the fleet scatter's color) --------------
+# Same cuts as the decision, on the IV against the curve instead of the relative IV: the scatter's
+# vertical axis is that IV, so its color must say the same thing as its height.
+CURVE_OVER, CURVE_NEAR, CURVE_UNDER = "sobre", "cerca", "bajo"
+CURVE_BANDS = (CURVE_OVER, CURVE_NEAR, CURVE_UNDER, SIN_DATOS)
+CURVE_TIER = {CURVE_OVER: "bajo", CURVE_NEAR: "atencion", CURVE_UNDER: "alto", SIN_DATOS: None}
+
+
+def curve_band(iv: Optional[float]) -> str:
+    """Over the curve (IV >= 1,00), near it (0,97-1,00), under it (< 0,97), or no IV."""
+    if iv is None or pd.isna(iv):
+        return SIN_DATOS
+    if iv >= IV_REL_OK:
+        return CURVE_OVER
+    if iv >= IV_REL_REVIEW:
+        return CURVE_NEAR
+    return CURVE_UNDER
 
 
 def decision_of(iv_rel: Optional[float], climbs: int) -> str:

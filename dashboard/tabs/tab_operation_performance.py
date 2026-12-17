@@ -6,8 +6,9 @@ pit and which ones are reviewed, and why. Two views:
     Flota (the decision for the whole fleet)
         1. the week in figures that tie performance to the operation (minutes lost, engine hours at
            high load, IV per km climbed, km climbed loaded);
-        2. load against IV (payload, or the distance on ramps for clients without payload), one bubble
-           per unit, or the table of who goes to the bottom of the pit: unit, decision, load and
+        2. engine load on loaded climbs against IV (or the payload, or the distance on ramps), one
+           bubble per unit, or the table of who goes to the bottom of the pit; for a client with a
+           window of weeks (Capstone: 2) both read the window (op.fleet_window): unit, decision, load and
            relative IV pinned on the left, the other operation figures behind a "Más variables" button
            (the table scrolls both ways, like the oil monitor's "Estado por Componente y Máquina"). A
            click on a unit in either opens its evidence;
@@ -18,7 +19,8 @@ pit and which ones are reviewed, and why. Two views:
            selected ramp: power on the grade, speed or IV (chosen in a dropdown).
 
     Evidencia por unidad (why a unit got its decision)
-        the unit's card (decision, IVs, what it operated, probable cause, worst ramps), its weeks
+        the unit's card (decision, IVs, what it operated, probable cause, worst ramps), its possible
+        causes and its alerts of the week (each opens in Monitoreo > Alertas > Vista Detallada), its weeks
         (weekly value against the band of its fleet), then its climbs over the manufacturer curve
         next to the map of where along each ramp it is slower than the fleet.
 
@@ -103,12 +105,13 @@ def _tab(label: str, value: str, children) -> dcc.Tab:
 def _fleet_view(data: op.WeekData, unit: Optional[str], all_fleets: bool = True) -> list:
     # The week's figures, the fleet card (scatter or table, chosen in its selector) across the whole
     # width, then the map next to the ramp boxes. A unit clicked on the fleet card opens its evidence.
-    stress = op.unit_stress(data.pasadas, data.camiones)
+    window = op.fleet_window(data)
+    stress = op.unit_stress(window.pasadas, window.camiones)
     fleet = None if all_fleets or not data.fleets else data.fleets[0]
     baseline = op.kpi_baseline(data.client, data.week, fleet)
     children = [
         views.kpi_row(op.week_kpis(data.camiones, data.pasadas), data.measured_payload, baseline),
-        _fleet_card(data, stress),
+        _fleet_card(window, stress),
         dbc.Row([
             dbc.Col(_map_card(), xs=12, xl=6),
             dbc.Col(_ramp_card(data, unit), xs=12, xl=6),
@@ -122,16 +125,27 @@ def _fleet_view(data: op.WeekData, unit: Optional[str], all_fleets: bool = True)
 # Two ways to read the fleet: load against IV (scatter, the main one) and who goes to the bottom of the
 # pit (table).
 FLEET_VIEWS = ("dispersion", "tabla")
-# Horizontal axis of the scatter: the measured payload when the client weighs every cycle (CDA), and
-# always the distance on ramps (Capstone has no payload).
-SCATTER_X = ("carga_t", "km_rampa")
+# Horizontal axis of the scatter, the first one by default: the engine load on loaded climbs (both
+# clients), the measured payload when the client weighs every cycle (CDA) and the distance on ramps.
+SCATTER_X = ("carga_motor_cargado", "carga_t", "km_rampa")
 # The scatter's vertical axis is the IV against the manufacturer curve: how the truck performs against
 # what it should. (The relative IV, against the fleet, decides in the table.)
 SCATTER_Y = "iv_p50"
 
 
 def scatter_x_options(data: op.WeekData) -> list:
-    return [x for x in SCATTER_X if x != "carga_t" or data.measured_payload]
+    columns = set(data.pasadas.columns) if data.pasadas is not None else set()
+    return [x for x in SCATTER_X
+            if (x != "carga_t" or data.measured_payload)
+            and (x != "carga_motor_cargado" or "carga_motor_pct_media" in columns)]
+
+
+def window_caption(data: op.WeekData) -> Optional[str]:
+    """"Semanas 46 y 47": what the fleet card reads when it spans more than the selected week."""
+    if len(data.window) < 2:
+        return None
+    numbers = [str(w.number) for w in data.window]
+    return t("opp.fleet.window", weeks=", ".join(numbers[:-1]), last=numbers[-1])
 
 
 def fleet_table_columns(stress, measured_payload: bool = True) -> list:
@@ -187,9 +201,13 @@ def _fleet_card(data: op.WeekData, stress) -> dbc.Card:
         html.Div(views.fleet_table(stress, fixed, extra, data.measured_payload), id="opp-fleet-table",
                  className="opp-ftable", style=hidden),
     ])
+    caption = views.decision_counts(data.camiones)
+    note = window_caption(data)
+    if note:
+        caption = html.Div([caption, html.Small(note, className="opp-hint d-block mt-1")])
     return views.panel_card(
         t("opp.panel.heatmap.title"), t("opp.panel.fleet.question"), body, controls=controls,
-        caption=views.decision_counts(data.camiones), how_to_read=html.Span(id="opp-fleet-how"),
+        caption=caption, how_to_read=html.Span(id="opp-fleet-how"),
         icon="fa-table-cells", panel_id="opp-fleet-card",
     )
 
@@ -249,11 +267,13 @@ EVIDENCE_HEIGHT = 460       # the weeks and the curve share a row at this height
 
 def _unit_view(data: op.WeekData, unit: Optional[str]) -> list:
     # Top to bottom: the unit (its one selector, top left, and its figures); its possible causes; its
-    # weeks next to its climbs over the curve; then its ramps, most demanding first, next to the map of
+    # alerts of the week (Monitoreo > Alertas, each one opens there); its weeks next to its climbs over
+    # the curve; then its ramps, most demanding first, next to the map of
     # the unit on them.
     return [
         _focus_card(data, unit),
         _causes_card(data, unit),
+        _alerts_card(data, unit),
         dbc.Row([
             dbc.Col(_history_card(), xs=12, xl=6),
             dbc.Col(_curve_card(data), xs=12, xl=6),
@@ -291,6 +311,16 @@ def _causes_card(data: op.WeekData, unit: Optional[str]) -> dbc.Card:
         html.Div([dcc.Store(id="opp-cause-selected", storage_type="memory", data=None),
                   html.Div([front, back], id="opp-causes-flip", className="opp-flip")]),
         how_to_read=t("opp.panel.unit_causes.how"), icon="fa-stethoscope", panel_id="opp-unit-causes-card",
+    )
+
+
+def _alerts_card(data: op.WeekData, unit: Optional[str]) -> dbc.Card:
+    # Rendered with the page's unit; update_unit_alerts redraws it when the unit changes.
+    return views.panel_card(
+        t("opp.panel.unit_alerts.title"), t("opp.panel.unit_alerts.question"),
+        dcc.Loading(html.Div(views.unit_alerts(data.client, data.week, unit), id="opp-unit-alerts"),
+                    type="circle", delay_show=250),
+        how_to_read=t("opp.panel.unit_alerts.how"), icon="fa-triangle-exclamation", panel_id="opp-unit-alerts-card",
     )
 
 
