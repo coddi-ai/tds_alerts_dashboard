@@ -321,7 +321,7 @@ def test_ranking_columns_chips_and_removed_group_column():
     ranking = fleet_ranking(_report(rows), "__all__")
     headers = [_text(th) for th in _walk(ranking) if type(th).__name__ == "Th" and _props(th).get("scope") == "col"]
     assert headers == ["Puesto hist.", "Equipo", "Nivel actual", "Puntos", "Cambio semanal", "Principal aporte",
-                       "Promedio histórico", "Puntos nuevos / 100 h"]
+                       "Promedio acumulado semanal", "Puntos nuevos / 100 h"]
     text = _text(ranking)
     assert "#2" in text and "Top 5" in text and "58.0" in text and "Se mantuvo" in text
     assert "Tasa no disponible" in text and "Freno" in text and "18.9" in text
@@ -388,7 +388,13 @@ def test_condition_tiles_show_points_average_change_and_main_group():
     text = _text(summary)
     assert "Puntos de Riesgo" in text and "7.0" in text and "Seguimiento" in text
     assert "Condiciones abiertas · umbral crítico: 29 puntos" in text
-    assert "5.6" in text and "Promedio de puntos diarios · escala 0–65" in text
+    assert "5.6" in text and "Promedio acumulado semanal" in text
+    assert "Promedio de los puntos acumulados semanales, con la semana del corte · escala 0–40+" in text
+    assert "escala 0–65" not in text  # the tile is on the cumulative scale, not the daily one
+    gauge = next(node for node in _classes(summary, "eh-gauge") if "Promedio acumulado semanal" in str(_props(node)["aria-label"]))
+    assert _classes(gauge, "eh-gauge__track--plain") and not _classes(gauge, "eh-gauge__segment")  # neutral colour
+    assert _props(_classes(gauge, "eh-gauge__marker")[0])["style"]["left"] == "14.00%"  # 5.6 / 40
+    assert [_text(tick) for tick in _classes(gauge, "eh-gauge__ticks")[0].children] == ["0", "10", "28", "40+"]
     assert "Se mantuvo" in text and "Estable" in text and "2026-W47 → 2026-W48 · sin señal nueva o agravada" in text
     assert "Principal aporte" in text and "3 semanas con señales · última 2026-W48" in text
     assert "Última evidencia: 25 Nov 2026" in text
@@ -405,7 +411,8 @@ def test_highlights_list_recurring_groups_with_pending_points_instead_of_invente
     assert len(chips) == 2 and all(_text(chip).startswith("+n pts") for chip in chips)  # a ghost chip, never a number
     assert all("en desarrollo" in _text(chip) for chip in chips) and "está en desarrollo" in text
     assert "pendiente" not in text.lower()
-    assert "7.0 Puntos de Riesgo · nivel Seguimiento" in text
+    assert "Suma de aportes 1.0 puntos del promedio histórico diario" in text
+    assert "Suma de condiciones abiertas" not in text and "Puntos de Riesgo · nivel" not in text
     assert "#evidencia" in str([_props(node).get("href") for node in _walk(unit_summary(_unit_report(), "CT-226"))])
 
 
@@ -581,17 +588,27 @@ def test_recent_stops_and_evidence_tiles_report_published_records():
 def test_sources_pill_counts_available_sources_and_flags_the_missing_classification():
     report = _unit_report()
     limits = emin_ui.limitations_of(report)
-    pill = emin_ui.sources_pill(report["condition_model"]["source_dates"], limits, "2026-11-25")
+    dates = report["condition_model"]["source_dates"]
+    pill = emin_ui.sources_pill(report, dates, limits)  # a delivery with no published freshness: plain dates, no age
     text = _text(pill)
     assert "Fuentes de Datos" in text and "4/5" in text
     badge = next(node for node in _walk(pill) if "ds-badge" in str(_props(node).get("className")))
     assert "ds-badge--warn" in _props(badge)["className"]
     assert "Último registro: 09-11-2026" in text and "Mantenciones y detenciones" in text
-    complete = emin_ui.sources_pill(report["condition_model"]["source_dates"], [], "2026-11-25")
+    complete = emin_ui.sources_pill(report, dates, [])
     assert "5/5" in _text(complete) and "ds-badge--ok" in str([_props(n).get("className") for n in _walk(complete)])
-    old = emin_ui.data_source_rows({"alerts": "2026-10-09"}, [], date(2026, 11, 25))
-    assert old[0].status == "available" and old[0].reason == "Antiguo · hace 47 días"
-    assert old[1].status == "unavailable" and old[1].last_record == "Sin registro"
+    # The published freshness is used as is: the "Antigua" chip follows the producer's flag, no age is computed here.
+    published = {"alerts": {"last_record": "2026-10-09", "age_days": 47, "old": True},
+                 "events": {"last_record": "2026-11-25", "age_days": 0, "old": False},
+                 "oil": {"last_record": None, "age_days": None, "old": False}}
+    rows = {row.key: row for row in emin_ui.data_source_rows(published, [])}
+    assert rows["alerts"].status == "available" and rows["alerts"].flag == "Antigua" and rows["alerts"].days_since_update == 47
+    assert rows["alerts"].reason == "Antiguo · hace 47 días" and rows["alerts"].last_record == "09-10-2026"
+    assert rows["events"].flag is None and rows["events"].days_since_update == 0
+    assert rows["oil"].status == "unavailable" and rows["oil"].last_record == "Sin registro"  # null triple
+    assert rows["hourmeter"].status == "unavailable" and rows["hourmeter"].last_record == "Sin registro"  # not listed
+    shown = _text(emin_ui.sources_pill({"condition_model": {"source_freshness": {"sources": published}}}, None, []))
+    assert "Antigua" in shown and "Hace 47 días" in shown
 
 
 def test_notice_appears_only_when_the_cut_lacks_the_classification_and_differs_per_tab():

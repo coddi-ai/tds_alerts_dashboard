@@ -6,9 +6,11 @@ Like the exactly-once markers of the other scheduled e-mails (``state.py``) the 
 ``config.get_state_dir()`` (``logs/mailing``, a mounted volume), NOT under the data root, so the S3 -> EFS refresh that
 deletes local files S3 does not have cannot touch it, and every machine that shares the folder sees it.
 
-The record says what the requirement asks for (change 5.2): date, status, reference day, baseline day (Evolución),
-partition ``run``, ``evidence_as_of``, units critical, units without evidence and the time it was sent. A Problemas críticos record also keeps
-``snapshot``, what the mail showed per unit, which is the baseline of that week's Evolución mail. A mail is
+The record says what the requirement asks for: date, status, reference day (the cut), baseline day (Evolución), the
+package ``run``, its ``published_at``, ``evidence_as_of`` and ``source_freshness``, units critical, units without
+evidence and the time it was sent. A Problemas críticos record also keeps ``snapshot``, what the mail showed per unit
+(points, level, previous average), which is the baseline of that week's Evolución mail. The Monday availability probe
+(``fleet_probe``) is recorded here too: ``date``, ``expected_cut``, ``run``, ``cut_found``, ``published_at``, ``available``. A mail is
 recorded as ``ok`` only after the mail transport accepted it. The claim is made BEFORE sending (at most once): a process
 that dies mid-send leaves ``running`` and nothing re-sends it.
 
@@ -51,14 +53,15 @@ def claim(kind: str, client: str, send_date: date) -> bool:
     return True
 
 
-def finish(kind: str, client: str, send_date: date, status: str, **fields) -> None:
-    """Record the outcome and the data behind the mail. Best effort: the claim holds either way."""
+def finish(kind: str, client: str, send_date: date, status: str, null_fields: tuple = (), **fields) -> None:
+    """Record the outcome and the data behind the mail. Best effort: the claim holds either way. A ``None`` field is left
+    out, except those named in ``null_fields``, which are written as ``null`` (the availability probe: "no run" is data)."""
     path = _path(kind, client, send_date)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {"kind": kind, "client": config.normalize_client(client), "send_date": send_date.isoformat()}
-    data.update({key: value for key, value in fields.items() if value is not None})
+    data.update({key: value for key, value in fields.items() if value is not None or key in null_fields})
     data.update(status=status, finished_at=datetime.now(timezone.utc).isoformat())
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:

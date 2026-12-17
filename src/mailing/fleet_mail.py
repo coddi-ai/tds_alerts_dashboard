@@ -4,7 +4,8 @@ The two fleet-history e-mails of EMIN, built from :mod:`fleet_history` (data) an
     :func:`build_critical`    Monday "Problemas críticos": the critical units of the reference day
     :func:`build_evolution`   Thursday "Evolución": how the abnormal units moved between two days
 
-Pure: a day (or a comparison) in, subject + HTML out, no I/O besides rendering. Spanish whatever the machine's
+Pure: a day (or a comparison) in, subject + HTML out, no I/O besides rendering. The numbers are the cumulative-scale ones of
+the condition model (points, level and previous average per unit); nothing is reclassified here. Spanish whatever the machine's
 language (EMIN's), through the translation catalogs (``fleet_mail.*``). Every value from the data is escaped by the
 template's autoescape; the chart is HTML, not an image (see fleet_scatter_html).
 """
@@ -67,12 +68,6 @@ def _chip(level: Optional[str], text: Optional[str] = None) -> dict:
     return {"text": text or _level_name(level), "chip": {"bg": tone["bg"], "text": tone["text"], "border": tone["border"]}}
 
 
-def _evidence_chip(status: str) -> dict:
-    estimated = status == "estimated"
-    return {"text": t("fleet_mail.chip_estimated" if estimated else "fleet_mail.chip_observed"),
-            "chip": {"bg": "#e2e8f0" if estimated else "#f1f5f9", "text": "#334155", "border": "#cbd5e1"}}
-
-
 def _plain(text: str, bold: bool = False, nowrap: bool = False) -> dict:
     return {"text": text, "bold": bold, "nowrap": nowrap, "chip": None}
 
@@ -108,8 +103,13 @@ def _dot(color: str, text: str, hollow: bool = False) -> dict:
     return {"mark": "", "text": text, "style": style}
 
 
-def _footer(key: str, client_label: str) -> Markup:
-    text = str(escape(t(key, client=client_label, support=_SUPPORT_TOKEN)))
+def schedule_hour(kind: str) -> str:
+    """The hour an e-mail leaves, from the same constant the scheduler uses (``critical`` / ``evolution``)."""
+    return config.FLEET_HISTORY_SCHEDULES[kind]["time"]
+
+
+def _footer(key: str, client_label: str, kind: str) -> Markup:
+    text = str(escape(t(key, client=client_label, support=_SUPPORT_TOKEN, hour=schedule_hour(kind))))
     address = config.FLEET_HISTORY_SUPPORT_EMAIL
     link = f'<a href="mailto:{escape(address)}" style="color:#1d4ed8;text-decoration:underline;">{escape(address)}</a>'
     return Markup(text.replace(_SUPPORT_TOKEN, link))
@@ -117,6 +117,24 @@ def _footer(key: str, client_label: str) -> Markup:
 
 def _evidence_text(day: fh.FleetDay) -> Optional[str]:
     return fh.format_instant(day.evidence_as_of)
+
+
+def freshness_line(day: fh.FleetDay) -> Optional[str]:
+    """"{Fuente} al {dd-mm-aaaa}" for each source the run publishes, "· antigua" when the producer flags it old. The ages
+    and flags are the package's; nothing is computed. None when the run publishes no freshness."""
+    parts = []
+    for entry in fh.freshness_entries(day):
+        name = entry["source"]
+        label = t(f"emin_view.vigencia_{name}") if name in fh.FRESHNESS_ORDER else name.capitalize()
+        text = (t("emin_view.vigencia_item", source=label, day=fh.format_day(entry["last_record"])) if entry["last_record"]
+                else t("emin_view.vigencia_item_none", source=label))
+        parts.append(text + (t("emin_view.vigencia_old") if entry["old"] else ""))
+    return "; ".join(parts) or None
+
+
+def _partial_label(day: fh.FleetDay) -> Optional[str]:
+    """"Semana parcial" next to the Jornada date when the cut week is not complete (``cutoff.complete`` is false)."""
+    return t("emin_view.partial_week") if day.complete is False else None
 
 
 def _names(units: Sequence[str]) -> str:
@@ -197,8 +215,8 @@ def build_critical(client: str, day: fh.FleetDay, button_url: Optional[str] = No
                if count else t("fleet_mail.critical.alt_none", green=zones["green"], yellow=zones["yellow"], red=zones["red"]))
         legend = _zone_legend(limits) + [_dot(_tone("critical")["fill"], t("fleet_mail.critical.legend_critical")),
                                          _dot(chart.GREY, t("fleet_mail.critical.legend_others"))]
-        rows = [[[_plain(p.unit, bold=True, nowrap=True)], [_chip(p.level)], [_plain(_points(p.x))], [_plain(_points(p.y))],
-                 [_evidence_chip(p.status)]] for p in critical]
+        rows = [[[_plain(p.unit, bold=True, nowrap=True)], [_chip(p.level)], [_plain(_points(p.x))], [_plain(_points(p.y))]]
+                for p in critical]
         context = {
             "preview": t("fleet_mail.critical.preview", day=day_text),
             "header_label": t("fleet_mail.critical.header_label", client=label),
@@ -215,16 +233,20 @@ def build_critical(client: str, day: fh.FleetDay, button_url: Optional[str] = No
             "legend": legend,
             "caption": t("fleet_mail.critical.caption", green=_whole(limits.green_max), red=_whole(limits.red_min)),
             "table_title": t("fleet_mail.section_critical"),
-            "columns": [t(f"fleet_mail.critical.col_{c}") for c in ("unit", "level", "points", "average", "evidence")],
+            "columns": [t(f"fleet_mail.critical.col_{c}") for c in ("unit", "level", "points", "average")],
             "rows": rows,
             "empty_table": t("fleet_mail.critical.empty_table"),
             "button_url": button_url,
             "button_label": t("fleet_mail.button"),
-            "footer": _footer("fleet_mail.critical.footer", label),
+            "footer": _footer("fleet_mail.critical.footer", label, "critical"),
+            "partial": _partial_label(day),
+            "freshness": freshness_line(day),
+            "freshness_label": t("emin_view.vigencia_label"),
         }
     html = _render(subject, context)
     meta = {"report": "fleet_critical", "client": config.normalize_client(client), "day": day.day, "run": day.run,
-            "evidence_as_of": day.evidence_as_of, "critical": count, "without_evidence": missing}
+            "evidence_as_of": day.evidence_as_of, "published_at": day.published_at, "critical": count,
+            "without_evidence": missing}
     return ReportContent(subject=subject, html=html, meta=meta)
 
 
@@ -252,9 +274,13 @@ def build_evolution(client: str, comparison: fh.Comparison, button_url: Optional
         names = _names([c.unit for c in changes])
         alt = (t("fleet_mail.evolution.alt", green=zones["green"], yellow=zones["yellow"], red=zones["red"], names=names)
                if changes else t("fleet_mail.evolution.alt_none", green=zones["green"], yellow=zones["yellow"], red=zones["red"]))
-        legend = _zone_legend(limits) + [
-            _dot("#ffffff", t("fleet_mail.evolution.legend_before"), hollow=True),
-            {"mark": "→", "text": t("fleet_mail.evolution.legend_arrow"), "style": f"color:{chart.GRID_LINE};font-weight:bold;"},
+        previous = comparison.previous_position_available
+        if not previous:
+            notes.append(t("fleet_mail.evolution.no_previous_position"))
+        movement = ([_dot("#ffffff", t("fleet_mail.evolution.legend_before"), hollow=True),
+                     {"mark": "→", "text": t("fleet_mail.evolution.legend_arrow"), "style": f"color:{chart.GRID_LINE};font-weight:bold;"}]
+                    if previous else [])
+        legend = _zone_legend(limits) + movement + [
             {"mark": "", "text": t("fleet_mail.evolution.legend_after"), "style": "border:0;"},
             *[_dot(_tone(level)["fill"], _level_name(level)) for level in ("critical", "alert", "monitor")],
             _dot(chart.GREY, t("fleet_mail.evolution.legend_unchanged")),
@@ -285,7 +311,8 @@ def build_evolution(client: str, comparison: fh.Comparison, button_url: Optional
             "position_title": t("fleet_mail.section_position"),
             "chart": evolution_scatter(comparison, alt),
             "legend": legend,
-            "caption": t("fleet_mail.evolution.caption", baseline=baseline_text, reference=reference_text),
+            "caption": (t("fleet_mail.evolution.caption", baseline=baseline_text, reference=reference_text) if previous
+                        else t("fleet_mail.evolution.caption_no_previous", reference=reference_text)),
             "table_title": t("fleet_mail.section_changes"),
             "columns": [t("fleet_mail.evolution.col_unit"), short(baseline_text), short(reference_text),
                         t("fleet_mail.evolution.col_change")],
@@ -293,10 +320,13 @@ def build_evolution(client: str, comparison: fh.Comparison, button_url: Optional
             "empty_table": t("fleet_mail.evolution.empty_table"),
             "button_url": button_url,
             "button_label": t("fleet_mail.button"),
-            "footer": _footer("fleet_mail.evolution.footer", label),
+            "footer": _footer("fleet_mail.evolution.footer", label, "evolution"),
+            "partial": _partial_label(ref),
+            "freshness": freshness_line(ref),
+            "freshness_label": t("emin_view.vigencia_label"),
         }
     html = _render(subject, context)
     meta = {"report": "fleet_evolution", "client": config.normalize_client(client), "day": ref.day, "baseline_day": base.day,
-            "run": ref.run, "baseline_run": base.run, "evidence_as_of": ref.evidence_as_of, "critical": after,
+            "run": ref.run, "baseline_run": base.run, "evidence_as_of": ref.evidence_as_of, "published_at": ref.published_at, "critical": after,
             "without_evidence": missing, "changes": len(changes)}
     return ReportContent(subject=subject, html=html, meta=meta)

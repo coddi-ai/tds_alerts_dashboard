@@ -143,8 +143,11 @@ def high_severity_enabled(client: Optional[str]) -> bool:
 FLEET_HISTORY_CLIENTS: frozenset = frozenset({"emin"})
 
 # Fixed in code on purpose, like MAILING_SCHEDULES (America/Santiago): a test in tests/test_fleet_history_mail.py guards
-# these exact values. "critical" = Problemas críticos (Monday), "evolution" = Evolución (Thursday).
+# these exact values. "critical" = Problemas críticos (Monday), "evolution" = Evolución (Thursday), "probe" = the Monday
+# availability probe (sends nothing: records whether the run whose cut is Sunday is published). The footer of each e-mail
+# prints its hour from here.
 FLEET_HISTORY_SCHEDULES: Dict[str, dict] = {
+    "probe": {"weekday": "monday", "time": "08:00"},
     "critical": {"weekday": "monday", "time": "16:30"},
     "evolution": {"weekday": "thursday", "time": "18:00"},
 }

@@ -26,7 +26,7 @@ SOURCES = (("alert_points", "alerts"), ("event_points", "events"), ("oil_points"
 SOURCE_COLORS = {"alerts": "#0f4c81", "events": "#7a4fb5", "oil": "#1f7a70"}
 HEAT_COUNT_KEYS = ("alert", "event", "oil")
 HEAT_MAX_GROUPS = 12
-HEAT_BUCKETS = ((1, 1), (2, 2), (3, 4), (5, None))  # (low, high) record counts of the four tints
+HEAT_BUCKETS = ((1, 1), (2, 4), (5, 9), (10, None))  # (low, high) record counts of the four tints
 BAR_AXIS_STEP = 5
 
 
@@ -71,9 +71,8 @@ def _bar_tooltip(item: dict) -> str:
 
 
 def _axis_top(highest: float) -> int:
-    """The scale of the bars: the highest weekly mean, rounded up to a multiple of 5 (never below 10)."""
-    top = BAR_AXIS_STEP * -(-max(highest, 1) // BAR_AXIS_STEP)
-    return int(max(top, 10))
+    """The scale of the bars: the highest weekly total rounded up to a multiple of 5 (5 when every week is 0)."""
+    return int(BAR_AXIS_STEP * -(-max(highest, 1) // BAR_AXIS_STEP))
 
 
 def weekly_bars(view: dict, weeks: list[str]) -> Optional[html.Div]:
@@ -123,9 +122,8 @@ def _bucket(total: int) -> int:
     return 1
 
 
-def _heat_tooltip(week: str, counts: dict, marked: bool) -> str:
-    text = t("emin_view.heat_tooltip", week=week, total=_total(counts), alerts=counts.get("alert", 0),
-             events=counts.get("event", 0), oil=counts.get("oil", 0))
+def _heat_tooltip(week: str, group: str, counts: dict, marked: bool) -> str:
+    text = t("emin_view.heat_tooltip", week=week, group=group, total=_total(counts))
     return text + (" · " + t("emin_view.heat_intervention") if marked else "")
 
 
@@ -136,7 +134,7 @@ def _heat_row(label: str, by_week: dict, marked_weeks: set, index_of: dict, mute
             continue
         counts = by_week.get(week, {})
         total, marked = _total(counts), week in marked_weeks
-        tooltip = _heat_tooltip(week, counts, marked)
+        tooltip = _heat_tooltip(week, label, counts, marked)
         classes = "eh-heat" + (f" eh-heat--{_bucket(total)}" if total else " eh-heat--none")
         classes += " eh-heat--marked" if marked else ""
         active += 1 if total else 0
