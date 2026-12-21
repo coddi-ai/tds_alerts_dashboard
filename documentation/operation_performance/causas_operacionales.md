@@ -3,7 +3,8 @@
 > **Para qué es este documento.** El módulo Operación y rendimiento del dashboard (`tds_alerts_dashboard`, rama
 > `dev`, pestaña *Monitoreo > Operación y rendimiento*) ya decide quién se **revisa** y verifica las **causas
 > mecánicas del motor** (`causas_motor.md`, reglas `0.3-motor`). Cuando ninguna causa del motor explica la
-> pérdida, la unidad queda en **«Sin causa mecánica»** y el dashboard no dice dónde seguir buscando. Este
+> pérdida, la unidad queda en **«Sin causa mecánica»**, con una nota genérica («revisar dato, operación y tren de
+> potencia») y sin evaluar ninguna de esas tres cosas. Este
 > documento define ese paso: los **criterios operacionales** (camino, ruta, carga, conducción, detenciones), en
 > qué orden se evalúan, con qué umbrales, de qué datos salen y qué tablas debería publicar OP-PE para que el
 > dashboard solo los muestre, igual que con el motor.
@@ -40,19 +41,21 @@ flowchart TD
   RV --> M{"1 · Motor (verificación 0.3-motor)<br/>¿alguna causa Confirmada o Apoyada?"}
   M -- sí --> MM["Causa del motor → mantención<br/>(los criterios operacionales se muestran como contexto)"]
   M -- no --> SCM["Sin causa mecánica"]
-  SCM --> O["2 · Criterios operacionales de la unidad<br/>contra sus pares, en cada rampa"]
-  O --> O1["2.1 Carga (solo con payload medido)"]
-  O --> O2["2.2 Conducción"]
-  O --> O3["2.3 Tramos difíciles"]
+  SCM --> PT{"2 · Tren de potencia<br/>(reglas ya programadas en OP-PE, hoy excluidas)<br/>¿lento también vacío con potencia normal? ¿slip?"}
+  PT -- sí --> PR["Propulsión, freno o transmisión → mantención"]
+  PT -- no --> O["3 · Criterios operacionales de la unidad<br/>contra sus pares, en cada rampa"]
+  O --> O1["3.1 Carga (solo con payload medido y válido)"]
+  O --> O2["3.2 Conducción"]
+  O --> O3["3.3 Tramos difíciles"]
   O1 & O2 & O3 --> V{"¿Algún criterio Sí<br/>y que distinga al camión?"}
   V -- sí --> EX["Explica: causa operacional de la unidad"]
-  V -- no --> SC["Sin causa identificada<br/>(motor ni operación) → propulsión / terreno"]
-  EX & SC --> P["4 · Persistencia: ¿se repite en las semanas?<br/>confirmado / a confirmar"]
+  V -- no --> SC["Sin causa identificada<br/>(motor, tren de potencia ni operación) → terreno"]
+  EX & SC --> P["Persistencia: ¿se repite en las semanas?<br/>confirmado / a confirmar"]
 
-  subgraph R["3 · Contexto de camino (por rampa, no depende de la unidad)"]
-    R1["3.1 Ruta lenta para todos<br/>IV de la flota en la rampa < 0,95 vs curva"]
-    R2["3.2 Sector lento (cartera P08)<br/>tramo de 200 m lento para ≥ 3 camiones"]
-    R3["3.3 Peor que sus pares en ruta lenta"]
+  subgraph R["4 · Contexto de camino (por rampa, no depende de la unidad)"]
+    R1["4.1 Ruta lenta para todos<br/>IV de la flota en la rampa < 0,95 vs curva"]
+    R2["4.2 Sector lento (cartera P08)<br/>tramo de 200 m lento para ≥ 3 camiones"]
+    R3["4.3 Peor que sus pares en ruta lenta"]
   end
   RV -.-> R
   D["5 · Detenciones: productividad del ciclo<br/>(no baja el IV; va aparte)"]
@@ -61,9 +64,23 @@ flowchart TD
 
 Hay **tres preguntas distintas**, y el dashboard no debe mezclarlas:
 
-1. **¿La unidad va más lenta que sus pares?** Es la decisión que ya existe (IV relativo, sección 2 de `causas_motor.md`). Si va lenta, el motor y luego los **criterios de la unidad** (sección 3 de este documento) buscan por qué.
+1. **¿La unidad va más lenta que sus pares?** Es la decisión que ya existe (IV relativo, sección 1.1 de `causas_motor.md`). Si va lenta, se busca por qué en orden: primero el motor; luego el **tren de potencia** (sección 2.1 de este documento); por último los **criterios de la unidad** (sección 3).
 2. **¿La rampa es lenta para todos?** Es el **contexto de camino** (sección 4). El IV relativo ya descuenta la rampa: una rampa lenta baja el IV contra la curva de toda la flota, **no** el IV relativo de una unidad. Por eso el contexto de camino **no explica un «Revisar»**. Explica el IV de la flota contra la curva (el KPI «Índice de velocidad de la flota») y la cartera de inspección de caminos.
 3. **¿La unidad pierde tiempo detenida?** Es la **productividad del ciclo** (sección 5). Una pasada de OP-PE se corta cuando el camión se detiene, así que las detenciones **no bajan el IV**. Se muestran aparte.
+
+### 2.1 Tren de potencia (entre el motor y la operación)
+
+Si el motor no explica la pérdida, antes de mirar la operación conviene descartar el tren de potencia. OP-PE **ya tiene estas reglas programadas** en `verificacion/` (`catalogo.EXCLUIDAS`). Hoy no se evalúan porque la verificación se limitó a la mecánica del motor; sus reglas y tests siguen en el código, y volver a incluirlas es cambiar el catálogo.
+
+| Hipótesis (OP-PE) | Cliente | Regla programada | Lectura |
+|---|---|---|---|
+| `propulsion`: propulsión o freno, «lento también vacío» | Capstone | `v_rel_vacio`, la velocidad de las subidas **vacío** contra la mediana de su flota en la misma banda de pendiente de 2 % (entre 2 % y 14 %), **baja** (p ≤ 10 y ≥ 3 % bajo la flota), **con la potencia del motor normal** (`power_hp` sobre p10) | Si el camión va lento también sin carga y el motor entrega su potencia, no es la carga ni el motor: es la propulsión eléctrica, el freno o el chasis |
+| `transmision`: deslizamiento | CDA | `TrnSlip` y `LckupSlip` **altos** contra la flota; aceite de transmisión con `Hierro`, `Cobre` o `Índice PQ` altos | Tren de potencia mecánico |
+| `payload`: dato de payload erróneo | CDA | ≥ 2 días con p90 del payload cargado < 75 % de la flota (solo días con ≥ 20 t) → «Dato malo» | Calidad del dato. Si se marca, el criterio de carga (3.1) queda **Sin datos** |
+| `termocupla`: termocupla de escape | Capstone | Un cilindro a ≥ 100 °C de la flota → «Dato malo» | Calidad del dato. Evita que una termocupla mala deje `combustion` Apoyada |
+| `sobrecarga` (sin pesaje) | Capstone | `masa_aparente_t` alta → nunca se descarta: «No descartable» | Coincide con 3.1: en Capstone la carga no se puede evaluar |
+
+**Propuesta:** reincorporar `propulsion` y `transmision` como un paso del flujo (tren de potencia), y `payload` y `termocupla` como **controles de calidad del dato**, antes de los criterios operacionales. Si `propulsion` o `transmision` quedan **Confirmada** o **Apoyada**, la unidad va a mantención y los criterios operacionales se muestran solo como contexto.
 
 ---
 
@@ -79,7 +96,7 @@ La referencia de los pares es la **mediana de las medianas de cada par**: un par
 ### 3.1 Carga (sobrecarga)
 
 - **Qué mira.** Si la unidad sube más cargada que sus pares.
-- **Dato.** CDA: `pasadas_eval.payload_t_media`, el payload medido. Capstone: **no se evalúa**. La `masa_aparente_t` se estima desde la velocidad, igual que el IV: un camión lento «parece» más pesado y el criterio se probaría a sí mismo. Queda **Sin datos: falta payload medido**.
+- **Dato.** CDA: `pasadas_eval.payload_t_media`, el payload medido, siempre que el control `payload` de OP-PE no lo marque como «Dato malo» (2.1). Si lo marca, queda **Sin datos: payload con lecturas imposibles**. Capstone: **no se evalúa**. La `masa_aparente_t` se estima desde la velocidad, igual que el IV: un camión lento «parece» más pesado y el criterio se probaría a sí mismo. Queda **No descartable: falta pesaje**, el mismo veredicto que la hipótesis `sobrecarga` de OP-PE.
 - **Sí.** La mediana de carga de la unidad supera el **p75 de sus pares** **y** está **≥ 5 % sobre su mediana**. El margen corresponde a la precisión del pesaje a bordo, ±5 %.
 - **Constantes.** `CARGA_MARGEN = 0,05`.
 
@@ -145,10 +162,11 @@ Igual que «Sin causa mecánica» en el motor, se agrega una fila a la unidad en
 |---|---|---|
 | El motor explica (Confirmada o Apoyada) | (no se agrega) | Los criterios operacionales se muestran como contexto, debajo |
 | Algún criterio de la unidad es **Explica** | **Causa operacional** | «La pérdida se explica por <criterio> en <n> de <m> rampas» |
-| Ninguno explica | **Sin causa identificada** | «Ni el motor (<k> de 8 causas con datos) ni la operación (<j> de 3 criterios con datos) explican la pérdida. Revisar propulsión y validar en terreno.» Se nombran los criterios «Parcial» |
+| El tren de potencia explica (2.1) | **Tren de potencia** | «Va lento también vacío con el motor entregando su potencia: revisar propulsión y freno» (o deslizamiento de transmisión en CDA) |
+| Ninguno explica | **Sin causa identificada** | «Ni el motor (<k> de 8 causas con datos), ni el tren de potencia, ni la operación (<j> de 3 criterios con datos) explican la pérdida. Validar en terreno.» Se nombran los criterios «Parcial» |
 | Ningún criterio tuvo datos | **Sin datos** | Se indica qué falta, por ejemplo payload en Capstone o pares en la rampa |
 
-Orden en la tarjeta de la unidad: causas del motor Confirmada y Apoyada, Causa operacional, Sin causa mecánica / Sin causa identificada, Parcial (motor y operación), Hallazgo en aceite, Descartada, Sin datos.
+Orden en la tarjeta de la unidad: causas del motor Confirmada y Apoyada, Tren de potencia, Causa operacional, Sin causa mecánica / Sin causa identificada, Dato malo, No descartable, Parcial (motor y operación), Hallazgo en aceite, Descartada, Sin datos. Los veredictos «Dato malo» y «No descartable» ya existen en `catalogo.VEREDICTOS` de OP-PE.
 
 ---
 
@@ -202,8 +220,25 @@ Se calcula por **rampa y semana**, con los camiones de un mismo modelo. Se muest
 | 2 | Paso del motor | `verificacion.parquet`, reglas `0.3-motor` | `pasadas_eval.causa` (la causa probable antigua) | Usar `verificacion`. La causa probable ya no está en la página |
 | 3 | Rampas entre semanas | `rampa_id` estable (grilla de 100 m de inicio y fin) | Rutas reconocidas por sectores en común, porque antes los nombres cambiaban cada semana | Usar el `rampa_id` estable de OP-PE |
 | 4 | Ventana de comparación | 1 semana (Capstone: 2 semanas en la tarjeta Flota) | Semanas comparables con la misma ventana horaria. Capstone W43 (24 h) y W49 (1 día), y CDA W29 quedan fuera | Los criterios de la unidad, por semana. La tasa base y la persistencia, sobre semanas comparables |
-| 5 | Carga en Capstone | `masa_aparente_t` en la tabla de estrés | No evaluable (circular con el IV) | Mantener «Sin datos» en el criterio de carga. La masa aparente puede seguir en la tabla de estrés como estimación |
+| 5 | Carga en Capstone | `masa_aparente_t` en la tabla de estrés | No evaluable (circular con el IV) | «No descartable» en el criterio de carga, como la hipótesis `sobrecarga` de OP-PE. La masa aparente puede seguir en la tabla de estrés como estimación |
 | 6 | Persistencia | Decisión semanal | Vista por camión en todas las semanas: «confirmado» si queda en revisar en el total y en las dos mitades del período | Mostrar el estado de persistencia en la ficha (sección 7, `operacion_periodo`) |
+| 7 | Hipótesis fuera del motor | Programadas en `catalogo.EXCLUIDAS` y no evaluadas: transmisión, payload erróneo, sobrecarga, propulsión y termocupla | Sin equivalente (la carga se evalúa con el payload) | Reincorporarlas como tren de potencia y controles del dato (2.1) |
+
+### 6.1 Verificación contra la última versión de `roro_performativo` (21-12-2026)
+
+Se revisó la copia descargada de la rama y se comparó con la versión anterior (`ed659a5`). Los cambios son la etapa `verificacion/`, sus tests, su documentación y su paso en el pipeline y el respaldo.
+
+**Coincide con este documento:**
+- Las reglas de decisión no cambiaron (`oro/comun.py`): Fondo de mina (Conforme) ≥ 1,00, Seguimiento 0,97–1,00, Revisar < 0,97, con ≥ 10 subidas a fondo. El IV relativo es contra la mediana de la flota en la misma rampa, o contra toda la flota si la rampa tiene menos de 10 subidas o menos de 3 camiones.
+- «Sin causa mecánica» se agrega con la decisión «Revisar» o, sin decisión, con IV relativo < 0,97 (`reglas.con_perdida`). Su nota ya remite a «dato (payload, pendiente), operación (carga, camino, operador) y tren de potencia o propulsión», que es justo lo que ordena este documento.
+- Las reglas son `0.3-motor`, la misma versión de las 12 semanas de oro con que se contaron los casos de la sección 1.
+- La copia `causas_motor.md` del dashboard es idéntica al original `docs/causas_motor_evaluadas.md`, desde la sección 1 hasta el anexo.
+
+**Para corregir en OP-PE:**
+- El `README.md` describe la verificación con las hipótesis excluidas (transmisión, sobrecarga, propulsión, datos malos) como si se evaluaran. Contradice `docs/causas_motor_evaluadas.md` y `catalogo.EXCLUIDAS`.
+- `verificacion/catalogo.py` remite al «catálogo completo de causas» en `documentation/operation_performance/causas_perdida_rendimiento.md` del dashboard, pero ese archivo no existe en ninguna rama del dashboard.
+- `PLAN.md` dice que la verificación se procesó para CDA W25–W29 y Capstone W43–W47. El contrato del dashboard y la data local tienen 12 semanas (Capstone W43–W49).
+- En producción la etapa se omite sin fallar, porque la lectura de telemetría y aceite desde S3 no está implementada (`PLAN.md`, punto 19). Lo mismo valdría para la etapa operacional si leyera `senales` desde fuera del pipeline.
 
 ---
 
@@ -220,6 +255,8 @@ El dashboard **no recalcula el método**: lee las tablas de oro. Para los criter
 | `detenciones_unidad.parquet` | unidad | `pct_detenido`, `horas_detenido`, `horas_carga`, `horas_descarga`, `horas_espera`, `horas_otra`, `marcado` | Presupuesto de tiempo y la marca de detenciones en la ficha |
 | `operacion_periodo.parquet` | unidad (todas las semanas comparables) | `dif_contraida`, `semanas_bajo`, `semanas`, `estado` (confirmado, a confirmar) | Persistencia en la ficha |
 | `operacion_fuentes.json` | semana | versión de reglas, constantes, semanas comparables, archivos leídos | Trazabilidad (no se muestra) |
+
+Las hipótesis del tren de potencia y los controles del dato (2.1) no necesitan tablas nuevas: al reincorporarlas, siguen escribiéndose en `verificacion.parquet` como hoy el motor.
 
 Todas se calculan con lo que OP-PE ya tiene: oro `pasadas_eval`, plata `tramos`, `senales` y `pasadas`, y `verificacion`. La tasa base (3.5) y la persistencia (`operacion_periodo`) usan **todas** las semanas comparables. Se recalculan con cada semana nueva, como hoy la tendencia.
 
@@ -239,7 +276,8 @@ Todas se calculan con lo que OP-PE ya tiene: oro `pasadas_eval`, plata `tramos`,
 
 - [ ] ¿La entrada al flujo es la decisión de OP-PE (IV relativo < 0,97) y el 0,95 contra la curva solo marca rutas lentas? (6.1)
 - [ ] ¿El 50 % de las subidas para pasar de la rampa a la unidad es razonable? (3.4)
-- [ ] ¿Se acepta que la carga en Capstone quede «Sin datos» hasta tener payload medido? (3.1)
+- [ ] ¿Se acepta que la carga en Capstone quede «No descartable» hasta tener payload medido? (3.1)
+- [ ] ¿Se reincorporan `propulsion` y `transmision` de OP-PE como paso de tren de potencia, y `payload` y `termocupla` como controles del dato? (2.1)
 - [ ] ¿Tramo duro = pendiente ≥ 10 % o curva ≥ 15°? (3.3)
 - [ ] ¿Sector lento = < 80 % de la referencia con ≥ 3 camiones lentos? (4.2)
 - [ ] ¿Detención = ≥ 30 s a ≤ 2 km/h, y la espera como candidata a cola sin despacho? (5)
@@ -264,4 +302,4 @@ Todas se calculan con lo que OP-PE ya tiene: oro `pasadas_eval`, plata `tramos`,
 | Persistencia | `dif_contraida ≤ −0,03` y ≥ 2 semanas bajo; confirmado = también en las dos mitades | `diagnostico_iv.py` (`truck_view`, `truck_view_checked`) |
 | Motor | reglas `0.3-motor` | OP-PE `verificacion/` (`causas_motor.md`) |
 
-Datos de este documento: OP-PE rama `roro_performativo` en `ed659a5`, la última copia local; el repositorio no se pudo actualizar porque es privado para la credencial local. Dashboard en `dev` `8d59c57`. GPS Analytics en `main` `4106c67`.
+Datos de este documento: OP-PE rama `roro_performativo`, copia descargada el 21-12-2026 (sección 6.1); dashboard en `dev` `8d59c57`; GPS Analytics en `main` `4106c67`.
