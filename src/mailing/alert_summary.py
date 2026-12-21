@@ -168,6 +168,7 @@ def load_period_data(client: str, start: date, end: date) -> PeriodLoad:
             is_multi=str(row.get("Trigger_type", "")).strip() == "Mixto",
             diagnosis=_text(row.get("diagnosis_display")),
             system_key=_text(row.get("sistema")),
+            alert_id=_text(row.get("FusionID")) or _text(row.get("alert_id")),
         ))
     return PeriodLoad(records, loaded, in_window)
 
@@ -376,6 +377,8 @@ def build_alert_summary(request: ReportRequest) -> ReportContent:
         "alerts_loaded": loaded.loaded,
         "alerts_in_window": loaded.in_window,
         "alerts_after_filters": len(records),
+        # Which units and alerts the e-mail carried: the follow-up log (alert_followup_store.record_delivery).
+        "followup_items": followup_items(records),
     }
     content = replace(content, meta=meta)
     logger.info("mailing: alert summary built (client=%s meta=%s)", request.client, meta)
@@ -388,6 +391,16 @@ def build_alert_summary(request: ReportRequest) -> ReportContent:
             request.client, period.start, period.end, loaded.loaded, loaded.in_window, _newest_alert(request.client),
         )
     return content
+
+
+def followup_items(records: List[stats.AlertRecord]) -> List[dict]:
+    """``[{"unit": "CA-81", "alert_ids": ["F-1", ...]}]``: the units and alert ids an e-mail carried (ids only, no addresses)."""
+    by_unit: dict = {}
+    for record in records:
+        ids = by_unit.setdefault(record.unit, [])
+        if record.alert_id and record.alert_id not in ids:
+            ids.append(record.alert_id)
+    return [{"unit": unit, "alert_ids": ids} for unit, ids in by_unit.items()]
 
 
 def _newest_alert(client: str) -> str:

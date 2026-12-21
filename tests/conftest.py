@@ -32,6 +32,36 @@ def _page_view_capture_off(monkeypatch):
     monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", "0")
 
 
+@pytest.fixture(autouse=True)
+def _no_real_s3_client_for_the_followup(monkeypatch):
+    """No test may build a real boto3 client for the follow-up (it would put test events into a real bucket with the
+    developer's credentials). A test that needs S3 passes a stub; one that needs "the real client fails" patches it itself."""
+    from src.data import alert_followup_s3, alert_followup_store
+
+    def refuse(region="us-east-1"):
+        raise AssertionError("a test tried to create a REAL S3 client for the alert follow-up: pass a stub client")
+
+    monkeypatch.setattr(alert_followup_s3, "default_client", refuse)
+    monkeypatch.setattr(alert_followup_store, "_default_s3_client", refuse)
+
+
+@pytest.fixture(autouse=True)
+def _followup_store_off_the_real_data(request, tmp_path_factory, monkeypatch):
+    """The mail services log their sends in the follow-up store (``src/data/alert_followup_store.py``). A test of
+    a mail must never write those records into the developer's real ``data/alert_followup`` folder (they would
+    show up as sent e-mails in the view), so every test but the ones of the follow-up itself - which build their
+    own world - writes them to a throw-away folder."""
+    if request.module.__name__.rsplit(".", 1)[-1].startswith("test_alert_followup"):
+        yield
+        return
+    from src.data import alert_followup_store
+
+    root = tmp_path_factory.mktemp("alert_followup_off")
+    monkeypatch.setattr(alert_followup_store, "client_root", lambda client: root / alert_followup_store.normalize_client(client))
+    yield
+    alert_followup_store.reset_memory()
+
+
 @pytest.fixture
 def unit_filter_config(tmp_path):
     """Write a unit-filter config for the test and return a callable that (re)writes it.

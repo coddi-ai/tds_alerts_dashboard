@@ -133,6 +133,7 @@ def test_the_caches_of_derived_data_are_the_known_ones():
         "dashboard/callbacks/alerts_callbacks.py",
         "dashboard/components/fleet_overview.py",
         "dashboard/tabs/tab_predictive_overview.py",
+        "src/data/alert_followup_model.py",
         "src/data/fleet_status.py",
         "src/data/maintenance_repository.py",
         "src/data/predictive_v2.py",

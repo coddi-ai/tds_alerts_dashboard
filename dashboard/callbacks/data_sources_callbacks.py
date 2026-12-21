@@ -21,6 +21,7 @@ HEADER_SLOTS = {
     "agents-troubleshooting": "troubleshooting-source-status",
     "reporting-main": "reporting-source-status",
     "reporting-informe-falla": "informe-source-status",
+    "monitoring-alert-followup": "fu-source-status",
     "integration-validacion-avisos": "erp-validacion-source-status",
     "integration-seguimiento-avisos": "erp-seguimiento-source-status",
     "admin-mailing": "mailing-source-status",

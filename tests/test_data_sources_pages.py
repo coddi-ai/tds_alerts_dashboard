@@ -24,7 +24,7 @@ from src.data.source_freshness import today_local
 NEW_PAGES = (
     "monitoring-mantenciones", "agents-campbell-ai", "agents-troubleshooting", "reporting-main",
     "reporting-informe-falla", "integration-validacion-avisos", "integration-seguimiento-avisos",
-    "admin-user-registry", "admin-mailing",
+    "admin-user-registry", "admin-mailing", "monitoring-alert-followup",
 )
 
 
@@ -160,7 +160,7 @@ def test_every_listed_source_has_a_date_field_or_is_documented_without_one():
 def test_every_header_slot_is_in_its_pages_layout():
     from dashboard.campbell_ai.layout import create_campbell_ai_layout
     from dashboard.tabs import (
-        tab_integration_seguimiento_avisos, tab_integration_validacion_avisos, tab_mailing,
+        tab_alert_followup, tab_integration_seguimiento_avisos, tab_integration_validacion_avisos, tab_mailing,
     )
 
     layouts = {
@@ -168,6 +168,7 @@ def test_every_header_slot_is_in_its_pages_layout():
         "integration-validacion-avisos": tab_integration_validacion_avisos.create_layout(),
         "integration-seguimiento-avisos": tab_integration_seguimiento_avisos.create_layout(),
         "admin-mailing": tab_mailing.create_layout(),
+        "monitoring-alert-followup": tab_alert_followup.create_layout(),
     }
     for service, layout in layouts.items():
         assert data_sources_callbacks.HEADER_SLOTS[service] in _ids(layout), service

@@ -26,6 +26,9 @@ from fnmatch import fnmatchcase
 from typing import Optional
 
 SERVICE_DATA_SOURCES: dict[str, tuple[str, ...]] = {
+    # Seguimiento de alertas builds its items from the alerts (and, per client, the fleet history / predictive model);
+    # only the alert table is a catalogued source today, so that is the one the chip reports.
+    "monitoring-alert-followup": ("alerts_consolidated",),
     "monitoring-alerts": (
         "alerts_consolidated", "telemetry_alert_detail", "oil_classified", "oil_limits_four", "maintenance_weekly",
     ),

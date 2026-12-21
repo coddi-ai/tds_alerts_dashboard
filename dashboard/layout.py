@@ -40,6 +40,8 @@ PREDICTIVE_NAV_COMPONENTS = ("motor", "transmision")
 
 
 ERP_VALIDATION_NAV_ID = "integration-validacion-avisos"
+FOLLOWUP_NAV_ID = "monitoring-alert-followup"
+FOLLOWUP_PENDING_BADGE_ID = "followup-nav-pending-badge"
 ERP_PENDING_BADGE_ID = "erp-nav-pending-badge"
 ERP_NAV_REFRESH_STORE_ID = "erp-nav-refresh-store"
 
@@ -53,6 +55,21 @@ def _erp_pending_count(client: Optional[str]) -> Optional[int]:
         return len(erp_warning_store.read_visible(client, "pending"))
     except Exception:  # unreadable parquet, unknown client folder...
         return None
+
+
+def _followup_pending_count(client: Optional[str]) -> Optional[int]:
+    """Units with at least one unanswered follow-up item, as the logged-in viewer sees them (the badge of
+    Seguimiento de alertas); None (no badge) at zero or when the log can't be read - a nav link must never
+    fail to render."""
+    if not client:
+        return None
+    try:
+        from src.data import alert_followup_model
+
+        count = alert_followup_model.pending_units(alert_followup_model.get_review(client).rows)
+    except Exception:  # noqa: BLE001 - an unreadable log hides the badge, never the link
+        return None
+    return count or None
 
 
 def _campbell_ai_enabled() -> bool:
@@ -486,6 +503,9 @@ def build_navigation_items(selected_client: str, user_data: dict) -> list:
                 'icon': nav_icon(service_id),
                 # Only Validación de Avisos carries a count (its pending warnings).
                 **({'badge': _erp_pending_count(selected_client)} if service_id == ERP_VALIDATION_NAV_ID else {}),
+                **({'badge': _followup_pending_count(selected_client), 'badge_id': FOLLOWUP_PENDING_BADGE_ID,
+                    'badge_label': "nav.followup_pending_badge_label"}
+                   if service_id == FOLLOWUP_NAV_ID else {}),
             }
             for service_id in section_def['services']
             if _enabled(service_id)
@@ -570,7 +590,7 @@ def build_menu_items(navigation_items: list, active_nav_id: Optional[str] = None
                     [
                         html.I(className=f"{subsection['icon']} nav-link-icon"),
                         html.Span(subsection['label'], className="nav-link-label"),
-                        *([html.Span(nav_badge_children(badge), id=ERP_PENDING_BADGE_ID, className="nav-link-badge")] if badge is not None else []),
+                        *([html.Span(nav_badge_children(badge, subsection.get('badge_label', "nav.erp_pending_badge_label")), id=subsection.get('badge_id', ERP_PENDING_BADGE_ID), className="nav-link-badge")] if badge is not None else []),
                     ],
                     href=dash.get_relative_path(_nav_path(subsection['id'])),
                     active=is_active,

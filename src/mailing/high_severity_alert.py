@@ -352,6 +352,18 @@ def mailable(client: str, rows: pd.DataFrame) -> pd.DataFrame:
     return rows[keep]
 
 
+def _record_followup(client: str, alert: HighSeverityAlert) -> None:
+    """Log that this alert went out by e-mail, for "Seguimiento de alertas" (never fails or delays the e-mail)."""
+    try:
+        from src.data import alert_followup_store
+
+        alert_followup_store.record_delivery(
+            client, kind="scheduled", report="high_severity", items=[{"unit": alert.unit, "alert_ids": [alert.fusion_id]}],
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("high-severity alerts: could not log the delivery for the alert follow-up (client=%s)", client)
+
+
 def _send_pending(client: str, pending: pd.DataFrame, result: CheckResult, send: Callable) -> None:
     """One e-mail per pending alert. A failure on one alert never stops the others."""
     from dashboard.components.alerts_report import prepare_alert_rows
@@ -399,6 +411,7 @@ def _send_pending(client: str, pending: pd.DataFrame, result: CheckResult, send:
             # The message went out; the entry stays `sending`, which still keeps it from being mailed again.
             logger.error("high-severity alerts: SENT but not recorded (client=%s FusionID=%s): %s", client, fusion_id, exc)
         result.sent += 1
+        _record_followup(client, alert)
         logger.info(
             "high-severity alerts: sent (client=%s FusionID=%s unit=%s subject=%r recipients=%s)",
             client, fusion_id, alert.unit, content.subject, emails,

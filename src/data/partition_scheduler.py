@@ -291,6 +291,8 @@ def _run_subprocess(command: Sequence[str], timeout_seconds: float) -> int:
     """Run the script, stream its log lines into the app log, return its exit status."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     label = "fleet status" if str(FLEET_SCRIPT_PATH) in command else "partitioner"
+    if any(Path(str(part)).name == "build_alert_followup.py" for part in command):
+        label = "alert follow-up"
     process = subprocess.Popen(
         list(command), cwd=str(REPOSITORY_ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
@@ -408,8 +410,14 @@ class PartitionScheduler:
         poll_seconds: float = POLL_SECONDS,
         runner: Optional[Callable[[str, date], str]] = None,
         clock: Optional[Callable[[], datetime]] = None,
+        followup: bool = False,
+        followup_runner: Optional[Callable[[str, date], str]] = None,
     ):
+        """``followup`` also schedules the hourly alert follow-up refresh (``alert_followup_job``: 08:15 - 17:15 on working
+        days): opt-in, so a scheduler built for the partition jobs alone (tests, tools) behaves exactly as before."""
         self.poll_seconds = poll_seconds
+        self._followup = followup
+        self._followup_runner = followup_runner
         self._runner = runner or (lambda job, day: run_job(job, day))
         self._clock = clock or now_local
         self._stop = threading.Event()
@@ -421,7 +429,10 @@ class PartitionScheduler:
         """Start every job due at ``now`` in its own thread. Returns the ``(job, date)`` started."""
         now = now or self._clock()
         started = []
-        for job, day in due_job_dates(now):
+        due = list(due_job_dates(now))
+        if self._followup:
+            due += self._followup_due(now)
+        for job, day in due:
             if (job, day) in self._handled:
                 continue
             self._handled.add((job, day))
@@ -433,8 +444,23 @@ class PartitionScheduler:
         self._handled = {(j, d) for (j, d) in self._handled if (now.date() - d).days <= 2}
         return started
 
+    @staticmethod
+    def _followup_due(now: datetime) -> list:
+        try:
+            from src.data import alert_followup_job as followup_job
+
+            return followup_job.due_jobs(now) if followup_job.enabled() else []
+        except Exception:  # noqa: BLE001 - a follow-up problem must never stop the partition jobs
+            logger.exception("partitioner: the alert follow-up schedule could not be evaluated")
+            return []
+
     def _run_one(self, job: str, day: date) -> None:
         try:
+            from src.data import alert_followup_job as followup_job
+
+            if followup_job.is_followup_job(job):
+                (self._followup_runner or followup_job.run_job)(job, day)
+                return
             self._runner(job, day)
         except Exception:  # noqa: BLE001
             logger.exception("partitioner: scheduled run crashed (job=%s date=%s)", job, day)
@@ -481,7 +507,7 @@ def start_partition_scheduler() -> Optional[PartitionScheduler]:
         if reason is not None:
             logger.info("partitioner scheduler not started: %s", reason)
             return None
-        _SCHEDULER = PartitionScheduler().start()
+        _SCHEDULER = PartitionScheduler(followup=True).start()
         return _SCHEDULER
 
 

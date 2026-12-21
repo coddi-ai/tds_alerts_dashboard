@@ -196,6 +196,26 @@ def _manual_lock(client: str) -> threading.Lock:
         return _manual_locks.setdefault(client, threading.Lock())
 
 
+def _record_followup(client: str, trigger: str, content: Optional[report.ReportContent]) -> None:
+    """Log what an e-mail that just went out carried, for "Seguimiento de alertas" (spec §3.3).
+
+    Called only after a successful send. Whatever goes wrong here is logged and swallowed: it must never fail,
+    retry or delay the e-mail."""
+    try:
+        meta = content.meta if content else None
+        items = (meta or {}).get("followup_items")
+        if not items:
+            return
+        from src.data import alert_followup_store
+
+        alert_followup_store.record_delivery(
+            client, kind="manual" if trigger == TRIGGER_MANUAL else "scheduled", items=items,
+            period={"start": meta.get("period_start"), "end": meta.get("period_end")},
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("mailing: could not log the delivery for the alert follow-up (client=%s)", client)
+
+
 def _result(status: str, subject: str, emails: Sequence[str], reason: Optional[str]) -> dict:
     ok = status == "sent"
     count = len(emails)
@@ -276,6 +296,7 @@ def send_manual(
         )
         if outcome.ok:
             _manual_last_success[key] = time.monotonic()
+            _record_followup(key, TRIGGER_MANUAL, content)
             return _result("sent", content.subject, final, None)
         return _result("failed", content.subject, final, outcome.reason)
     finally:
@@ -485,6 +506,7 @@ def run_scheduled(
         )
         if outcome.ok:
             state.finish(key, scheduled_date, "sent")
+            _record_followup(key, TRIGGER_SCHEDULED, content)
             return "sent"
         last_reason = outcome.reason or last_reason
         if attempt < attempts:
@@ -551,6 +573,7 @@ def send_erratum(client: str, send_date: date) -> str:
     _log_attempt(key, TRIGGER_ERRATUM, None, subject, emails, outcome, attempt=1, meta=content.meta if content else None)
     if outcome.ok:
         state.finish(key, send_date, "sent", kind=state.KIND_ERRATUM)
+        _record_followup(key, TRIGGER_SCHEDULED, content)
         return "sent"
     logger.error("mailing: erratum send FAILED (client=%s date=%s subject=%s)", key, send_date, subject)
     state.finish(key, send_date, "failed", outcome.reason, kind=state.KIND_ERRATUM)

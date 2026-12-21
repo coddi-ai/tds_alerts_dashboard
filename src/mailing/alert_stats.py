@@ -33,6 +33,7 @@ class AlertRecord:
     is_multi: bool            # Multitécnica
     diagnosis: str
     system_key: str = ""      # the stored `sistema` value; the colour of a system comes from it
+    alert_id: str = ""        # FusionID / alert_id: lets the follow-up log say which alerts an e-mail carried
 
 
 @dataclass(frozen=True)

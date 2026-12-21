@@ -57,6 +57,7 @@ KNOWN_SERVICE_IDS: List[str] = [
     "overview-general",
     "overview-emin-historical",
     "monitoring-alerts",
+    "monitoring-alert-followup",
     "monitoring-telemetry",
     "monitoring-oil",
     "monitoring-mantenciones",
