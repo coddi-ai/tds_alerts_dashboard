@@ -153,6 +153,15 @@ Consistencia:
   - suma de `cuenta` = `n_fuera_limite` en 2.578 de 2.578.
 - En el dashboard, `test_real_evidence_matches_the_verdict_and_draws` repite la primera comprobación con la data local y arma la vista de cada causa.
 
+### Causas operacionales (propuesta, aún no en la página)
+
+Cuando una unidad en **Revisar** queda en **Sin causa mecánica**, el paso siguiente son los criterios
+operacionales: carga, conducción y tramos difíciles de la unidad frente a sus pares en cada rampa; aparte, el
+contexto de camino (ruta lenta para todos, sectores lentos) y las detenciones. El flujo, los umbrales y el
+contrato de tablas de oro que OP-PE tendría que publicar (etapa `verificacion_operacional/`) están en
+[causas_operacionales.md](causas_operacionales.md), copia de `GPS-Analytics/docs/causas_operacionales.md`.
+Igual que con el motor, el dashboard no recalcularía nada: solo leería esas tablas.
+
 ## Reglas que aplica el dashboard
 
 - **Subida cargada a fondo** (población con la que se decide cada camión):
