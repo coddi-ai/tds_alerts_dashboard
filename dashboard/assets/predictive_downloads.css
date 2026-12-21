@@ -1,0 +1,203 @@
+/* Predictivo: the download / access buttons (components/predictive_downloads_ui.py).
+   Primary (solid blue) for the fleet PDF; secondary (white, 1.5px blue border) for the two .xlsx buttons and
+   "Ver reporte". All 44 px high. A button being served (callback `running=`) gets .pf-btn--busy: the spinner and
+   the "Generando…" label replace the icon and the label. */
+
+:root {
+    --pf-blue: #0b5ed7;
+    --pf-blue-dark: #0a4fb5;
+    --pf-ink-muted: #6b7280;
+}
+
+.pf-btn,
+.pf-report {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    box-sizing: border-box;
+    height: 44px;
+    padding: 0 18px;
+    border-radius: 8px;
+    border: 1.5px solid var(--pf-blue);
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    text-decoration: none;
+    transition: background-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.pf-btn:focus-visible,
+.pf-report:focus-visible {
+    outline: 3px solid rgba(11, 94, 215, 0.35);
+    outline-offset: 2px;
+}
+
+.pf-btn--primary {
+    background: var(--pf-blue);
+    color: #fff;
+}
+
+.pf-btn--primary:hover:not(:disabled) {
+    background: var(--pf-blue-dark);
+    border-color: var(--pf-blue-dark);
+}
+
+.pf-btn--secondary,
+.pf-report {
+    background: #fff;
+    color: var(--pf-blue);
+}
+
+.pf-btn--secondary:hover:not(:disabled),
+.pf-report:hover:not(.pf-report--disabled) {
+    background: #eef4ff;
+    color: var(--pf-blue-dark);
+    text-decoration: none;
+}
+
+.pf-btn:disabled {
+    cursor: progress;
+    opacity: 0.8;
+}
+
+.pf-btn__content,
+.pf-btn__busy-content {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.pf-btn__busy-content {
+    display: none;
+}
+
+.pf-btn--busy .pf-btn__content {
+    display: none;
+}
+
+.pf-btn--busy .pf-btn__busy-content {
+    display: inline-flex;
+}
+
+.pf-spinner {
+    width: 16px;
+    height: 16px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: pf-spin 0.7s linear infinite;
+}
+
+@keyframes pf-spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .pf-spinner { animation-duration: 2.4s; }
+}
+
+/* ".xlsx" badge inside a secondary button */
+.pf-badge {
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(11, 94, 215, 0.12);
+    color: var(--pf-blue);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+}
+
+/* ── Resumen: the header row of "Estado de Flota" ── */
+.pf-hero-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px 24px;
+    margin-bottom: 16px;
+}
+
+.pf-hero-head__text {
+    flex: 1 1 320px;
+    min-width: 0;
+}
+
+.pf-fleet-pdf {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+}
+
+.pf-feedback:empty {
+    display: none;
+}
+
+/* ── Evidencia: Seleccionar Modo de Falla ── */
+.pf-mode-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-top: 8px;
+}
+
+.pf-mode-dropdown {
+    flex: 1 1 360px;
+    min-width: min(360px, 100%);
+}
+
+/* the dropdown is a <button class="dash-dropdown">: same 44 px as the buttons beside it */
+.pf-mode-dropdown .ev-unit-dropdown {
+    width: 100%;
+    min-height: 44px;
+}
+
+.pf-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.pf-help {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--pf-ink-muted);
+}
+
+/* the text under the row speaks of the mode; while "todos los modos" is hovered or focused, of all of them */
+.pf-help__all { display: none; }
+.pf-mode-card:has(.pf-btn--all:hover, .pf-btn--all:focus-visible) .pf-help__mode { display: none; }
+.pf-mode-card:has(.pf-btn--all:hover, .pf-btn--all:focus-visible) .pf-help__all { display: inline; }
+
+/* ── Evidencia: "Ver reporte" in the unit header card ── */
+.pf-report-wrap {
+    margin-right: 20px;
+    display: flex;
+    align-items: center;
+}
+
+.pf-report--disabled {
+    border-color: #c4c9d2;
+    background: #f3f4f6;
+    color: #6b7280;
+    cursor: not-allowed;
+}
+
+.pf-report i {
+    font-size: 13px;
+}
+
+@media (max-width: 640px) {
+    .pf-btn,
+    .pf-report {
+        white-space: normal;
+        height: auto;
+        min-height: 44px;
+        padding: 8px 14px;
+    }
+    .pf-fleet-pdf { align-items: stretch; width: 100%; }
+}

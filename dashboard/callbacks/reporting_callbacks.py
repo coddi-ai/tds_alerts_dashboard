@@ -31,7 +31,7 @@ from dashboard.components.reporting_views import (
     state_filter_row, system_label, technique_label, viewer_list,
 )
 from dashboard.report_files import report_file_href, reporting_available, visible_systems
-from src.data.report_health import STATES_BY_SEVERITY, attach_health, normalize_state
+from src.data.report_health import STATES_BY_SEVERITY, attach_health, normalize_state, unit_key
 from src.data.report_store import TECHNIQUE_SYSTEMS, get_report_store, unit_sort_key
 from src.data.report_view import (
     ALL, HISTORY_PAGE_SIZE, batch_records, filter_history, next_sort, ordered_systems, paginate, search_rows,
@@ -120,6 +120,21 @@ def filter_options(records: List[dict]) -> dict:
     }
 
 
+def preset_filters(preset: Optional[dict], opts: dict) -> tuple:
+    """(unidad, sistema) que el Historial debe mostrar al cargar el catalogo, segun `?unit=&system=`.
+
+    La unidad se busca en las opciones del catalogo (T_09, t_9 y T-9 son la misma unidad, ver
+    `report_health.unit_key`) y el sistema entre los que el catalogo trae; lo que no esta en el catalogo no
+    filtra (ALL), asi un enlace viejo o de otro cliente abre el Historial completo en vez de vacio."""
+    preset = preset or {}
+    wanted_unit = unit_key(preset["unit"]) if preset.get("unit") else None
+    unit_value = next((o["value"] for o in opts.get("unit", [])
+                       if wanted_unit and o["value"] != ALL and unit_key(o["value"]) == wanted_unit), ALL)
+    system = preset.get("system")
+    system_value = system if unit_value != ALL and any(o["value"] == system for o in opts.get("system", [])) else ALL
+    return unit_value, system_value
+
+
 # ---------------------------------------------------------------------------
 # Estado de la vista
 # ---------------------------------------------------------------------------
@@ -198,8 +213,9 @@ def register_reporting_callbacks(app: dash.Dash) -> None:
         Input("reporting-cur-refresh", "n_clicks"),
         Input("reporting-his-refresh", "n_clicks"),
         State("user-info-store", "data"),
+        State("reporting-preset-store", "data"),
     )
-    def load_reporting_catalog(selected_client, _cur_refresh, _his_refresh, user_data):
+    def load_reporting_catalog(selected_client, _cur_refresh, _his_refresh, user_data, preset):
         if not user_data:
             raise PreventUpdate
         user_clients = user_data.get("clients", [])
@@ -207,6 +223,7 @@ def register_reporting_callbacks(app: dash.Dash) -> None:
         refresh = ctx.triggered_id in ("reporting-cur-refresh", "reporting-his-refresh")
         records, notice = load_catalog(client, user_clients, refresh=refresh)
         opts = filter_options(records)
+        unit_value, system_value = preset_filters(preset, opts)
 
         # "Actualizar" no cambia de cliente: conserva los filtros elegidos.
         first_technique = opts["techniques"][0] if opts["techniques"] else None
@@ -219,8 +236,8 @@ def register_reporting_callbacks(app: dash.Dash) -> None:
             opts["system"], no_update if refresh else ALL,
             opts["date"], no_update if refresh else newest,
             opts["technique"], no_update if refresh else first_technique,
-            opts["system"], no_update if refresh else ALL,
-            opts["unit"], no_update if refresh else ALL,
+            opts["system"], no_update if refresh else system_value,
+            opts["unit"], no_update if refresh else unit_value,
             opts["date_all"], no_update if refresh else ALL,
             opts["state"], no_update if refresh else ALL,
         )

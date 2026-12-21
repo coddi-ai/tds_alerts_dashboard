@@ -18,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 
 from config.settings import get_settings
+from src.data import unit_filter
 from src.data.erp_schemas import Warning
 
 STATES = ("pending", "validated", "rejected", "sent")
@@ -72,8 +73,17 @@ def read(client_id: str, state: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
+def read_visible(client_id: str, state: str) -> pd.DataFrame:
+    """`read`, narrowed to the warnings of the units the current viewer may see (`src/data/unit_filter.py`).
+
+    For everything that DISPLAYS or counts warnings. `read` itself stays whole on purpose: `write` and
+    `transition` read-modify-write the state file, and writing back a narrowed frame would delete the
+    hidden units' warnings from disk."""
+    return unit_filter.restrict_frame(read(client_id, state), client_id, "asset_id")
+
+
 def read_warnings(client_id: str, state: str) -> list[Warning]:
-    return [_from_row(row) for row in read(client_id, state).to_dict(orient="records")]
+    return [_from_row(row) for row in read_visible(client_id, state).to_dict(orient="records")]
 
 
 def write(client_id: str, state: str, warning: Warning) -> None:
@@ -95,6 +105,8 @@ def find_by_id(client_id: str, warning_id: str) -> tuple[Warning, str] | None:
             continue
         match = df[df["warning_id"] == warning_id]
         if not match.empty:
+            if not unit_filter.is_unit_visible(client_id, match.iloc[0].get("asset_id")):
+                return None  # a warning of a unit the viewer may not see does not exist for them
             return _from_row(match.iloc[0].to_dict()), state
     return None
 

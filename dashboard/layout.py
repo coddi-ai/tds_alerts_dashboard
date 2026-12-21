@@ -19,7 +19,11 @@ from config.client_services import is_service_enabled
 from dashboard.components.erp_chips import nav_badge_children
 from dashboard.components.language_selector import create_language_selector, LANGUAGE_SYNC_STORE_ID
 from dashboard.auth import current_dashboard_user_data, is_admin
+from dashboard.callbacks.unit_filter_callbacks import UNIT_FILTER_NOTICE_ID
 from dashboard.services_registry import (
+    EVALUATION_NAV_IDS,
+    EVALUATION_SECTION,
+    EVALUATION_SECTION_ICON,
     SERVICE_SECTIONS,
     nav_icon,
     nav_path as _nav_path,
@@ -28,6 +32,7 @@ from dashboard.services_registry import (
 )
 from dashboard.troubleshooting_handoff import troubleshooting_agent_configured
 from src.data import erp_warning_store
+from src.data.ai_evaluation_access import role_allows
 
 
 # Predictive components that get a sidebar link (icons live in services_registry.NAV_ICONS)
@@ -45,7 +50,7 @@ def _erp_pending_count(client: Optional[str]) -> Optional[int]:
     if not client:
         return None
     try:
-        return len(erp_warning_store.read(client, "pending"))
+        return len(erp_warning_store.read_visible(client, "pending"))
     except Exception:  # unreadable parquet, unknown client folder...
         return None
 
@@ -525,6 +530,18 @@ def build_navigation_items(selected_client: str, user_data: dict) -> list:
             ]
         })
 
+    # Evaluación IA: last section, below Administración. Role-gated (one function: ai_evaluation_access.role_allows); the route guard
+    # and every callback re-check on the server.
+    if role_allows(user_data.get('role')):
+        navigation_items.append({
+            'section': EVALUATION_SECTION,
+            'label': section_label(EVALUATION_SECTION),
+            'icon': EVALUATION_SECTION_ICON,
+            'subsections': [
+                {'id': nav_id, 'label': service_label(nav_id), 'icon': nav_icon(nav_id)} for nav_id in EVALUATION_NAV_IDS
+            ],
+        })
+
     return navigation_items
 
 
@@ -667,6 +684,9 @@ def create_main_dashboard(user_data: dict) -> html.Div:
 
     # Content area with proper spacing from header and sidebar
     content_area = html.Div([
+        # Limited-view notice of the temporary unit filter: empty unless the viewer's client has one
+        # (dashboard/callbacks/unit_filter_callbacks.py)
+        html.Div(id=UNIT_FILTER_NOTICE_ID),
         # Routed page content
         dash.page_container
     ], id='app-content-wrapper', style={

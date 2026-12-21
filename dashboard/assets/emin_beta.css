@@ -1,0 +1,19 @@
+.emin-beta-page {
+    --emin-beta-border: #dce3eb;
+}
+.emin-beta-title .badge { font-size: .47em; vertical-align: middle; }
+
+/* The "Ver todos los registros" browser at the end of Historial por equipo. */
+.emin-beta-worsened { color: #a32d2d; }
+.emin-beta-disclosure { padding: .65rem .9rem; background: #fff; border: 1px solid var(--emin-beta-border); border-radius: .4rem; }
+.emin-beta-disclosure > summary { cursor: pointer; font-weight: 600; }
+.emin-beta-table-scroll { overflow: auto; max-width: 100%; }
+.emin-beta-table { font-size: .84rem; width: 100%; }
+.emin-beta-table th, .emin-beta-table td { padding: .55rem .65rem; min-width: 4.2rem; }
+.emin-beta-table thead th { background: #f0f3f8; border-bottom: 1px solid var(--emin-beta-border); }
+.emin-beta-record-abnormal > :first-child { border-left: 3px solid #d53e4f; }
+.emin-beta-evidence-table td:nth-child(5) { min-width: 15rem; overflow-wrap: anywhere; }
+@media (max-width: 575px) {
+    .emin-beta-page .card-body { padding: .75rem; }
+    .emin-beta-evidence-table td:nth-child(5) { min-width: 10rem; }
+}

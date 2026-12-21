@@ -170,10 +170,25 @@ def encode_batch(events: list[dict]) -> bytes:
     return (chr(10).join(lines) + chr(10)).encode("utf-8")
 
 
-def decode_batch(data: bytes) -> tuple[list[dict], list[str]]:
-    """(valid events, one message per rejected line). A bad line never hides the good ones."""
+UNKNOWN_EVENT_TYPE = "unknown"
+
+
+def event_type_of_raw(raw) -> str:
+    """Best-effort `event_type` of something that failed validation (for per-type counts only)."""
+    if isinstance(raw, (bytes, str)):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return UNKNOWN_EVENT_TYPE
+    value = raw.get("event_type") if isinstance(raw, dict) else None
+    return value if value in EVENT_TYPES else UNKNOWN_EVENT_TYPE
+
+
+def decode_batch_typed(data: bytes) -> tuple[list[dict], list[str], list[str]]:
+    """`(valid events, one message per rejected line, the event type of each rejected line)`."""
     events: list[dict] = []
     rejected: list[str] = []
+    rejected_types: list[str] = []
     for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
         if not line.strip():
             continue
@@ -181,4 +196,11 @@ def decode_batch(data: bytes) -> tuple[list[dict], list[str]]:
             events.append(validate_event(json.loads(line)))
         except (InvalidEvent, ValueError) as exc:
             rejected.append(f"line {number}: {exc}")
+            rejected_types.append(event_type_of_raw(line))
+    return events, rejected, rejected_types
+
+
+def decode_batch(data: bytes) -> tuple[list[dict], list[str]]:
+    """(valid events, one message per rejected line). A bad line never hides the good ones."""
+    events, rejected, _ = decode_batch_typed(data)
     return events, rejected

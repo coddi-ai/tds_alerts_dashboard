@@ -331,7 +331,7 @@ def test_weekly_email_content():
         "Ver Alertas en el Dashboard", "10 unidades", "1 c/u",
         "c/u = cada una. Las unidades con la misma cantidad de alertas se agrupan en una sola fila.",
         "Mostrando 5 de 62 alertas del período. Se priorizan las alertas multitécnicas y las unidades con más alertas.",
-        "Este resumen se genera automáticamente cada miércoles a las 12:00 (hora de Chile) y cubre las alertas "
+        "Este resumen se genera automáticamente cada miércoles a las 08:30 (hora de Chile) y cubre las alertas "
         "registradas entre el 02/11/2026 y el 08/11/2026.",
         "Coddi · coddi.ai",
     ):
@@ -339,6 +339,45 @@ def test_weekly_email_content():
     assert content.meta == {
         "report": "alert_summary", "variant": "weekly", "total_alerts": 62, "affected_units": 19,
     }
+
+
+def test_a_regular_email_carries_no_erratum_notice():
+    """The erratum option is off by default: the regular email has neither the notice nor the prefix."""
+    regular = render(records_for(WORKED_EXAMPLE))
+    explicit_off = alert_summary.render_alert_summary(
+        "capstone", config.get_schedule("capstone"), periods.compute_period("weekly", date(2026, 11, 11)),
+        date(2026, 11, 11), records_for(WORKED_EXAMPLE), "https://dash.example/alertas", erratum=False,
+    )
+    assert regular.html == explicit_off.html and regular.subject == explicit_off.subject
+    assert "ERRATA" not in regular.html and "ERRATA" not in regular.subject
+    assert "erratum" not in regular.meta
+
+
+def test_the_erratum_email_adds_only_the_notice_and_the_subject_prefix():
+    send = date(2026, 11, 11)
+    records = records_for(WORKED_EXAMPLE)
+    schedule = config.get_schedule("capstone")
+    period = periods.compute_period("weekly", send)
+    regular = alert_summary.render_alert_summary("capstone", schedule, period, send, records, "https://x/y")
+    erratum = alert_summary.render_alert_summary("capstone", schedule, period, send, records, "https://x/y", erratum=True)
+
+    assert erratum.subject == "[FE DE ERRATA] [CODDI] Monitoreo de Alertas 11/11/2026"
+    assert erratum.subject == periods.ERRATUM_SUBJECT_PREFIX + regular.subject
+    notice = (
+        "FE DE ERRATA:</strong> El correo enviado anteriormente con el resumen de alertas fue generado con "
+        "datos incompletos, debido a los cambios conversados en la reunión de ayer. Este correo contiene la "
+        "información corregida contemplando la flota completa y reemplaza al anterior. Considerar que estas "
+        "alertas también serán afectadas por la decisión de disminuir el tamaño de la flota."
+    )
+    assert notice in erratum.html
+    assert erratum.html.index("FE DE ERRATA:") < erratum.html.index("Resumen Semanal de Alertas")  # at the top
+    # Everything else is the regular email: take the notice row and the subject out and nothing differs.
+    body = erratum.html
+    start = body.index("\n\n  <!-- Fe de erratas")
+    end = body.index("</tr>", start) + len("</tr>")
+    stripped = (body[:start] + body[end:]).replace(erratum.subject, regular.subject)
+    assert stripped == regular.html
+    assert erratum.meta == {**regular.meta, "erratum": True}
 
 
 def test_the_total_caption_follows_the_period_not_a_fixed_seven_days():
@@ -362,7 +401,13 @@ def test_a_custom_subject_is_the_subject_of_the_html_too():
 
 
 def test_daily_email_variant():
-    content = render(records_for({"BULL-1": 2}), client="emin", send=date(2026, 11, 10))
+    # No client is daily any more (EMIN moved to weekly in ticket 05), but the builder still supports it.
+    schedule = {"frequency": "daily", "time": "12:00"}
+    send = date(2026, 11, 10)
+    content = alert_summary.render_alert_summary(
+        "emin", schedule, periods.compute_period("daily", send), send, records_for({"BULL-1": 2}),
+        "https://dash.example/alertas",
+    )
     assert "Resumen Diario de Alertas" in content.html and "Resumen Semanal" not in content.html
     assert "Flota Emin · Período 09/11/2026<" in content.html
     assert "último día" in content.html
@@ -422,19 +467,38 @@ def test_unit_bars_are_navy_and_otras_is_gray():
     assert "#94a3b8" in unit_section  # the `Otras` row
 
 
-def test_system_bar_colors_follow_the_dashboard_palette():
-    from dashboard.components.alerts_charts import SISTEMA_COLORS
+def test_system_bar_colors_are_the_fixed_system_colors_of_the_dashboard():
+    from dashboard.components.alerts_charts import SISTEMA_COLORS, UNMAPPED_SYSTEM_COLOR
 
     names = ["Motor", "Tren de fuerza", "Frenos", "Dirección", "Sistema Raro", "Otro Más"]
     recs = sum((records_for({f"U{i}": 6 - i}, system=name) for i, name in enumerate(names)), [])
     colors = alert_summary.system_colors(names)
-    for known in ("Motor", "Tren de fuerza", "Frenos", "Dirección"):
-        assert colors[known] == SISTEMA_COLORS[known]
-    # unknown systems cycle the qualitative palette instead of all sharing one gray
-    assert colors["Sistema Raro"] != colors["Otro Más"]
+    # Known systems: the one colour the page draws them in (the table matches case and accents).
+    assert colors["Motor"] == SISTEMA_COLORS["Motor"] == "#257de0"
+    assert colors["Tren de fuerza"] == SISTEMA_COLORS["Tren de Fuerza"] == "#00b894"
+    assert colors["Frenos"] == SISTEMA_COLORS["Frenos"] == "#f47230"
+    assert colors["Dirección"] == SISTEMA_COLORS["Direccion"] == "#6a4ce2"
+    # A system the table does not list is light grey, always the same one (no cycling palette).
+    assert colors["Sistema Raro"] == colors["Otro Más"] == UNMAPPED_SYSTEM_COLOR
     html = render(recs).html
     for color in colors.values():
         assert color in html
+
+
+def test_system_colors_come_from_the_stored_system_not_the_label():
+    """EMIN's own names and a label in another language keep the colour of the stored value."""
+    names = ["Sistema de Motor", "Sistema de Frenado", "Powertrain", stats.MISSING]
+    colors = alert_summary.system_colors(names, {"Powertrain": "Tren de Fuerza"})
+    assert colors["Sistema de Motor"] == "#257de0"
+    assert colors["Sistema de Frenado"] == "#f47230"
+    assert colors["Powertrain"] == "#00b894"  # looked up by what the alert stores, not by the label
+    assert colors[stats.MISSING] == "#d0d5db"  # an alert without a system: the light grey of "not in the table"
+
+
+def test_the_mail_carries_the_stored_system_of_each_alert(page_alerts):
+    records = alert_summary.load_period_records("capstone", date(2026, 7, 1), date(2026, 7, 15))
+    assert records
+    assert {(record.system_key, record.system) for record in records} == {("motor", "Motor"), ("frenos", "Frenos")}
 
 
 def test_at_most_fifteen_unit_rows_plus_otras_in_the_html():

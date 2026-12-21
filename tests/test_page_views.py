@@ -187,7 +187,7 @@ def test_record_adds_no_storage_call_and_no_thread_work_in_the_request(store):
 
 
 def test_disabled_capture_records_nothing_and_starts_no_thread(store, monkeypatch):
-    monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", "")
+    monkeypatch.setenv("AUTH_EVENTS_PAGE_VIEWS", "0")
     rec = recorder_for(store)
     assert rec.record("cda_user", "/monitoring/alerts", "general") is False
     assert rec.pending() == 0 and rec._thread is None and rec.flush() == [] and _batches(store) == []

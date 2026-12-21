@@ -26,10 +26,12 @@ from dashboard.tabs.tab_mailing import BUTTON_GROUPS, GROUP_IDS, create_checklis
 from src.i18n import t
 from src.mailing import (
     MailingError,
+    build_fleet_preview,
     build_preview,
     config as mailing_config,
     get_mailing_context,
     send_manual,
+    send_manual_fleet,
 )
 from src.utils.logger import get_logger
 
@@ -284,12 +286,29 @@ def toggle_group(n_clicks, options, value):
 # --------------------------------------------------------------------------- preview
 
 
-def open_preview(n_clicks, client, user_data, subject=None, start=None, end=None, defaults=None):
-    """Open the email as it would be sent (with the custom subject and period, if any). Sends nothing."""
+def is_fleet_kind(kind) -> bool:
+    """Is the report chosen on the page one of the two fleet-history e-mails (not the weekly summary)?"""
+    return kind in {"fleet_critical", "fleet_evolution"}
+
+
+def toggle_report_kind(client):
+    """The report selector is shown only for a client that has the fleet-history e-mails on; the summary is the default."""
+    shown = bool(client) and mailing_config.fleet_history_enabled(client)
+    return ({} if shown else {"display": "none"}), "alert_summary"
+
+
+def open_preview(n_clicks, client, user_data, subject=None, start=None, end=None, defaults=None, kind=None):
+    """Open the email as it would be sent (with the custom subject and period, if any). Sends nothing.
+
+    The fleet-history e-mails have a fixed subject and days (the data rules choose them), so the custom ones do not apply.
+    """
     if not n_clicks:
         raise PreventUpdate
     try:
-        preview = build_preview(client, user_data, **overrides(subject, start, end, defaults))
+        if is_fleet_kind(kind):
+            preview = build_fleet_preview(kind, client, user_data)
+        else:
+            preview = build_preview(client, user_data, **overrides(subject, start, end, defaults))
     except MailingError as exc:
         return False, "", "", _feedback_data("error", t("mailing.preview_error"), detail=exc.user_message)
     except Exception:  # noqa: BLE001 - the page must never show internals
@@ -374,7 +393,7 @@ def request_send(send_clicks, cancel_clicks, confirm_clicks, client, client_valu
 
 
 def send_now(trigger, client, user_data, client_value, tech_value, mgmt_value, rendered_for,
-             subject=None, start=None, end=None, defaults=None):
+             subject=None, start=None, end=None, defaults=None, kind=None):
     """Send to the selected recipients. The backend validates the selection.
 
     Only a real request for the client on screen sends. An empty request, or a selection that was
@@ -384,7 +403,10 @@ def send_now(trigger, client, user_data, client_value, tech_value, mgmt_value, r
         raise PreventUpdate
     selected = _selected(client_value, tech_value, mgmt_value)
     try:
-        result = send_manual(client, selected, user_data, **overrides(subject, start, end, defaults))
+        if is_fleet_kind(kind):
+            result = send_manual_fleet(kind, client, selected, user_data)  # a data rule that stops it comes back as the reason
+        else:
+            result = send_manual(client, selected, user_data, **overrides(subject, start, end, defaults))
     except MailingError as exc:
         return _feedback_data("error", t("mailing.send.failure"), detail=exc.user_message)
     except Exception:  # noqa: BLE001 - never show a stack trace or a URL
@@ -540,8 +562,15 @@ def register_mailing_callbacks(app: dash.Dash) -> None:
         State("mailing-period-picker", "start_date"),
         State("mailing-period-picker", "end_date"),
         State("mailing-defaults", "data"),
+        State("mailing-report-kind", "value"),
         prevent_initial_call=True,
     )(open_preview)
+
+    app.callback(
+        Output("mailing-report-kind-wrap", "style"),
+        Output("mailing-report-kind", "value"),
+        Input("client-selector", "value"),
+    )(toggle_report_kind)
 
     app.callback(
         Output("mailing-feedback", "children"),
@@ -581,6 +610,7 @@ def register_mailing_callbacks(app: dash.Dash) -> None:
         State("mailing-period-picker", "start_date"),
         State("mailing-period-picker", "end_date"),
         State("mailing-defaults", "data"),
+        State("mailing-report-kind", "value"),
         prevent_initial_call=True,
         # While the request runs: both buttons and every checkbox are disabled and the primary
         # button says "Enviando…". This is what stops a double click.

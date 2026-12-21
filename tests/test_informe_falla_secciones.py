@@ -18,6 +18,14 @@ def _previa(fecha="2025-10-31", **cambios):
             "modos_relacionados": [{"modo": "lubrication_failure_risk", "por": "subsistema"}], **cambios}
 
 
+RESUMEN_VENTANA = {"total": 5, "por_tipo": {
+    "Correctiva": {"n": 4, "subsistemas": [
+        {"subsistema": "Sistema de Lubricación", "fechas": ["2025-10-18", "2025-10-31", "2025-11-20"]},
+        {"subsistema": "Sistema de Motor Básico", "fechas": ["2025-10-30"]}]},
+    "Programada": {"n": 1, "subsistemas": [{"subsistema": "Sistema de Lubricación", "fechas": ["2025-11-15"]}]},
+    "Sin clasificar": {"n": 0, "subsistemas": []}}}
+
+
 def _evid(previas=(), techo="media", aceite=None):
     return {
         "consulta": {"unidad": "CA-30", "fecha": "2025-12-05"},
@@ -26,7 +34,7 @@ def _evid(previas=(), techo="media", aceite=None):
         "auditoria": {"techo_confianza": techo, "advertencias": ["Línea base corta."]},
         "detenciones_previas": None if previas is None else list(previas),
         "antecedentes_mantencion": {"ultimo_pm": {"fecha": "2025-11-15", "dias_antes": 20}, "recurrencia": [],
-                                    "rellenos": {"aceite": {"n": 3, "fechas": []}}},
+                                    "resumen_ventana": RESUMEN_VENTANA},
         "analisis_unidad": {"disponible": False},
         "aceite": aceite or {"disponible": True, "muestras": []},
     }
@@ -44,27 +52,63 @@ def test_los_lineamientos_son_los_del_informe():
 
 @pytest.mark.parametrize("previas, diagnostico", [
     (None, secciones.SIN_REGISTROS["diagnostico"]),
-    ([], "No hubo intervenciones del motor en los 3 meses previos a la detención."),
+    ([], "No hubo intervenciones del motor en los 3 meses previos a la fecha de análisis."),
 ])
 def test_detenciones_sin_registros_es_texto_fijo(previas, diagnostico):
     dt = secciones.redactar_detenciones(_evid(previas), PERFIL, "motor", _no_llamar)
     assert dt["diagnostico"] == diagnostico and dt["fijo"] and dt["origen"] == "fijo"
 
 
-def test_detenciones_con_la_ia_y_sus_controles():
+def test_diagnostico_de_detenciones_sale_de_los_datos():
+    assert secciones.diagnostico_detenciones(_evid([_previa()]), "motor") == (
+        "En los 3 meses previos hubo 5 intervenciones sobre el motor: 4 no programadas y 1 programada. "
+        "Las no programadas fueron en el sistema de lubricación (3 veces entre el 18 oct y el 20 nov) y en el sistema "
+        "de motor básico (el 30 oct). La programada fue en el sistema de lubricación (el 15 nov).")
+    solo = {"total": 2, "por_tipo": {"Correctiva": {"n": 2, "subsistemas": [
+        {"subsistema": "Sistema de Enfriamiento", "fechas": ["2025-10-01", "2025-10-09"]}]},
+        "Programada": {"n": 0, "subsistemas": []}, "Sin clasificar": {"n": 0, "subsistemas": []}}}
+    evid = {"antecedentes_mantencion": {"resumen_ventana": solo}}
+    assert secciones.diagnostico_detenciones(evid, "motor") == (
+        "En los 3 meses previos hubo 2 intervenciones no programadas sobre el motor. Las no programadas fueron en el "
+        "sistema de enfriamiento (el 1 oct y el 9 oct).")
+
+
+def test_detenciones_la_ia_escribe_solo_la_causa():
     recibido = {}
 
     def llm(system, user, esquema):
         recibido.update(json.loads(user))
-        assert esquema is secciones.ESQUEMA_DETENCIONES
-        return json.dumps({"diagnostico": "Hubo filtraciones de aceite en lubricación el 31 oct.",
-                           "causa_probable": "Quedó confirmado por los registros un problema de lubricación."})
+        assert esquema is secciones.ESQUEMA_DETENCIONES and list(esquema["schema"]["properties"]) == ["causa_probable"]
+        return json.dumps({"causa_probable": "Quedó confirmado por los registros un problema de lubricación."})
 
-    dt = secciones.redactar_detenciones(_evid([_previa()]), PERFIL, "motor", llm)
-    assert recibido["intervenciones"][0]["modos_relacionados"] == ["Falla de lubricación"]
-    assert recibido["modos_destacados"] == ["Falla de lubricación"] and recibido["rellenos"] == {"aceite": 3}
+    accion = {"accion": "Inspección", "subsistema": "Sistema de Lubricación", "componentes": ["Líneas de Aceite de Motor"],
+              "texto": "Se identificó filtración de aceite en las líneas de aceite."}
+    dt = secciones.redactar_detenciones(_evid([_previa(acciones=[accion])]), PERFIL, "motor", llm)
+    intervencion = recibido["intervenciones"][0]
+    # Cada observacion llega con su subsistema; la relacion solo por subsistema queda como "misma zona".
+    assert intervencion["acciones"] == [{"subsistema": "Sistema de Lubricación", "que_se_hizo": "Inspección",
+                                         "componentes": ["Líneas de Aceite de Motor"],
+                                         "registro": "Se identificó filtración de aceite en las líneas de aceite."}]
+    assert intervencion["modos_que_nombra_el_registro"] == []
+    assert intervencion["modos_del_mismo_subsistema"] == ["Falla de lubricación"]
+    assert recibido["diagnostico_de_la_seccion"] == dt["diagnostico"] and "rellenos_3_meses" not in recibido
+    assert dt["diagnostico"].startswith("En los 3 meses previos hubo 5 intervenciones sobre el motor")
     assert dt["origen"] == "ia" and not dt["fijo"]
     assert any(p.startswith("afirmación prohibida") for p in dt["controles"])
+
+
+def test_detenciones_de_registros_antiguos_sin_acciones():
+    """Un registro guardado antes de `acciones` llega con su subsistema y su descripcion juntos."""
+    recibido = {}
+
+    def llm(system, user, esquema):
+        recibido.update(json.loads(user))
+        return json.dumps({"causa_probable": "Se sospecha una fuga."})
+
+    secciones.redactar_detenciones(_evid([_previa()]), PERFIL, "motor", llm)
+    assert recibido["intervenciones"][0]["acciones"] == [{"subsistema": "Sistema de Lubricación",
+                                                          "componentes": "Líneas de Aceite de Motor",
+                                                          "registro": "Se identificó filtración de aceite."}]
 
 
 def test_resumen_solo_con_las_secciones_y_confianza_hasta_el_techo():

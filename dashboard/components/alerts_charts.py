@@ -1,13 +1,3 @@
-# Standard color mapping for sistema
-SISTEMA_COLORS = {
-    'Tren de Fuerza': '#4f8a8b',
-    'Tren de fuerza': '#4f8a8b',
-    'Motor': '#355c7d',
-    'Frenos': '#d08c60',
-    'Direccion': '#7c6a9a',
-    'Dirección': '#7c6a9a',
-    'Dirección': '#7c6a9a',
-}
 """
 Chart components for Alerts Dashboard.
 
@@ -19,6 +9,7 @@ import ast
 import math
 import re
 import textwrap
+import unicodedata
 
 import pandas as pd
 import plotly.express as px
@@ -28,7 +19,6 @@ from typing import Dict, Iterable, List, Optional
 from datetime import datetime, timedelta
 import dash_bootstrap_components as dbc
 from dash import html
-import plotly.colors
 
 from dashboard.components.labels import light_tint
 from src.utils.logger import get_logger
@@ -84,13 +74,100 @@ def _localized_system(canonical_label: str) -> str:
     return t(key) if key else canonical_label
 
 
-def _system_colors() -> Dict[str, str]:
-    """SISTEMA_COLORS keyed by the *displayed* (translated) system label, since the
-    charts color their series by display name."""
+# ── One fixed colour per system ──────────────────────────────────────────────
+# Every chart that colours by system (the three Vista General charts, the weekly chart in
+# Resumen > Unidad, the alert summary mail) reads this one table. A row is the system's
+# name, its colour and the *stored* ``sistema`` values it covers. The row order is the
+# order both bar charts stack the systems in (first = bottom of the stack).
+#
+# A value is matched on what the alert stores, ignoring case and accents - never on the
+# translated label - so a colour is the same in every language, and no filter, selection
+# or sort order can move it.
+SYSTEM_COLOR_TABLE = (
+    ('Motor', '#257de0', ('motor', 'Motor', 'Sistema de Motor')),
+    ('Frenos', '#f47230', ('Frenos', 'Sistema de Frenado')),
+    ('Tren de fuerza', '#00b894', ('Tren de Fuerza',)),
+    ('Hidráulico', '#f2a600', ('Sistema Hidráulico',)),
+    ('Electrónico y comunicaciones', '#ee7fac', ('Sistema Electrónico y Comunicaciones',)),
+    ('Implemento / Herramienta de trabajo', '#008a17', ('Implemento / Herramienta de Trabajo',)),
+    ('Dirección', '#6a4ce2', ('Direccion', 'Dirección')),
+    ('Equipo', '#ec4647', ('Equipo',)),
+    ('Estación del Operador - Cabina', '#a0527a', ('Estación del Operador - Cabina',)),
+)
+# Stored value -> colour, for every spelling the table lists.
+SISTEMA_COLORS = {
+    stored: color for _name, color, stored_values in SYSTEM_COLOR_TABLE for stored in stored_values
+}
+# A system that is not in the table. It replaces the old automatic palette, whose colours
+# changed between charts: one neutral colour, and the system is logged so it gets a row.
+UNMAPPED_SYSTEM_COLOR = '#d0d5db'
+
+
+def _fold_system(value) -> str:
+    """Case- and accent-insensitive form of a stored system value."""
+    text = unicodedata.normalize('NFKD', str(value).strip().casefold())
+    return ' '.join(''.join(char for char in text if not unicodedata.combining(char)).split())
+
+
+_SYSTEM_SLOTS = {
+    _fold_system(stored): (position, color)
+    for position, (_name, color, stored_values) in enumerate(SYSTEM_COLOR_TABLE)
+    for stored in stored_values
+}
+_UNMAPPED_SYSTEMS_LOGGED: set = set()
+
+
+def _is_missing(value) -> bool:
+    return value is None or (not isinstance(value, (list, tuple, dict)) and pd.isna(value)) or not str(value).strip()
+
+
+def system_color(stored) -> str:
+    """The fixed colour of a stored ``sistema`` value; light grey (and logged once) when the
+    table does not list it."""
+    slot = _SYSTEM_SLOTS.get(_fold_system(stored)) if not _is_missing(stored) else None
+    if slot is not None:
+        return slot[1]
+    if not _is_missing(stored):
+        key = _fold_system(stored)
+        if key not in _UNMAPPED_SYSTEMS_LOGGED:
+            _UNMAPPED_SYSTEMS_LOGGED.add(key)
+            logger.warning(
+                "alerts: system %r has no fixed colour in SYSTEM_COLOR_TABLE; drawn light grey", str(stored).strip()
+            )
+    return UNMAPPED_SYSTEM_COLOR
+
+
+def system_position(stored) -> int:
+    """Where a stored ``sistema`` value stacks: its row in the table; a system the table does
+    not list goes after every listed one."""
+    slot = _SYSTEM_SLOTS.get(_fold_system(stored)) if not _is_missing(stored) else None
+    return slot[0] if slot is not None else len(SYSTEM_COLOR_TABLE)
+
+
+def _stored_systems(frame: pd.DataFrame) -> pd.Series:
+    """The stored ``sistema`` column of an alerts frame (all missing when it has none)."""
+    if 'sistema' in frame.columns:
+        return frame['sistema']
+    return pd.Series(None, index=frame.index, dtype=object)
+
+
+def system_display_colors(stored: Iterable) -> Dict[str, str]:
+    """``{displayed label: fixed colour}`` for the systems in ``stored``. The charts name their
+    series by the translated label, but the colour comes from the stored value."""
     colors: Dict[str, str] = {}
-    for canonical, color in SISTEMA_COLORS.items():
-        colors[translate_system_label(canonical)] = color
+    for value in pd.unique(pd.Series(list(stored), dtype=object)):
+        colors.setdefault(translate_system_label(value), system_color(value))
     return colors
+
+
+def system_display_order(stored: Iterable) -> List[str]:
+    """The displayed labels of the systems in ``stored``, in the order the bar charts stack
+    them: the table's order, then the systems it does not list (by label)."""
+    position: Dict[str, int] = {}
+    for value in pd.unique(pd.Series(list(stored), dtype=object)):
+        label = translate_system_label(value)
+        position[label] = min(position.get(label, len(SYSTEM_COLOR_TABLE)), system_position(value))
+    return sorted(position, key=lambda label: (position[label], label.casefold()))
 
 # Operational state color mapping
 STATE_COLORS = {
@@ -244,10 +321,8 @@ def select_plottable_signals(feature_names: List[str]) -> tuple[List[str], List[
 # cards render at the same height regardless of fleet size.
 ALERTS_CHART_HEIGHT = 400
 
-# Pareto chart (Distribución por unidad) styling: bars are colored per system
-# (SISTEMA_COLORS) and PARETO_BAR_COLOR is the generic accent the treemap falls back
-# to; the cumulative-percentage line gets a contrasting color.
-PARETO_BAR_COLOR = '#355c7d'
+# Pareto chart (Distribución por unidad) styling: bars are colored per system (see
+# SYSTEM_COLOR_TABLE); the cumulative-percentage line gets a contrasting color.
 PARETO_LINE_COLOR = '#d08c60'
 # The "Otras (n)" bar stands for several units, so it is drawn neutral instead of
 # looking like one more unit.
@@ -274,9 +349,9 @@ def create_alerts_per_unit_chart(
     Create a Pareto chart of alerts per unit: units on the X-axis sorted by
     descending alert count (bars, primary Y-axis) with a cumulative-percentage
     line (secondary Y-axis, fixed 0-100%). Each bar is stacked by system, colored
-    with the shared system palette (so its height is still the unit's alert count);
-    the count above it is the unit's total and the system legend only shows when
-    the data has more than one system.
+    with the fixed system colours (so its height is still the unit's alert count);
+    the count above it is the unit's total. The chart has no legend: the treemap is
+    the colour reference and the hover names the system and its count.
 
     Progressive disclosure: the busiest units get their own bar until their running
     total reaches ``target_pct`` of all alerts (never more than ``max_bars`` bars);
@@ -372,23 +447,21 @@ def create_alerts_per_unit_chart(
         # of compressing toward the bottom as total alert count grows.
         axis_max = (max_count * 1.15) if max_count else 1
 
-        # Each unit's bar is stacked by system, in the palette the weekly chart and the
-        # treemap use, so a unit's total height is still its alert count. The "Otras (n)"
+        # Each unit's bar is stacked by system, in the fixed colours every system chart
+        # uses, so a unit's total height is still its alert count. The "Otras (n)"
         # aggregate spans several units and stays one neutral, hatched bar.
         unit_labels = counts['UnitId'].tolist()
         drawn_units = unit_labels[:-1] if has_others else unit_labels
         by_system = alerts_df[alerts_df['UnitId'].isin(drawn_units)]
-        system_labels = (
-            by_system['sistema'] if 'sistema' in by_system.columns
-            else pd.Series(None, index=by_system.index, dtype=object)
-        ).map(translate_system_label)
+        stored_systems = _stored_systems(by_system)
         per_system = (
-            by_system.assign(_system_display=system_labels)
+            by_system.assign(_system_display=stored_systems.map(translate_system_label))
             .groupby(['UnitId', '_system_display']).size().unstack(fill_value=0)
             .reindex(drawn_units, fill_value=0)
         )
-        systems = sorted(per_system.columns)
-        system_colors = _treemap_root_colors(systems)
+        # Stacked in the colour table's order, each in its fixed colour (see SYSTEM_COLOR_TABLE).
+        systems = [label for label in system_display_order(stored_systems) if label in per_system.columns]
+        system_colors = system_display_colors(stored_systems)
         drawn_customdata = unit_customdata[:len(drawn_units)]
         selected = set(selected_units)
 
@@ -495,16 +568,12 @@ def create_alerts_per_unit_chart(
             ticksuffix='%',
             secondary_y=True,
         )
-        # As in the weekly chart, the system legend only appears once there is more
-        # than one system to tell apart.
+        # No legend: the treemap next to this chart is the colour reference, and the hover
+        # names the system and its count. The cumulative line is told by its axis title.
         fig.update_layout(
             template='plotly_white',
             barmode='stack',
-            showlegend=len(systems) >= 2,
-            legend=dict(
-                title=t("alerts_general.filter_system"),
-                orientation='h', x=1, y=1.0, xanchor='right', yanchor='bottom', font=dict(size=10),
-            ),
+            showlegend=False,
             height=ALERTS_CHART_HEIGHT,
             margin=dict(l=55, r=55, t=55, b=80),
             hovermode='x unified',
@@ -548,16 +617,17 @@ def create_alerts_per_month_chart(alerts_df: pd.DataFrame) -> go.Figure:
     try:
         # Count alerts per month and translated display system.
         alerts_per_month = alerts_df.copy()
-        alerts_per_month['_system_display'] = alerts_per_month['sistema'].map(translate_system_label)
+        stored_systems = _stored_systems(alerts_per_month)
+        alerts_per_month['_system_display'] = stored_systems.map(translate_system_label)
         alerts_per_month = alerts_per_month.groupby(
             ['Month', '_system_display']
         ).size().reset_index(name='Count')
         alerts_per_month['Month_str'] = alerts_per_month['Month'].astype(str)
-        
-        # Sort systems in reverse alphabetical order for consistent ordering
+
+        # Stack the systems in the colour table's order.
         alerts_per_month['_system_display'] = pd.Categorical(
             alerts_per_month['_system_display'],
-            categories=sorted(alerts_per_month['_system_display'].unique(), reverse=True),
+            categories=system_display_order(stored_systems),
             ordered=True
         )
         alerts_per_month = alerts_per_month.sort_values('_system_display')
@@ -572,7 +642,7 @@ def create_alerts_per_month_chart(alerts_df: pd.DataFrame) -> go.Figure:
             labels={'Month_str': t("tab_mantenciones_general.mes"), 'Count': t("alerts_charts.numero_de_alertas"), '_system_display': t("alerts_general.filter_system")},
             template='plotly_white',
             height=500,
-            color_discrete_map=_system_colors()
+            color_discrete_map=system_display_colors(stored_systems)
         )
         # Horizontal, compact legend at top right
         fig.update_layout(
@@ -606,6 +676,7 @@ def create_alerts_per_month_chart(alerts_df: pd.DataFrame) -> go.Figure:
 def create_alerts_per_week_chart(
     alerts_df: pd.DataFrame, selected_week: Optional[str] = None, week_range: Optional[tuple] = None,
     mark_empty_weeks: bool = False,
+    show_legend: bool = True,
 ) -> go.Figure:
     """Create a weekly stacked alert evolution chart.
 
@@ -615,6 +686,12 @@ def create_alerts_per_week_chart(
     filtering on another dimension thins the bars without dropping weeks off the axis.
     ``mark_empty_weeks`` writes a "0" on the axis of every week without alerts, so an empty
     week reads as a value rather than as a missing bar.
+
+    Each system is stacked in the colour table's order and drawn in its fixed colour
+    (see SYSTEM_COLOR_TABLE). ``show_legend=False`` drops the legend where another chart
+    already explains the colours (Vista General, next to the treemap); the hover still
+    names the system and its count. Resumen > Unidad keeps the default, since nothing
+    explains the colours there.
     """
     if alerts_df is None or alerts_df.empty:
         return go.Figure().add_annotation(text=t("alerts_charts.no_hay_alertas_para_el_periodo"), x=0.5, y=0.5, showarrow=False)
@@ -622,7 +699,8 @@ def create_alerts_per_week_chart(
     timestamp = pd.to_datetime(frame.get('Timestamp'), errors='coerce')
     frame = frame.loc[timestamp.notna()].copy()
     frame['_week_start'] = timestamp.loc[frame.index].dt.to_period('W-SUN').dt.start_time
-    frame['_system_display'] = frame.get('sistema', '').map(translate_system_label)
+    stored_systems = _stored_systems(frame)
+    frame['_system_display'] = stored_systems.map(translate_system_label)
     grouped = frame.groupby(['_week_start', '_system_display']).size().reset_index(name='Count')
     first_week, last_week = frame['_week_start'].min(), frame['_week_start'].max()
     if week_range is not None:
@@ -631,7 +709,7 @@ def create_alerts_per_week_chart(
             first_week = min(first_week, extent.min().to_period('W-SUN').start_time)
             last_week = max(last_week, extent.max().to_period('W-SUN').start_time)
     weeks = pd.date_range(first_week, last_week, freq='7D')
-    systems = sorted(frame['_system_display'].dropna().unique())
+    systems = system_display_order(stored_systems)
     full = pd.MultiIndex.from_product([weeks, systems], names=['_week_start', '_system_display']).to_frame(index=False)
     grouped = full.merge(grouped, how='left', on=['_week_start', '_system_display']).fillna({'Count': 0})
     grouped['Semana'] = grouped['_week_start'].dt.strftime('%d/%m')
@@ -647,7 +725,8 @@ def create_alerts_per_week_chart(
         barmode='stack',
         text='_label',
         labels={'Semana': t("alerts_charts.week"), 'Count': t("erp.source.alertas"), '_system_display': t("alerts_general.filter_system")},
-        color_discrete_map=_system_colors(),
+        color_discrete_map=system_display_colors(stored_systems),
+        category_orders={'_system_display': systems},
         template='plotly_white',
         height=ALERTS_CHART_HEIGHT,
         custom_data=['_week_start_iso'],
@@ -667,7 +746,7 @@ def create_alerts_per_week_chart(
     # A single-system client sees every stacked bar in one color anyway, so
     # the "Sistema" legend is redundant - only show it once there's more
     # than one system to actually distinguish.
-    show_legend = len(systems) >= 2
+    show_legend = show_legend and len(systems) >= 2
     fig.update_layout(
         margin=dict(l=40, r=10, t=14 if show_legend else 8, b=48),
         showlegend=show_legend,
@@ -1227,23 +1306,6 @@ def _subsystem_label(value) -> str:
     return t_or(f"alerts_charts.subsystem_{key}", fallback)
 
 
-def _treemap_root_colors(root_labels) -> Dict[str, str]:
-    """Assign a stable color per treemap root (system) label. Known systems keep the
-    shared SISTEMA_COLORS palette; unrecognized ones (a future client's system names)
-    cycle a qualitative palette instead of all collapsing onto one fallback color."""
-    palette = plotly.colors.qualitative.D3
-    colors: Dict[str, str] = {}
-    next_index = 0
-    system_colors = _system_colors()
-    for label in sorted(set(root_labels)):
-        if label in system_colors:
-            colors[label] = system_colors[label]
-            continue
-        colors[label] = palette[next_index % len(palette)]
-        next_index += 1
-    return colors
-
-
 def _text_color_on(background: str) -> str:
     """Dark or white text, whichever reads on a ``#rrggbb`` background."""
     red, green, blue = (int(background.lstrip('#')[i:i + 2], 16) / 255 for i in (0, 2, 4))
@@ -1310,7 +1372,9 @@ def create_system_signal_treemap(
 
         total = len(frame)
         leaves = frame.groupby(['_system', '_subsystem', '_signal_key'], sort=False).size().reset_index(name='Count')
-        root_colors = _treemap_root_colors(leaves['_system'])
+        # Each system root keeps its fixed colour (SYSTEM_COLOR_TABLE); the subsystem and
+        # signal cells below it are lighter tints of it.
+        root_colors = system_display_colors(_stored_systems(frame))
 
         def signal_label(key: str) -> str:
             return t("alerts_report.sin_senal_registrada") if key == NO_SIGNAL_KEY else FEATURE_NAMES_ES.get(key, key)
@@ -1345,7 +1409,7 @@ def create_system_signal_treemap(
         system_totals = leaves.groupby('_system', sort=False)['Count'].sum().sort_values(ascending=False)
         for system_index, (system, system_count) in enumerate(system_totals.items()):
             system_id = str(system_index)
-            base_color = root_colors.get(system, PARETO_BAR_COLOR)
+            base_color = root_colors.get(system, UNMAPPED_SYSTEM_COLOR)
             system_line = f"<b>{dim_system}:</b> {system}"
             system_leaves = leaves[leaves['_system'] == system]
             leaf_active = [leaf_in_selection(system, key) for key in system_leaves['_signal_key']]

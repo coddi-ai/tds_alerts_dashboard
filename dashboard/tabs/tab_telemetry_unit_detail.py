@@ -1,151 +1,82 @@
-"""Hierarchical telemetry unit detail layout."""
+"""Telemetry unit detail: why the unit is in its status and what supports it (spec R6–R10).
+
+Context bar, status banner, "Por qué" card with the checklist, then a master–detail explorer: the component
+and group tree on the left, and on the right the verdict of the chosen signal, its evidence chart and three
+context tiles. The right pane is rendered by the callbacks of ``telemetry_callbacks``.
+"""
 
 from src.i18n import t
-from dashboard.components.labels import status_label
-from dash import html, dcc, dash_table
+from dash import html, dcc
 import dash_bootstrap_components as dbc
 
 
-def _state_rules(column: str = "system_status") -> list:
-    """Row styling by status. The tables hold the translated status text, so the rules match
-    the label of the language being served (computed per render, not at import)."""
-    return [
-        {"if": {"filter_query": '{%s} = "%s"' % (column, status_label("Anormal"))}, "backgroundColor": "rgba(220,53,69,.10)", "color": "#b42318", "fontWeight": "600"},
-        {"if": {"filter_query": '{%s} = "%s"' % (column, status_label("Alerta"))}, "backgroundColor": "rgba(245,158,11,.12)", "color": "#8a5a00", "fontWeight": "600"},
-        {"if": {"filter_query": '{%s} = "%s"' % (column, status_label("InsufficientData"))}, "backgroundColor": "rgba(149,165,166,.15)", "color": "#657174"},
-        {"if": {"filter_query": '{%s} = "%s"' % (column, status_label("Normal"))}, "color": "#247a3d"},
-    ]
-
-
 def create_telemetry_unit_detail_layout() -> html.Div:
-    """Create the unit -> system -> signal report flow."""
     return html.Div([
-        dbc.Card([
-            dbc.CardHeader([
-                html.H5([html.I(className="fas fa-fingerprint me-2"), t("tab_telemetry_unit_detail.resumen_de_la_unidad")], className="mb-0")
-            ], className="bg-light"),
-            dbc.CardBody([
-                dbc.Row([
-                    dbc.Col([
-                        html.Label(t("tab_alerts_detail.unidad"), className="fw-bold small"),
-                        dcc.Dropdown(
-                            id="telemetry-detail-unit-selector",
-                            placeholder=t("tab_telemetry_unit_detail.seleccione_una_unidad"),
-                            clearable=False,
-                            searchable=True,
-                        ),
-                    ], md=4),
-                    dbc.Col([
-                        html.Div(t("tab_telemetry_unit_detail.caso_seleccionado"), className="small text-muted fw-bold"),
-                        html.Div(t("tab_telemetry_unit_detail.el_estado_y_la_recomendacion_corresponden"), className="small text-muted mt-1"),
-                    ], md=8),
-                ]),
-                html.Div(id="telemetry-detail-ai-comment", className="mt-3"),
-            ]),
-        ], className="shadow-sm mb-4"),
+        # Selection chain (unchanged semantics): component -> group -> signal.
+        dcc.Store(id="telemetry-detail-component"),
+        dcc.Store(id="telemetry-detail-group"),
+        dcc.Store(id="telemetry-detail-signal"),
+        dcc.Store(id="telemetry-detail-groups-expanded"),
+        dcc.Store(id="telemetry-detail-components-expanded"),
+        dcc.Store(id="telemetry-signals-expanded"),                       # the group list's "other signals" are open
+        dcc.Store(id="telemetry-evidence-view", storage_type="session"),  # the evidence tab outlives signal / unit changes
 
         html.Div([
-            html.H4([html.I(className="fas fa-cogs me-2"), t("tab_telemetry_unit_detail.estado_por_sistema")], className="text-primary mb-2 mt-4 pb-2 border-bottom"),
-            html.P(t("tab_telemetry_unit_detail.revise_el_estado_de_todos_los"), className="text-muted mb-3"),
-        ]),
-        dbc.Card([
-            dbc.CardBody([
-                dbc.Row([
-                    dbc.Col(html.Label(t("tab_telemetry_unit_detail.sistema_seleccionado"), className="small fw-bold"), md=3),
-                    dbc.Col(dcc.Dropdown(id="telemetry-detail-system-selector", placeholder=t("tab_telemetry_unit_detail.seleccione_un_sistema"), clearable=False), md=9),
-                ], className="align-items-center mb-3"),
-                dcc.Loading(
-                    dash_table.DataTable(
-                        id="telemetry-detail-system-table",
-                        columns=[
-                            {"name": t("tab_alerts_detail.sistema"), "id": "system"},
-                            {"name": t("tab_telemetry_fleet.estado"), "id": "system_status"},
-                            {"name": t("tab_telemetry_unit_detail.senales_afectadas"), "id": "signals_in_alert", "type": "numeric"},
-                            {"name": t("tab_telemetry_unit_detail.senal_principal"), "id": "top_signal_display"},
-                        ],
-                        data=[],
-                        row_selectable="single",
-                        selected_rows=[],
-                        sort_action="native",
-                        page_size=10,
-                        style_table={"overflowX": "auto"},
-                        style_header={"backgroundColor": "#34495e", "color": "white", "fontWeight": "bold", "textAlign": "center"},
-                        style_cell={"textAlign": "center", "padding": "10px", "fontSize": "14px", "whiteSpace": "normal", "height": "auto"},
-                        style_cell_conditional=[
-                            {"if": {"column_id": "system"}, "textAlign": "left", "fontWeight": "600"},
-                            {"if": {"column_id": "top_signal_display"}, "textAlign": "left"},
-                        ],
-                        style_data_conditional=_state_rules() + [{"if": {"state": "active"}, "border": "2px solid #2f80ed"}],
-                    ),
-                    type="circle",
-                ),
-            ]),
-        ], className="shadow-sm mb-3"),
-        dcc.Loading(html.Div(id="telemetry-detail-system-analysis"), type="circle"),
+            html.Label(t("tab_alerts_detail.unidad"), htmlFor="telemetry-detail-unit-selector", className="tg-field__label"),
+            html.Div(dcc.Dropdown(id="telemetry-detail-unit-selector",
+                                  placeholder=t("tab_telemetry_unit_detail.seleccione_una_unidad"),
+                                  clearable=False, searchable=True), className="tg-context__select"),
+            html.Div([
+                html.Button(html.I(className="fas fa-chevron-left", **{"aria-hidden": "true"}), id="telemetry-detail-prev",
+                            n_clicks=0, type="button", className="tg-icon-button",
+                            **{"aria-label": t("telemetry_health.unit_previous")}),
+                html.Button(html.I(className="fas fa-chevron-right", **{"aria-hidden": "true"}), id="telemetry-detail-next",
+                            n_clicks=0, type="button", className="tg-icon-button",
+                            **{"aria-label": t("telemetry_health.unit_next")}),
+                html.Span(id="telemetry-detail-position", className="tg-context__caption"),
+            ], id="telemetry-detail-nav", className="tg-context__nav"),
+        ], className="tg-card tg-context"),
+
+        html.Div(id="telemetry-detail-unit-header"),
+        dcc.Loading(html.Div(id="telemetry-detail-unit-why"), type="circle"),
 
         html.Div([
-            html.H4([html.I(className="fas fa-wave-square me-2"), t("tab_telemetry_unit_detail.senales_del_sistema")], className="text-primary mb-2 mt-4 pb-2 border-bottom"),
-            html.P(t("tab_telemetry_unit_detail.seleccione_una_senal_para_abrir_unicamente"), className="text-muted mb-3"),
-        ]),
-        dbc.Card([
-            dbc.CardBody([
-                dbc.Row([
-                    dbc.Col(html.Label(t("tab_telemetry_unit_detail.senal_seleccionada"), className="small fw-bold"), md=3),
-                    dbc.Col(dcc.Dropdown(id="telemetry-detail-signal-selector", placeholder=t("tab_telemetry_unit_detail.seleccione_una_senal"), clearable=False), md=9),
-                ], className="align-items-center mb-3"),
-                dcc.Loading(
-                    dash_table.DataTable(
-                        id="telemetry-detail-signal-table",
-                        columns=[
-                            {"name": t("tab_telemetry_unit_detail.senal"), "id": "signal"},
-                            {"name": t("tab_telemetry_fleet.estado"), "id": "status"},
-                            {"name": t("tab_telemetry_unit_detail.fuera_de_rango"), "id": "abnormal_pct_display"},
-                            {"name": t("tab_telemetry_unit_detail.eventos"), "id": "total_events", "type": "numeric"},
-                            {"name": t("tab_telemetry_unit_detail.episodio_max_min"), "id": "longest_episode", "type": "numeric"},
-                            {"name": t("tab_telemetry_unit_detail.tendencia"), "id": "trend_direction"},
-                            {"name": "signal_raw", "id": "signal_raw"},
-                        ],
-                        data=[],
-                        row_selectable="single",
-                        selected_rows=[],
-                        sort_action="native",
-                        page_size=15,
-                        style_table={"overflowX": "auto"},
-                        style_header={"backgroundColor": "#34495e", "color": "white", "fontWeight": "bold", "textAlign": "center"},
-                        style_cell={"textAlign": "center", "padding": "9px", "fontSize": "13px", "whiteSpace": "normal", "height": "auto"},
-                        style_cell_conditional=[
-                            {"if": {"column_id": "signal"}, "textAlign": "left", "fontWeight": "600"},
-                            {"if": {"column_id": "signal_raw"}, "display": "none"},
-                        ],
-                        style_data_conditional=[
-                            *[rule for rule in _state_rules("status") if "color" in rule and "backgroundColor" in rule],
-                            {"if": {"state": "active"}, "border": "2px solid #2f80ed"},
-                        ],
-                    ),
-                    type="circle",
-                ),
-            ]),
-        ], className="shadow-sm mb-3"),
-        html.Div([
-            html.H4([html.I(className="fas fa-chart-line me-2"), t("tab_telemetry_unit_detail.evidencia_de_la_senal_seleccionada")], className="text-primary mb-2 mt-4 pb-2 border-bottom"),
-            # W34-09: simplified view — starts at 1 day, no event overlays;
-            # the buttons below only change the window width, never
-            # unit/sistema/señal.
-            html.P(t("tab_telemetry_unit_detail.serie_temporal_con_limites_y_tendencia"), className="text-muted mb-2"),
-            dbc.RadioItems(
-                id="telemetry-detail-window-days",
-                options=[
-                    {"label": t("tab_telemetry_unit_detail.1_dia"), "value": 1},
-                    {"label": t("tab_telemetry_unit_detail.7_dias"), "value": 7},
-                    {"label": t("tab_telemetry_unit_detail.30_dias"), "value": 30},
-                ],
-                value=1,
-                inline=True,
-                className="btn-group mb-3",
-                inputClassName="btn-check",
-                labelClassName="btn btn-outline-primary btn-sm",
-                labelCheckedClassName="active",
-            ),
-        ]),
-        dcc.Loading(html.Div(id="telemetry-detail-signal-cards"), type="circle"),
-    ])
+            html.Div(dcc.Loading(html.Div(id="telemetry-detail-tree"), type="circle"), className="tg-explorer__left"),
+            html.Div([
+                html.Div(id="telemetry-group-card"),
+                html.Div(id="telemetry-evidence-group"),
+                html.Div([
+                    html.H3(id="telemetry-evidence-title", className="tg-card__title"),
+                    html.Div(id="telemetry-evidence-switcher"),
+                    html.Div(id="telemetry-evidence-subtitle", className="tg-card__sub"),
+                    html.Div([
+                        html.Div([
+                            html.Label(t("telemetry_health.window_label"), htmlFor="telemetry-evidence-window", className="tg-field__label"),
+                            dbc.RadioItems(id="telemetry-evidence-window",
+                                           options=[{"label": t(f"telemetry_health.window_{n}"), "value": n}
+                                                    for n in (14, 30, 60, 90)],
+                                           value=30, className="btn-group tg-segmented", inputClassName="btn-check",
+                                           labelClassName="btn btn-outline-primary btn-sm", labelCheckedClassName="active"),
+                        ], className="tg-field", id="telemetry-evidence-window-field"),
+                        html.Div([
+                            html.Label(t("telemetry_health.smoothing_label"), htmlFor="telemetry-evidence-smooth", className="tg-field__label"),
+                            dbc.RadioItems(id="telemetry-evidence-smooth",
+                                           options=[{"label": t("telemetry_health.smoothing_6"), "value": 6},
+                                                    {"label": t("telemetry_health.smoothing_12"), "value": 12}],
+                                           value=6, className="btn-group tg-segmented", inputClassName="btn-check",
+                                           labelClassName="btn btn-outline-primary btn-sm", labelCheckedClassName="active"),
+                        ], className="tg-field", id="telemetry-evidence-smooth-field", style={"display": "none"}),
+                        html.Div(dbc.Checkbox(id="telemetry-evidence-readings", label=t("telemetry_health.show_readings"), value=True,
+                                              className="tg-controls__check"),
+                                 id="telemetry-evidence-readings-field", style={"display": "none"}),
+                        html.Div(dbc.Checkbox(id="telemetry-evidence-minmax", label=t("telemetry_health.show_minmax"), value=False,
+                                              className="tg-controls__check"),
+                                 id="telemetry-evidence-minmax-field", style={"display": "none"}),
+                        html.Div(id="telemetry-evidence-badge", className="tg-badge-slot"),
+                    ], className="tg-controls"),
+                    dcc.Loading(html.Div(id="telemetry-evidence-chart"), type="circle"),
+                ], className="tg-card tg-evidence"),
+                html.Div(id="telemetry-evidence-tiles", className="tg-ctx-row"),
+            ], className="tg-explorer__right"),
+        ], className="tg-explorer"),
+    ], className="tg-page")

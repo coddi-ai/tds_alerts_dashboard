@@ -43,6 +43,62 @@ The dashboard expects processed data under `data/{technique}/{layer}/{client}/` 
 missing, `dashboard/app.py` automatically syncs it from S3 via `src/data/s3_downloader.py`. If you
 already have a `data/` folder, it's used as-is and no sync happens.
 
+The EMIN historical tab reads the immutable weekly package from
+`data/fleet_history/golden/emin/{YYYY-Www}/`, mirrored from
+`s3://teck-cda-datasource/MultiTechnique Alerts/fleet_history/golden/emin/{YYYY-Www}/` by the same
+S3 sync used by the other tabs. Each week contains versioned `manifest`, `daily`, `observed`, and
+compressed `dashboard` files plus `latest.json`. The dashboard chooses the pointer with the newest
+capture time. The current read model contract is `coddi.emin.historical-dashboard.v2`, produced by
+`Analisis_Historico_Flota`; it contains precomputed fleet views for all units, weekly/monthly/quarterly/
+historical variation, criticality windows, equipment movements, component contributions, and evidence
+classifications. The reader remains compatible with v1 for existing packages; the fleet variation view
+is available after the data repo publishes and syncs v2. The tab resolves package file references and
+renders the selected view; scoring, ordering, aggregation, and event classification belong to the
+producer. A package from before v1 must be republished by the data repo.
+
+The EMIN `condition_model` v2 is an optional, separately marked Beta read model inside the producer's
+precomputed report. It carries the source alert run ID and SHA-256 digests for the alert CSV, its
+manifest, source columns, and the base package files. The reader checks the model version, unit roster,
+cutoff, dates, and digest shapes before exposing it; older packages without this block continue to use
+the existing historical page. The dashboard renders the producer's score, levels, weekly changes,
+group scopes, evidence, and source-date markers. It never scores or joins source records itself.
+
+The Beta score sums active conditions at 1, 2, or 3 points. It accepts health, safety, operational
+condition, and fluid alerts; it excludes connectivity, operator-conduct, administrative-compliance,
+scheduled-maintenance, and unclassified severity rows. Confirmed alert-to-oil links contribute the
+greater of the two signals. A quiet week carries known conditions forward. An executed replacement with
+a specific component and reference can close older conditions for that component. Source dates describe
+the newest located record and do not certify full reporting coverage. See the producer's
+`METODOLOGIA_EMIN.md` for the complete rule set and examples. This Beta is for verification and must
+not be read as a probability of failure or an adopted operational priority without maintenance review.
+
+The fleet overview plots every unit with comparable observations: previous-period average on the
+horizontal axis, selected-period average on the vertical axis, and color for improved, worsened, or
+stable. Priority units receive larger markers and labels; units without a valid comparison are counted,
+and the full roster remains below the chart. Weekly, monthly, quarterly, and historical controls are
+shared with equipment detail, where the chart shows precomputed period deltas around zero. Weekly event
+references persist from the start of the ISO week through the selected cutoff. If the package does not
+cover a comparable prior quarter, the quarter view explicitly reports insufficient coverage.
+The criticality cards use the same selected calendar period as the fleet map. Opening a point or a
+criticality card carries that period into the equipment detail.
+
+The fleet cutoff selector uses `catalog.iso_week_cutoffs` from the producer and shows one selection
+per ISO week, labeled with the last included date (for example, `2026-W48 · datos hasta 25-11-2026 · parcial`).
+That date is the latest package cutoff available within the week; the producer marks a cutoff as
+partial when it falls before Sunday. The page summary also reports the selected ISO week and the
+number of weeks available, while the evidence panel is labeled as history through that cutoff. The
+variation map reuses Predictivo's red/yellow/green background palette for
+worsening, stable, and improving areas around the no-change diagonal. Its stable band follows the
+producer's published `variation_stability_tolerance`; the dashboard only renders that value. A
+horizontal point-color legend remains visible below the plot, and the coverage count sits above the
+data area so it does not hide units. On narrow screens, labels are limited to the selected period's
+five highest-priority units and edge labels move inward; all comparable points remain selectable.
+
+Equipment detail also shows the producer's cumulative weekly heuristic score. Each increment is the
+mean observed score for one ISO week, so persistent daily snapshots are not counted seven times.
+Weeks without observations appear as gaps and are never treated as zero; the total is an explanatory
+heuristic, not a failure probability.
+
 ### 4. Start Dashboard
 
 ```bash

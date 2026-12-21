@@ -71,12 +71,10 @@ def test_catalogue_survives_reimport_of_every_known_importer():
     import importlib
 
     import dashboard.components.alerts_charts as alerts_charts
-    import dashboard.components.telemetry_charts as telemetry_charts
     import dashboard.components.predictive_config as predictive_config
 
     before = dict(SIGNAL_LABELS)
     importlib.reload(alerts_charts)
-    importlib.reload(telemetry_charts)
     importlib.reload(predictive_config)
     after = dict(SIGNAL_LABELS)
 

@@ -52,8 +52,21 @@ def _days_of(values: pd.Series) -> set[date]:
     return set(parsed.dropna().dt.date)
 
 
+# Another name a table may give a configured date column: the V2 alert tables date an alert by
+# `first_observed_at` where the weekly alert files say `Timestamp`.
+_COLUMN_ALIASES = {"Timestamp": ("first_observed_at",)}
+
+
+def _parquet_column(path: Path, column: str) -> str:
+    import pyarrow.parquet as pq
+
+    names = set(pq.ParquetFile(path).schema_arrow.names)
+    return next((name for name in (column, *_COLUMN_ALIASES.get(column, ())) if name in names), column)
+
+
 def _read_column(path: Path, column: str) -> pd.Series:
     if path.suffix == ".parquet":
+        column = _parquet_column(path, column)
         return pd.read_parquet(path, columns=[column])[column]
     if path.suffix == ".csv":
         return pd.read_csv(path, usecols=[column], dtype=str)[column]

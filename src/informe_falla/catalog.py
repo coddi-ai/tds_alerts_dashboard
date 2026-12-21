@@ -252,7 +252,7 @@ SUBSISTEMAS_FUERA_DEL_SISTEMA = {
 LIMITES_MENSAJE = {"diagnostico": (2, 35), "causa_probable": (2, 30), "acciones": (2, 45)}
 # Diagnostico y causa probable de las secciones Aceite y Detenciones (secciones.py): mas espacio que el Resumen,
 # porque cada una analiza sus antecedentes.
-LIMITES_SECCION = {"diagnostico": (3, 55), "causa_probable": (3, 55)}
+LIMITES_SECCION = {"diagnostico": (3, 65), "causa_probable": (3, 65)}
 MAX_ACCIONES = 2
 MAX_HIPOTESIS = 2   # causas probables del Resumen: dos solo cuando las secciones apuntan a causas distintas
 

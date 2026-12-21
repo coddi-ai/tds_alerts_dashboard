@@ -19,7 +19,7 @@ def create_layout(client: str = 'cda') -> html.Div:
                 ], className="text-primary mb-1"),
                 html.P(
                     t("tab_telemetry.monitoreo_de_salud_de_flota_basado"),
-                    className="text-muted"
+                    className="text-muted", id="telemetry-page-subtitle"
                 )
             ], xs=12, sm=True),
             # Evaluation reference + "Fuentes de Datos" button/popover (update_telemetry_source_status).
@@ -32,6 +32,9 @@ def create_layout(client: str = 'cda') -> html.Div:
         # Availability notice is populated from the selected client's data.
         html.Div(id='telemetry-availability-notice', className="mb-4"),
 
+        # Paused-feed notice: Vista de Flota only (update_feed_banner).
+        html.Div(id='telemetry-feed-banner'),
+
         # Internal Tabs
         dcc.Tabs(
             id='telemetry-health-tabs',
@@ -40,17 +43,17 @@ def create_layout(client: str = 'cda') -> html.Div:
                 dcc.Tab(
                     label=t("tab_telemetry.vista_de_flota"),
                     value='fleet-overview',
-                    className='custom-tab',
-                    selected_className='custom-tab--selected'
+                    className='tg-tab',
+                    selected_className='tg-tab--selected'
                 ),
                 dcc.Tab(
                     label=t("tab_telemetry.detalle_de_unidad"),
                     value='unit-detail',
-                    className='custom-tab',
-                    selected_className='custom-tab--selected'
+                    className='tg-tab',
+                    selected_className='tg-tab--selected'
                 )
             ],
-            className='mb-4'
+            className='tg-tabs mb-4'
         ),
 
         # Navigation context shared by the fleet and unit detail views.

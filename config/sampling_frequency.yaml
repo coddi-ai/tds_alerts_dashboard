@@ -7,15 +7,78 @@
 # PLACEHOLDER VALUES. The 15 / 30 / 60 day groups, the 80 % / 100 % thresholds and the mapping
 # below are the proposal from the requirement ("Motor 15, Transmisión 30, Mando Final 60"), applied
 # to the machine types present in today's data. They are meant to be tuned empirically; use the
-# "Promedio histórico entre muestras" of each group in the panel to calibrate them.
+# "promedio histórico" of each group in the panel's "Criterios de Criticidad" card to calibrate them.
 # ----------------------------------------------------------------------------------------------
 
 # Criticality groups. The key is only an identifier used by the mapping below; the interval is what
-# counts. Change `days` to change the interval (the panel labels follow: "Cada 20 días", ...).
+# counts. The panel measures in two ways (the "Días | Horas" toggle) and each group holds both:
+#   days   calendar days since the last sample          (Días mode)
+#   hours  hours the machine operated since it, from    (Horas mode)
+#          the hour meter (src/data/hourmeter_pipeline.py)
+# Change a value to change the interval (the labels follow: "Cada 20 días", "Cada 300 h", ...).
+# If one group has `hours`, all must. The hours are PLACEHOLDERS like the rest of this file (250 / 500 /
+# 1000 h are about 15 / 30 / 60 days at a full 16 h a day; real utilization is ~4 h a day, so expect
+# fewer overdue components in Horas): calibrate them with the "promedio histórico" of the criteria card.
 groups:
-  A: { days: 15 }
-  B: { days: 30 }
-  C: { days: 60 }
+  A: { days: 15, hours: 250 }
+  B: { days: 30, hours: 500 }
+  C: { days: 60, hours: 1000 }
+
+# Rules of one client (the client's id, any case). They apply to that client only; every other client
+# keeps the global `mapping` at the bottom of this file.
+#   default_group  the group of every component of the client that no other rule names. Without it, a
+#                  component that the global `mapping` does not list is not shown in the panel.
+#   components     the client's own mapping, independent of the machine type: component name -> group.
+#                  The name is the component's own name (`componentName`, the one the panel prints), compared
+#                  ignoring case, accents and repeated spaces and NOTHING else: "transmision" covers
+#                  "TRANSMISIÓN" but not "TRANSMISIÓN SWING TRASERA" (no prefix or pattern matching).
+#                  It is NOT `componentNameNormalized`: ENEX's Gold file folds every "transmision ..." into
+#                  plain "transmision" (and "mando final derecho" into "mando final"), so that column
+#                  cannot tell a transmission from a swing / propel / crowd transmission.
+#
+# ENEX: its own sampling schedule (documentation/pdf_oil/enex_intervalos_propuestos.xlsx, sheet "Mapeo
+# por componente"). Motor diesel, transmisión, convertidor and sistema hidráulico are 250 h / 15 days
+# (group A); every other mine component and every plant component is 30 days (group B, the default).
+# The group C (60 days) is not used. The 500 h of group B is the group's own equivalence: ENEX defines
+# its 30-day components in days only (assumption pending confirmation). The chancado area has no
+# intervals from the client yet: it follows the default (30 days) meanwhile.
+clients:
+  enex:
+    default_group: B
+    components:
+      motor diesel: A
+      motor diesel delantero: A
+      motor diesel trasero: A
+      transmision: A
+      convertidor: A
+      sistema hidraulico: A
+
+# Optional overrides for the rows they match. Each entry names who it applies to - any of `client`,
+# `unitId`, `machineName`, `componentNormalized`, at least one - and what it changes:
+#   group          the criticality group of those rows (needs a `componentNormalized`);
+#   days / hours   the interval that replaces the group's.
+# Names are matched ignoring case and accents; `unitId` is compared in its normalized form (uppercase,
+# "-" and spaces as "_"), so `HLT-055` and `hlt 055` are `HLT_055`, and `componentNormalized` is the oil
+# data's `componentNameNormalized`.
+#
+# Which group a component gets, the most specific rule first:
+#   client + unit + component, client + machine + component, machine + component, the client's own
+#   `components` mapping above (client + component; an override of that very specificity wins), component
+#   alone, the client's `default_group`, and last the global `mapping` at the bottom.
+# For an interval (`days` / `hours`) the most specific entry wins, field by field: client + unit + component,
+# ..., component alone (then, going down, unit alone, machine alone and client alone); of two equally
+# specific ones the last listed wins. Example (a truck's engine every 125 h):
+#     - { machineName: camion, componentNormalized: motor diesel, hours: 125 }
+overrides:
+  # ENEX: the hydraulic system of these two units is every 30 days, the others of their machine types are
+  # every 250 h (sheet "Excepciones por equipo").
+  - { client: enex, unitId: HLT055, componentNormalized: hidraulico, group: B }
+  - { client: enex, unitId: WDZ007, componentNormalized: hidraulico, group: B }
+
+# Hours data (Horas mode): the panel warns when the pipeline's file is older than this many hours or its
+# last run failed ("Datos de horas con más de 48 horas de antigüedad").
+hours_data:
+  stale_after_hours: 48
 
 # Status thresholds on "Intervalo Consumido" = days since the last sample / group days * 100:
 #   below `proxima_pct`            -> Al día

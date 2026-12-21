@@ -211,25 +211,36 @@ def sync_client(
     write_backfill_marker: bool = False,
     delete_stale: bool = True,
     dataset: S3Dataset = ALERTS_DATASET,
+    first_publication_ok: bool = False,
 ) -> SyncResult:
     """Make the client's S3 prefix equal to the local partitions of ``build``.
 
     ``require_backfill_marker`` is the weekly run's guard; ``write_backfill_marker`` is set by
     the backfill, once everything is uploaded. Raises `S3SyncError` when any upload failed
     (after attempting all of them) or the guard refuses. ``dataset`` selects the marker and the
-    keys this sync owns (alerts by default).
+    keys this sync owns (alerts by default). ``first_publication_ok``: the caller has checked that the build is
+    complete, so a client S3 holds nothing of may be published without a prior ``--backfill`` (the scheduled run).
     """
     client = build.client
     result = SyncResult(client=client)
-    if require_backfill_marker and not backfill_marker_exists(s3, config, client, dataset):
-        raise S3SyncError(
-            f"{client}: S3 has no complete {dataset.history} yet ({dataset.marker_file} missing under "
-            f"s3://{config.bucket}/{config.client_prefix(client)}/). Validate the local backfill and "
-            f"run it with --sync-s3 first."
-        )
-
     prefix = config.client_prefix(client)
     remote = _list_remote(s3, config.bucket, prefix)
+    if require_backfill_marker and not backfill_marker_exists(s3, config, client, dataset):
+        # A client S3 has never held (a new folder with its consolidated CSV) has no history to protect: its first
+        # scheduled run IS the backfill - the build always covers the whole CSV, and the caller only asks for this
+        # after the reconciliation found the partitions complete - so it publishes and writes the marker. A client
+        # S3 already holds partitions of, without the marker, is the case the guard exists for: still refused.
+        holds_partitions = any(dataset.layout_key.match(key[len(prefix) + 1:]) for key in remote)
+        if holds_partitions or not first_publication_ok:
+            raise S3SyncError(
+                f"{client}: S3 has no complete {dataset.history} yet ({dataset.marker_file} missing under "
+                f"s3://{config.bucket}/{config.client_prefix(client)}/). Validate the local backfill and "
+                f"run it with --sync-s3 first."
+            )
+        write_backfill_marker = True
+        logger.info("%s: first publication of the %s partitions: S3 holds none, so the marker is written",
+                    client, dataset.name)
+
     for rel, local in sorted(build.files.items()):
         key = f"{prefix}/{rel}"
         try:
@@ -297,6 +308,8 @@ def verify_client(
         if entry is None:
             problems.append(f"missing in S3: {key}")
             continue
+        if entry["Size"] == local.size and entry["ETag"] == local.md5:
+            continue  # the same bytes: nothing else to read (one listing, no HEAD per object)
         head = _head(s3, config.bucket, key) or {}
         metadata = head.get("Metadata", {})
         if entry["Size"] != local.size:
@@ -308,4 +321,87 @@ def verify_client(
     for key in sorted(remote):
         if key not in expected and dataset.layout_key.match(key[len(prefix) + 1:]):
             problems.append(f"extra in S3: {key}")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# The source CSV, brought up to date before a scheduled run
+# ---------------------------------------------------------------------------
+
+def refresh_source(s3, config: S3Config, client: str, local_path) -> str:
+    """Make the local ``consolidated_alerts.csv`` the one S3 holds, before the partitions are built from it.
+
+    The partitioner reads a local copy that nothing else keeps current between the app's start and its
+    pre-e-mail S3 mirror, so a run could build from a CSV hours older than the one the alert creation had
+    published (9 Dec 2026: capstone's CSV landed on S3 at 07:32 and the 08:00 run built from a copy that lacked
+    42 of its alerts). The rule is the mirror's (``S3Downloader``): same size and a local mtime not older than
+    the object's means up to date; otherwise it is downloaded whole to a temporary file next to it and swapped in
+    with one ``os.replace``, with the object's timestamp, so a reader never sees half a file and the mirror
+    agrees it is current. Only this one key is touched.
+
+    Returns ``"current"``, ``"downloaded"`` or ``"absent"`` (S3 has no CSV for the client: the local one, if any,
+    is left alone). Raises on an S3 error: building from a copy that could not be checked is not an option.
+    """
+    from pathlib import Path
+
+    local_path = Path(local_path)
+    key = f"{config.client_prefix(client)}/{layout.SOURCE_FILE}"
+    head = _head(s3, config.bucket, key)
+    if head is None:
+        return "absent"
+    size = head.get("ContentLength")
+    modified = head.get("LastModified")
+    if local_path.is_file():
+        stat = local_path.stat()
+        if stat.st_size == size and (modified is None or stat.st_mtime >= modified.timestamp()):
+            return "current"
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = local_path.with_name(f"{local_path.name}.tmp-{os.getpid()}")
+    try:
+        s3.download_file(config.bucket, key, str(tmp))
+        if modified is not None:
+            os.utime(tmp, (modified.timestamp(), modified.timestamp()))
+        os.replace(tmp, local_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    logger.info("%s: the source CSV was out of date: downloaded %s (%s bytes)", client, key, size)
+    return "downloaded"
+
+
+def _raise(message: str):
+    raise RuntimeError(message)
+
+
+def check_write_access(s3, config: S3Config) -> list[str]:
+    """What the credentials in use cannot do under the partitions prefix, as a list of problems (empty = all of it).
+
+    A run needs to list, read, WRITE, OVERWRITE and DELETE objects there (the same machine writes the same key every
+    run, and stale partitions are deleted); a policy that allows only the first writes of a key looks fine until the
+    second run. This puts one probe object, overwrites it, reads it back and deletes it, under a name no layout
+    key can match, so it can never be mistaken for a partition.
+    """
+    key = f"{config.prefix}/_access_probe_{os.getpid()}.txt"
+    problems: list[str] = []
+    steps = (
+        ("write", lambda: s3.put_object(Bucket=config.bucket, Key=key, Body=b"1")),
+        ("overwrite", lambda: s3.put_object(Bucket=config.bucket, Key=key, Body=b"2")),
+        ("list", lambda: key in _list_remote(s3, config.bucket, config.prefix) or _raise("the probe object is not listed")),
+        ("delete", lambda: s3.delete_objects(Bucket=config.bucket, Delete={"Objects": [{"Key": key}], "Quiet": True})),
+    )
+    written = False
+    for name, action in steps:
+        try:
+            action()
+            written = written or name == "write"
+        except Exception as exc:  # noqa: BLE001 - any refusal is the answer
+            problems.append(f"cannot {name} under s3://{config.bucket}/{config.prefix}/: {type(exc).__name__}: {exc}")
+            if name == "write":
+                break
+    if written and not any(p.startswith("cannot delete") for p in problems):
+        try:
+            if _head(s3, config.bucket, key) is not None:
+                problems.append(f"the probe {key} is still there after the delete")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"cannot read back under s3://{config.bucket}/{config.prefix}/: {type(exc).__name__}: {exc}")
     return problems

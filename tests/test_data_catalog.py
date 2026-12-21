@@ -40,17 +40,29 @@ def test_predictive_directory_without_component_csv_is_partial(tmp_path: Path):
     assert "no hay CSV" in probe.note
 
 
-def test_telemetry_partition_is_available_without_changing_files(tmp_path: Path):
-    partition = tmp_path / "telemetry" / "golden" / "cda" / "unit_health" / "year=2026" / "week=31"
-    partition.mkdir(parents=True)
-    source = partition / "part-000.parquet"
+def test_telemetry_health_views_are_probed_below_their_root(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("TELEMETRY_HEALTH_ROOT", raising=False)
+    gold = tmp_path / "_prueba_modelo_v2" / "telemetry" / "cda" / "gold"
+    source = gold / "health_snapshot" / "units" / "part-0.parquet"
+    source.parent.mkdir(parents=True)
     source.write_bytes(b"snapshot")
 
-    probe = build_client_availability("CDA", tmp_path)["telemetry_unit_health"]
+    probes = build_client_availability("CDA", tmp_path)
 
-    assert probe.status == "available"
-    assert probe.path == str(tmp_path / "telemetry" / "golden" / "cda" / "unit_health")
+    assert probes["telemetry_health_snapshot"].status == "available"
+    assert probes["telemetry_health_snapshot"].path == str(gold / "health_snapshot")
+    assert probes["telemetry_signal_daily"].status == "missing"
     assert source.read_bytes() == b"snapshot"
+    assert "telemetry_unit_health" not in probes
+
+
+def test_the_production_health_root_is_the_data_root(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TELEMETRY_HEALTH_ROOT", "")
+    daily = tmp_path / "telemetry" / "cda" / "gold" / "signal_daily" / "month=2026-11" / "part-0.parquet"
+    daily.parent.mkdir(parents=True)
+    daily.write_bytes(b"daily")
+
+    assert build_client_availability("CDA", tmp_path)["telemetry_signal_daily"].status == "available"
 
 
 def test_catalog_cache_can_be_refreshed_after_new_source(tmp_path: Path):

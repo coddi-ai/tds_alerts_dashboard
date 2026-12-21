@@ -8,16 +8,24 @@ atomically, and a partition the source no longer produces is removed. The curren
 week is just another week: it is regenerated on every run, so it is never stale.
 
 The source CSV is only ever read.
+
+`reconcile_client` is what the scheduled runs use (four a day, see ``src/data/partition_scheduler.py``): it
+compares the alerts of the CSV with the partitions and the index, by content and not by bytes (the bytes of
+a Parquet file depend on the pyarrow version that wrote it), and touches only what differs. If everything
+matches it writes nothing; otherwise it rebuilds the affected partitions and the index, checks again and says
+whether the client is ``complete``, ``repaired`` or ``incomplete``.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
 import shutil
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -267,6 +275,267 @@ def build_client(client: str, root: str | os.PathLike | None = None) -> BuildRes
         len(result.removed), time.perf_counter() - started,
     )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation: the CSV against the partitions and the index (what every scheduled run does)
+# ---------------------------------------------------------------------------
+
+STATUS_COMPLETE = "complete"
+STATUS_REPAIRED = "repaired"
+STATUS_INCOMPLETE = "incomplete"
+
+
+@dataclass
+class ReconcileReport:
+    """What one client's reconciliation found and did. ``status`` is the only thing a run is allowed to trust."""
+
+    client: str
+    status: str = STATUS_COMPLETE
+    source_rows: int = 0
+    partition_rows: int = 0
+    index_rows: int = 0
+    missing: int = 0        # alerts of the CSV that the partitions did not hold
+    extra: int = 0          # alerts the partitions held that the CSV does not
+    different: int = 0      # same FusionID, other content
+    index_missing: int = 0  # alerts of the CSV that the index did not list
+    index_extra: int = 0
+    rewritten: list[str] = field(default_factory=list)  # files written (partitions and index)
+    removed: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def repaired(self) -> int:
+        """Alerts that were wrong or absent before the run touched anything."""
+        return max(self.missing + self.extra + self.different, self.index_missing + self.index_extra)
+
+    @property
+    def ok(self) -> bool:
+        return self.status in (STATUS_COMPLETE, STATUS_REPAIRED)
+
+    def describe(self) -> str:
+        if self.status == STATUS_COMPLETE:
+            return f"complete ({self.source_rows} alerts, partitions and index match the CSV)"
+        if self.status == STATUS_REPAIRED:
+            return (
+                f"repaired {self.repaired} alert(s) (missing {self.missing}, extra {self.extra}, "
+                f"different {self.different}, not in the index {self.index_missing}); "
+                f"{len(self.rewritten)} file(s) rewritten, {len(self.removed)} removed; now {self.source_rows} alerts"
+            )
+        return (
+            f"INCOMPLETE: CSV {self.source_rows} alerts, partitions {self.partition_rows}, index {self.index_rows}; "
+            + "; ".join(self.problems[:5])
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "status": self.status, "source_rows": self.source_rows, "partition_rows": self.partition_rows,
+            "index_rows": self.index_rows, "missing": self.missing, "extra": self.extra,
+            "different": self.different, "index_missing": self.index_missing, "index_extra": self.index_extra,
+            "repaired": self.repaired, "rewritten": len(self.rewritten), "removed": len(self.removed),
+        }
+
+
+def _normalized(table: pa.Table) -> pa.Table:
+    """What the table reads back as from a partition file: the same write and read path as the real file, so
+    two tables with the same content compare equal whichever pyarrow wrote the file on disk."""
+    sink = io.BytesIO()
+    pq.write_table(table, sink, compression="zstd", compression_level=3)
+    sink.seek(0)
+    return pq.read_table(sink)
+
+
+def _same_content(expected: pa.Table, found: Optional[pa.Table]) -> bool:
+    if found is None:
+        return False
+    if (expected.schema.metadata or {}).get(layout.ROW_IDS_KEY) != (found.schema.metadata or {}).get(layout.ROW_IDS_KEY):
+        return False  # the row order of the CSV is part of the content
+    return expected.equals(found, check_metadata=False)
+
+
+def _read_existing(path: Path) -> Optional[pa.Table]:
+    """The table of a file on disk, or None when there is none or it cannot be read (a corrupt file is "different")."""
+    if not path.is_file():
+        return None
+    try:
+        return pq.read_table(path)
+    except Exception:  # noqa: BLE001 - unreadable == must be rebuilt
+        logger.warning("Unreadable partition %s: it will be rebuilt", path)
+        return None
+
+
+def _fusion_ids(table: Optional[pa.Table]) -> Counter:
+    if table is None or "FusionID" not in table.column_names:
+        return Counter()
+    return Counter(table.column("FusionID").to_pylist())
+
+
+def _different_rows(expected: pa.Table, found: pa.Table) -> int:
+    """Rows of the alerts both tables hold whose content differs. Falls back to "all of them" when the rows cannot
+    be aligned by FusionID (no such column, duplicates), so a change is never counted as zero."""
+    try:
+        left, right = expected.to_pandas(), found.to_pandas()
+        if "FusionID" not in left.columns or left["FusionID"].isna().any() or not (
+            left["FusionID"].is_unique and right["FusionID"].is_unique
+        ):
+            return min(expected.num_rows, found.num_rows)
+        common = left["FusionID"][left["FusionID"].isin(right["FusionID"])]
+        left, right = left.set_index("FusionID").loc[common], right.set_index("FusionID").loc[common]
+        shared = [c for c in left.columns if c in right.columns]  # a column added or dropped is a schema change, not a different alert
+        left, right = left[shared], right[shared]
+        def canon(value):
+            # By the value as written, nulls equal, a number equal to the same number as text: a column the CSV read
+            # now infers as a number and used to infer as text (112055.0 / "112055") is a change of type, not of the alert.
+            if pd.isna(value):
+                return None
+            text = str(value).strip()
+            try:
+                number = float(text)
+            except ValueError:
+                return text
+            return str(int(number)) if number.is_integer() else repr(number)
+
+        def text(series: pd.Series) -> pd.Series:
+            return series.astype(object).map(canon)
+
+        differ = pd.Series(False, index=left.index)
+        for column in left.columns:
+            a, b = text(left[column]), text(right[column])
+            differ |= ~(((a == b) | (a.isna() & b.isna())).fillna(False).astype(bool))
+        return int(differ.sum())
+    except Exception:  # noqa: BLE001
+        return min(expected.num_rows, found.num_rows)
+
+
+def _local_file(rel: str, path: Path, rows: int) -> LocalFile:
+    sha, md5 = _digests(path)
+    return LocalFile(rel, path, path.stat().st_size, sha, md5, rows)
+
+
+def _check_on_disk(directory: Path, source_rows: int, source_ids: Counter, report: ReconcileReport) -> None:
+    """The final check, from the files as they are on disk (not from what this run believes it wrote): same row
+    count and the same FusionIDs in the partitions and in the index as in the CSV."""
+    weeks = layout.list_weeks(directory)
+    tables = [t for t in (_read_existing(path) for path in layout.partition_paths(directory, weeks)) if t is not None]
+    found = Counter()
+    for table in tables:
+        found.update(_fusion_ids(table))
+    report.partition_rows = sum(t.num_rows for t in tables)
+    index = _read_existing(layout.index_path(directory))
+    report.index_rows = index.num_rows if index is not None else 0
+    indexed = _fusion_ids(index)
+    has_ids = bool(source_ids)
+    if report.partition_rows != source_rows:
+        report.problems.append(f"partitions hold {report.partition_rows} rows, the CSV {source_rows}")
+    if index is None:
+        report.problems.append("the index is missing")
+    elif report.index_rows != source_rows:
+        report.problems.append(f"the index lists {report.index_rows} rows, the CSV {source_rows}")
+    if has_ids:
+        if found != source_ids:
+            report.problems.append(
+                f"{sum((source_ids - found).values())} CSV alert(s) not in the partitions, "
+                f"{sum((found - source_ids).values())} extra"
+            )
+        if index is not None and indexed != source_ids:
+            report.problems.append(
+                f"{sum((source_ids - indexed).values())} CSV alert(s) not in the index, "
+                f"{sum((indexed - source_ids).values())} extra"
+            )
+
+
+def reconcile_client(client: str, root: str | os.PathLike | None = None) -> tuple[BuildResult, ReconcileReport]:
+    """Make the client's partitions and index hold exactly the alerts of its consolidated CSV, touching only what differs.
+
+    For every week the partition on disk is compared, by content, with what the CSV yields for it; the index likewise.
+    A match writes nothing (same bytes, same mtime, nothing to upload). A partition that is missing, unreadable or
+    different (an alert missing, extra or changed, or the row order moved) is rewritten atomically; partitions the CSV
+    no longer yields are removed; the index is rebuilt when it differs. Then everything is read back from disk and
+    compared with the CSV again: only a client that passes that is ``complete`` (nothing to do) or ``repaired``.
+    The CSV is only read. Never raises for a mismatch: the report says ``incomplete`` and why.
+    """
+    directory = layout.client_dir(client, root)
+    source = directory / layout.SOURCE_FILE
+    if not source.is_file():
+        raise PartitionBuildError(f"{source} not found")
+
+    started = time.perf_counter()
+    with _ClientLock(directory):
+        frame = read_csv(source)
+        for required in ("Timestamp", "UnitId"):
+            if required not in frame.columns:
+                raise PartitionBuildError(f"{source} has no '{required}' column")
+        timestamps = to_utc_naive(frame["Timestamp"])
+        weeks = layout.week_starts(timestamps)
+
+        result = BuildResult(client=(client or "").lower(), source_rows=len(frame))
+        report = ReconcileReport(client=result.client, source_rows=len(frame))
+        base = pa.Table.from_pandas(frame, preserve_index=False)
+        groups = frame.groupby(weeks, sort=True).indices if len(frame) else {}
+        source_ids = _fusion_ids(base)
+        local_weeks = set(layout.list_weeks(directory))
+
+        for week, positions in groups.items():
+            table = base.take(pa.array(positions, pa.int64()))
+            metadata = dict(table.schema.metadata or {})
+            metadata[layout.ROW_IDS_KEY] = json.dumps([int(p) for p in positions]).encode()
+            table = table.replace_schema_metadata(metadata)
+            rel = layout.partition_relpath(week)
+            path = directory / week / layout.PARTITION_FILE
+            expected = _normalized(table)
+            found = _read_existing(path)
+            if _same_content(expected, found):
+                result.files[rel] = _local_file(rel, path, len(positions))
+                result.unchanged += 1
+                continue
+            have, want = _fusion_ids(found), _fusion_ids(expected)
+            report.missing += sum((want - have).values())
+            report.extra += sum((have - want).values())
+            if found is not None:
+                report.different += _different_rows(expected, found)
+            changed, sha, md5, size = _write_atomic(table, path)
+            result.files[rel] = LocalFile(rel, path, size, sha, md5, len(positions))
+            if changed:
+                result.written.append(rel)
+                report.rewritten.append(rel)
+            else:
+                result.unchanged += 1
+
+        for week in sorted(local_weeks - set(groups)):  # partitions the CSV no longer yields
+            report.extra += _fusion_ids(_read_existing(directory / week / layout.PARTITION_FILE)).total()
+
+        index = pa.Table.from_pandas(_index_frame(frame, weeks), preserve_index=False)
+        index_final = layout.index_path(directory)
+        found_index = _read_existing(index_final)
+        expected_index = _normalized(index)
+        if _same_content(expected_index, found_index):
+            result.files[layout.INDEX_FILE] = _local_file(layout.INDEX_FILE, index_final, len(frame))
+        else:
+            listed = _fusion_ids(found_index)
+            report.index_missing += sum((source_ids - listed).values())
+            report.index_extra += sum((listed - source_ids).values())
+            if found_index is not None and not (source_ids - listed) and not (listed - source_ids):
+                report.index_missing = report.index_extra = 0  # same alerts, other row positions or weeks
+            changed, sha, md5, size = _write_atomic(index, index_final)
+            result.files[layout.INDEX_FILE] = LocalFile(layout.INDEX_FILE, index_final, size, sha, md5, len(frame))
+            if changed:
+                result.written.append(layout.INDEX_FILE)
+                report.rewritten.append(layout.INDEX_FILE)
+
+        # Removal runs last: until the new files are in place the old ones keep serving. Only partitions the CSV
+        # does not produce are removed, never one it still does.
+        result.removed = _remove_stale(directory, set(result.partition_files))
+        report.removed = list(result.removed)
+
+        _check_on_disk(directory, len(frame), source_ids, report)
+
+    if report.problems:
+        report.status = STATUS_INCOMPLETE
+    elif report.rewritten or report.removed:
+        report.status = STATUS_REPAIRED
+    else:
+        report.status = STATUS_COMPLETE
+    return result, report
 
 
 def discover_clients(root: str | os.PathLike | None = None) -> list[str]:

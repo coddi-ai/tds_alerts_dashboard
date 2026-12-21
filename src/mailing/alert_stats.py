@@ -32,6 +32,7 @@ class AlertRecord:
     source: str               # display label: Telemetría / Tribología / Multitécnica
     is_multi: bool            # Multitécnica
     diagnosis: str
+    system_key: str = ""      # the stored `sistema` value; the colour of a system comes from it
 
 
 @dataclass(frozen=True)

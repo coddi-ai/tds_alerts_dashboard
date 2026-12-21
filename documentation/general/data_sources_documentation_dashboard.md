@@ -68,15 +68,15 @@ Page: `/overview/general` (`tab_overview_general.py`, `overview_general_callback
 | Row | Underlying origin | Read by | UI sections | Availability | Last update (date column) |
 |---|---|---|---|---|---|
 | Alertas | `data/alerts/golden/<client>/{week}/file.parquet` (weekly partitions) | `load_alerts_since` / `load_alert_units` / `latest_alert_timestamp` → `_alerts_status_map`, `_alerts_window_counts` | Alertas column, alert counts tooltip, band/ranking | ≥1 unit with a non-"Sin Datos" Alertas cell | newest `Timestamp` |
-| Telemetría | `data/telemetry/golden/<client>/unit_health/` (partitions) + `data/auxiliar/<client>/Data_Date_Last_Update.csv` (row `Telemetria`) | `load_telemetry_unit_health` → `_telemetry_status_map`; `load_data_freshness` → `_telemetry_tribologia_freshness_map` | Telemetría column | same rule | newest `evaluation_timestamp` of `unit_health` |
+| Telemetría | `data/<TELEMETRY_HEALTH_ROOT>/telemetry/<client>/gold/health_snapshot/units/` + `data/auxiliar/<client>/Data_Date_Last_Update.csv` (row `Telemetria`) | `telemetry_health.unit_status_map` → `_telemetry_status_map`; `load_data_freshness` → `_telemetry_tribologia_freshness_map` | Telemetría column | same rule | newest `date` of `health_snapshot/units` |
 | Aceite | `data/oil/golden/<client>/machine_status.parquet` + `Data_Date_Last_Update.csv` (row `Tribologia`) | `load_machine_status_for_client` → `_oil_status_map`; `_telemetry_tribologia_freshness_map` | Aceite column | same rule | newest `sampleDate` of `oil/.../classified.parquet` |
 | Predictivo | `data/predictive/golden/<client>/<component>/unit_status_summary/` for each enabled component (motor, transmision) | `predictive_v2.load_unit_status_summary` → `_predictive_status_map`; `get_model_run_date` | Predictivo column | same rule | **oldest** model run date (`Fecha` of the latest `unit_status_summary` partition) across enabled components |
 | Mantención | `data/mantentions/golden/<client>/Maintance_Labeler_Views/query_10_equipment_status.parquet` | `load_maintenance_equipment_status` → `_maintenance_status_map` | no column; feeds the maintenance signal only | same rule | newest `reference_date` |
 
 **Actually used:** the same five, plus `Data_Date_Last_Update.csv` as a supporting input to the
 Telemetría and Aceite freshness labels (it is folded into those two rows, not a separate row).
-The Unit Detail drill-down additionally reads `telemetry/.../system_health` and the predictive
-status frame, both already represented by the Telemetría and Predictivo rows.
+The Unit Detail drill-down additionally reads `health_snapshot/components` (Telemetría by component) and the
+predictive status frame, both already represented by the Telemetría and Predictivo rows.
 
 **Date rule of the Resumen General rows.** Each row's "Hace N días" is the newest date inside a
 **data file of that technique**, measured the same way for every row:
@@ -136,33 +136,20 @@ Límites de Aceite, Mantenciones Semanales (5).
 
 ## 4. Monitoreo > Telemetría
 
-Page: `/monitoring/telemetry` (`tab_telemetry.py`, `telemetry_callbacks.py`,
-`tab_telemetry_fleet.py`, `tab_telemetry_unit_detail.py`, `components/telemetry_report.py`).
-Sub-tabs: Vista de Flota, Detalle de Unidad.
+Page: `/monitoring/telemetry` (`tab_telemetry.py`, `telemetry_callbacks.py`, `tab_telemetry_fleet.py`,
+`tab_telemetry_unit_detail.py`, `components/telemetry_health_view.py`, `components/telemetry_health_charts.py`).
+Sub-tabs: Vista de Flota, Detalle de Unidad. It reads the telemetry health views the telemetry ETL publishes
+(documentation/telemetry/health_views_integration.md), below `data/<TELEMETRY_HEALTH_ROOT>/` (`_prueba_modelo_v2`
+by default; `""` for the production root, which is the data root itself).
 
-**Displayed in the old strip:** Salud de Unidad, Salud de Sistema, Manifiesto de Telemetría.
-
-| Source | Origin (`data/telemetry/...`) | Read by | UI sections | Availability | Last update |
+| Source | Origin (`telemetry/<client>/gold/...`) | Read by | UI sections | Availability | Last update |
 |---|---|---|---|---|---|
-| Salud de Unidad | `golden/<client>/unit_health/` | `load_telemetry_unit_health` | Vista de Flota matrix and priority rows; Detalle de Unidad header | folder with data files | newest `evaluation_timestamp` |
-| Salud de Sistema | `golden/<client>/system_health/` | `load_telemetry_system_health` | Vista de Flota system rows; Detalle de Unidad systems | same | newest `evaluation_timestamp` |
-| Manifiesto de Telemetría | `golden/<client>/latest.json` | `load_telemetry_manifest` | "Evaluación" header (week/year/execution) and snapshot cache key | file exists | `execution_timestamp` |
-| Comentarios de IA (Telemetría) | `golden/<client>/ai_unit_comments/`, `ai_system_comments/`, `ai_signal_comments/` (legacy `ai_comments/`) | `load_telemetry_ai_comments` | AI comment on unit, system and signal rows | at least one of the folders holds data | none → `—` |
-| Desviación de Señales | `golden/<client>/deviation_summary/` (or `technique_results/deviation/`) | `load_telemetry_deviation_results` | Detalle de Unidad › signal table, system rows | folder with data | none → `—` |
-| Tendencias de Señales | `golden/<client>/trend_results/` (or `technique_results/trend/`) | `load_telemetry_trends` | Detalle de Unidad › signal chart trend | folder with data | none → `—` |
-| Eventos de Señales | `golden/<client>/event_results/` (or `technique_results/events/`) | `load_telemetry_events` (lazy, per chart) | Detalle de Unidad › signal chart event bands | folder with data | none → `—` |
-| Límites de Telemetría | `silver/<client>/limits/limits_*.parquet` (fallback `silver/<client>/baselines/baseline_*.parquet`) | `load_telemetry_limits` | Detalle de Unidad › signal chart limits | folder with data | none → `—` |
-| Telemetría Semanal | `silver/<client>/Telemetry_Wide_With_States/Week<WW>Year<YYYY>.parquet` | `load_silver_telemetry_week` | Detalle de Unidad › raw signal time series | folder with data | none (one large file per week, not scanned) → `—` |
+| Vistas de Salud | `health_snapshot/{units,components,groups,signals,freshness,analyses}/` | `load_health_snapshot` | Vista de Flota; Detalle de Unidad (unit, components, groups, signals, texts); Resumen Telemetría column and unit card | folder with data files | `date` of `health_snapshot/units` |
+| Historia Diaria de Señales | `signal_daily/month=YYYY-MM/` | `load_signal_daily` | Detalle de Unidad › evidence chart (90 days) | same | newest `date` |
 
-Configuration files read next to these (`telemetry/config/<client>/signal_registry.yaml`,
-`equipment_registry.yaml`, `telemetry/features_mapping_name.json`) are static references, not shown.
+Configuration read next to these: `telemetry/config/<client>/equipment_registry.yaml` (model of each unit).
 
-**Differences:**
-- **D5** Missing from the strip, used by Vista de Flota / Detalle de Unidad: Comentarios de IA,
-  Desviación, Tendencias, Eventos, Límites, Telemetría Semanal (six entries).
-- Not a discrepancy: the alert telemetry (`telemetry_alert_detail`) is *not* used by this page (only by Alertas and Campbell AI).
-
-**Popover list:** the three existing plus the six above (9).
+**Popover list:** the two above.
 
 ## 5. Monitoreo > Aceite
 

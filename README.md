@@ -30,6 +30,7 @@ Dashboard multi-técnica que consolida **análisis de aceite**, **alertas operac
 | 🕐 **Update Data** | Frescura de datos | Hora de última actualización por fuente |
 | 🚨 **Alerts** | Alertas enriquecidas | Telemetría + aceite + GPS + diagnóstico |
 | 🧪 **Oil** | Análisis tribológico | Muestras, límites Stewart, clasificación AI |
+| 🕘 **Histórico de flota EMIN** | Vista exclusiva en Resumen para el ranking y la evolución histórica de los equipos con evidencia fuente | Paquete EMIN versionado y sincronizado con datos del dashboard ([contrato](documentation/emin_historical_dashboard.md)) |
 | 🔮 **Predictive** | Modelos predictivos por componente | Ranking 0-100 por modo de falla (motor, transmisión) |
 | 🤖 **Campbell AI** v1.1.3 | Asistente de mantenimiento basado en agentes | Consulta las mismas fuentes y permisos; gráficos interactivos, historial por usuario respaldado en S3 |
 
@@ -113,7 +114,7 @@ del mismo proceso del dashboard; no requiere infraestructura nueva ni un job ext
 |---|---|---|
 | `LAMBDA_FUNCTION_NAME` | ARN de la Lambda que envía los correos (cuenta y región distintas a las de la app; la región se toma del ARN). **No se loguea ni se muestra** | — (obligatoria) |
 | `DEPLOY_STATUS` | Entorno. `POC` = producción; cualquier otro valor (o ausente) = no producción. Solo cambia la selección por defecto de la pantalla Mailing (en no producción solo viene marcado Coddi Técnico), el aviso de confirmación y el campo `environment` de los logs. **No** cambia quién puede ser seleccionado ni quién recibe el envío automático | — |
-| `MAILING_SCHEDULER_ENABLED` | En **producción**, `false` apaga el envío automático en esa máquina (Emin diario, Capstone miércoles, 12:00 `America/Santiago`). Los horarios están en el código (`MAILING_SCHEDULES`) y no se pueden cambiar por `.env`. **Fuera de producción el envío automático nunca corre**, con o sin esta variable | `true` (solo aplica en producción) |
+| `MAILING_SCHEDULER_ENABLED` | En **producción**, `false` apaga el envío automático en esa máquina (Capstone miércoles 08:30, Emin miércoles 12:30, `America/Santiago`). Los horarios están en el código (`MAILING_SCHEDULES`) y no se pueden cambiar por `.env`. **Fuera de producción el envío automático nunca corre**, con o sin esta variable | `true` (solo aplica en producción) |
 | `SYNC_DATA` | Interruptor general de la sincronización con S3. Con `false` tampoco se sincroniza antes del envío automático | `true` |
 | `MAILING_STATE_DIR` | Marcadores que garantizan un solo envío por (cliente, día); debe sobrevivir reinicios | `logs/mailing` (volumen montado) |
 | `MAILING_RETRY_DELAYS` | Esperas (s) entre reintentos de un envío programado; la cantidad = nº de reintentos | `30,120,300` |

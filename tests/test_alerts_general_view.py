@@ -14,8 +14,11 @@ from dashboard.components.alerts_charts import (
     FEATURE_NAMES_ES,
     NO_SIGNAL_KEY,
     PARETO_OTHERS_COLOR,
-    _system_colors,
+    SYSTEM_COLOR_TABLE,
+    UNMAPPED_SYSTEM_COLOR,
     create_alerts_per_unit_chart,
+    create_alerts_per_week_chart,
+    system_color,
     create_system_signal_treemap,
 )
 from tests.alert_partition_support import install_alerts
@@ -428,7 +431,7 @@ def test_bars_run_until_the_cumulative_share_then_one_others_bar_folds_the_rest(
     assert [totals[f"U{i:02d}"] for i in range(14)] == [counts[f"U{i:02d}"] for i in range(14)]
     # Unit bars are solid and take their system's color; the aggregate is neutral, hatched and outlined.
     (motor,) = _system_bars(fig).values()
-    assert motor.marker.color == "#355c7d" and motor.marker.line.width is None
+    assert motor.marker.color == "#257de0" and motor.marker.line.width is None
     others = next(trace for trace in fig.data if trace.type == "bar" and trace.x[0] == "Otras (6)")
     assert others.marker.color == PARETO_OTHERS_COLOR
     assert others.marker.pattern.shape == "/" and others.marker.line.width == 1.5
@@ -454,7 +457,7 @@ def test_units_that_are_all_needed_to_reach_the_share_render_without_aggregation
     assert _pareto_axis(fig) == list(counts)
     assert not any(str(x).startswith("Otras") for x in _pareto_axis(fig))
     (motor,) = _system_bars(fig).values()
-    assert motor.marker.color == "#355c7d"
+    assert motor.marker.color == "#257de0"
     assert _pareto_totals(fig) == counts
 
 
@@ -471,7 +474,7 @@ def test_target_and_cap_are_configurable():
     assert _pareto_axis(fig) == ["U00", "U01", "U02", "Otras (5)"]
 
 
-def test_unit_bars_are_stacked_per_system_in_the_shared_palette():
+def test_unit_bars_are_stacked_per_system_in_the_fixed_system_colors():
     rows = (
         [{"UnitId": "U1", "sistema": "motor"}] * 5 + [{"UnitId": "U1", "sistema": "frenos"}] * 3
         + [{"UnitId": "U2", "sistema": "frenos"}] * 4
@@ -479,23 +482,31 @@ def test_unit_bars_are_stacked_per_system_in_the_shared_palette():
     fig = create_alerts_per_unit_chart(pd.DataFrame(rows))
     bars = _system_bars(fig)
     assert set(bars) == {"Motor", "Frenos"}
-    assert bars["Motor"].marker.color == "#355c7d" and bars["Frenos"].marker.color == "#d08c60"
+    assert bars["Motor"].marker.color == "#257de0" and bars["Frenos"].marker.color == "#f47230"
     # Each bar's segments add up to the unit's alert count, so the Pareto and its cumulative line are unchanged.
     assert dict(zip(bars["Motor"].x, bars["Motor"].y)) == {"U1": 5, "U2": 0}
     assert dict(zip(bars["Frenos"].x, bars["Frenos"].y)) == {"U1": 3, "U2": 4}
     assert _pareto_totals(fig) == {"U1": 8, "U2": 4}
     assert _pareto_axis(fig) == ["U1", "U2"] and list(_pareto_line(fig).y) == [pytest.approx(200 / 3), 100]
-    assert fig.layout.barmode == "stack" and fig.layout.showlegend is True
+    assert fig.layout.barmode == "stack"
 
 
-def test_a_single_system_fleet_shows_no_system_legend():
-    assert create_alerts_per_unit_chart(_units({"U00": 3, "U01": 2})).layout.showlegend is False
+def test_the_unit_chart_has_no_legend_but_its_hover_names_the_system_and_the_count():
+    """The treemap is the colour reference: no legend, with one system or several."""
+    several = pd.DataFrame([{"UnitId": "U1", "sistema": "motor"}] * 5 + [{"UnitId": "U1", "sistema": "frenos"}] * 3)
+    for frame in (several, _units({"U00": 3, "U01": 2})):
+        fig = create_alerts_per_unit_chart(frame)
+        assert fig.layout.showlegend is False
+        for bar in _system_bars(fig).values():
+            assert "%{fullData.name}" in bar.hovertemplate and "%{y}" in bar.hovertemplate
+    # The cumulative line is told by its secondary axis title, not by a legend.
+    assert fig.layout.yaxis2.title.text == "Porcentaje Acumulado"
 
 
 def test_selected_unit_keeps_each_system_color_and_the_others_fade():
     rows = [{"UnitId": u, "sistema": s} for u in ("U1", "U2") for s in ("motor", "frenos")]
     fig = create_alerts_per_unit_chart(pd.DataFrame(rows), selected_units=["U1"])
-    for system, color in (("Motor", "#355c7d"), ("Frenos", "#d08c60")):
+    for system, color in (("Motor", "#257de0"), ("Frenos", "#f47230")):
         bar = _system_bars(fig)[system]
         assert dict(zip(bar.x, bar.marker.color))["U1"] == color
         assert dict(zip(bar.x, bar.marker.color))["U2"] != color
@@ -751,7 +762,7 @@ def test_unit_chart_keeps_every_unit_and_marks_the_selected_ones(monkeypatch, al
     assert "CA-2" in _pareto_axis(unit_chart)
     for bars in _system_bars(unit_chart).values():
         colors = dict(zip(bars.x, bars.marker.color))
-        full = _system_colors()[bars.name]
+        full = system_color(bars.name)
         if "CA-2" in colors:
             assert colors["CA-2"] == full
         assert all(color != full for unit, color in colors.items() if unit != "CA-2")

@@ -22,6 +22,8 @@ from src.data.lab_kpis import (
     has_positive_lab_time,
     normalize_lab_frame,
     resolve_lab_period,
+    unit_averages,
+    weekly_averages,
 )
 from src.data.loaders import load_oil_classified
 from src.utils.logger import get_logger
@@ -162,18 +164,13 @@ def update_weekly_chart(start_date, end_date, client, active_tab):
     if df.empty:
         return empty, default_title
 
-    # Group by reportDate week for weekly aggregation
-    df['week'] = df['reportDate'].dt.to_period('W').apply(lambda r: r.start_time)
     use_split = _has_positive_lab_time(df)
+    # The weekly averages (by reportDate week) come from the shared function the PDF also reads.
+    weekly = weekly_averages(df, use_split)
 
     fig = go.Figure()
 
     if use_split:
-        weekly = df.groupby('week').agg(
-            transit=('transit_time', 'mean'),
-            lab=('lab_time', 'mean')
-        ).reset_index()
-
         fig.add_trace(go.Bar(
             x=weekly['week'], y=weekly['transit'],
             name=t("lab_compliance_callbacks.tiempo_de_transito"), marker_color='#0d6efd',
@@ -190,10 +187,6 @@ def update_weekly_chart(start_date, end_date, client, active_tab):
         ))
         title = t("tab_lab_compliance.comparacion_semanal_tiempo_de_transito_vs")
     else:
-        weekly = df.groupby('week').agg(
-            diagnostic=('diagnostic_time', 'mean')
-        ).reset_index()
-
         fig.add_trace(go.Bar(
             x=weekly['week'], y=weekly['diagnostic'],
             name=t("lab_compliance_callbacks.tiempo_diagnostico"), marker_color='#fd7e14',
@@ -252,13 +245,12 @@ def update_unit_chart(start_date, end_date, client, active_tab):
     use_split = _has_positive_lab_time(df)
 
     if use_split:
-        col = 'transit_time'
         ylabel = t("lab_compliance_callbacks.demora_transito_prom_dias")
     else:
-        col = 'diagnostic_time'
         ylabel = t("lab_compliance_callbacks.demora_diagnostico_prom_dias")
 
-    by_unit = df.groupby('unitId')[col].mean().dropna().sort_values(ascending=False).head(20)
+    # The units with the most delay come from the shared function the PDF also reads.
+    by_unit, _total_units = unit_averages(df, use_split)
 
     fig = go.Figure()
     fig.add_trace(go.Bar(

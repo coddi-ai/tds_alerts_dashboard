@@ -125,8 +125,8 @@ def test_key_alerts_callbacks_are_registered(registered_app):
 def test_key_telemetry_callbacks_are_registered(registered_app):
     ids = _all_output_ids()
     for expected in (
-        "telemetry-detail-signal-cards", "telemetry-detail-signal-table",
-        "telemetry-fleet-table-container",
+        "telemetry-detail-unit-header", "telemetry-detail-tree", "telemetry-evidence-group",
+        "telemetry-fleet-sections", "telemetry-fleet-tiles", "telemetry-evidence-chart",
     ):
         assert expected in ids
 
@@ -219,8 +219,8 @@ def _combined_layout_ids() -> set[str]:
         "client-selector", "alerts-navigation-state", "alerts-internal-tabs",
         "alerts-tab-content", "telemetry-health-tabs", "telemetry-health-tab-content",
         "telemetry-navigation-state", "telemetry-reference-date",
-        "telemetry-availability-notice", "telemetry-source-status", "telemetry-fleet-model-filter",
-        "telemetry-fleet-status-filter",
+        "telemetry-availability-notice", "telemetry-source-status",
+        "telemetry-feed-banner", "telemetry-page-subtitle",     # tab_telemetry (the page shell)
     })
     return found
 
@@ -245,7 +245,33 @@ KNOWN_DYNAMIC_IDS = {
     "alert-signals-toggle",          # create_signal_evidence (only with signals beyond the visible N)
     "alert-signals-collapse",
     "alert-signals-toggle-labels",
-    "telemetry-fleet-status-table",  # _fleet_status_table (telemetry-fleet-table-container)
+    # Monitor de Telemetría: pattern-matching ids (tiles, section toggles, fleet rows, tree rows, signal radios) are
+    # skipped by this check; these two literal ids are rendered by the tree callback (telemetry-detail-tree).
+    "telemetry-detail-groups-toggle",
+    "telemetry-detail-components-toggle",
+    "telemetry-signals-toggle",         # the group list's "other signals" line (render_group_and_verdict)
+    # Alertas V2 > Evidencia de telemetría: the section is rendered per alert by the detail callback (alert-detail-content).
+    "alert-v2-ev-btn-long",
+    "alert-v2-ev-btn-moment",
+    "alert-v2-ev-crit-body",
+    "alert-v2-ev-crit-subtitle",
+    "alert-v2-ev-dots",
+    "alert-v2-ev-key",
+    "alert-v2-ev-long",
+    "alert-v2-ev-long-body",
+    "alert-v2-ev-long-more-btn",
+    "alert-v2-ev-long-title",
+    "alert-v2-ev-moment",
+    "alert-v2-ev-more-body",
+    "alert-v2-ev-more-btn",
+    "alert-v2-ev-smooth",
+    "alert-v2-ev-view",
+    "alert-v2-ev-window",
+    "alert-v2-ev-window-crit",
+    "alert-v2-ev-window-long",
+    "alert-v2-tel-selector",
+    "alert-v2-tel-trend",
+    "alert-v2-tel-window",
 }
 
 

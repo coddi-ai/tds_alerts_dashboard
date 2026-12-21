@@ -225,12 +225,13 @@ def test_logout_button_is_neutral_not_a_danger_action():
 
 # ── Sidebar: section order (04_sidebar_menu_reorder) ─────────────────────────
 
-def test_reportes_comes_before_conexion_erp_and_admin_stays_last(full_nav):
+def test_reportes_comes_before_conexion_erp_and_admin_precedes_evaluacion_ia(full_nav):
+    # Evaluación IA (admin-only, spec_ai_evaluation_oil_reports §1) is the last section, below Administración.
     assert [s["section"] for s in full_nav] == [
-        "overview", "monitoring", "predictive", "agents", "reporting", "integration", "admin",
+        "overview", "monitoring", "predictive", "agents", "reporting", "integration", "admin", "evaluation",
     ]
     labels = [s["label"] for s in full_nav]
-    assert labels[-3:] == ["Reportes", "Conexión ERP", "Administración"]
+    assert labels[-4:] == ["Reportes", "Conexión ERP", "Administración", "Evaluación IA"]
 
 
 def test_reorder_changes_only_the_position_of_each_section(full_nav):
@@ -251,10 +252,10 @@ def test_every_section_and_link_has_its_own_icon(full_nav):
     sections = {s["section"]: s["icon"] for s in full_nav}
     links = {sub["id"]: sub["icon"] for s in full_nav for sub in s["subsections"]}
 
-    assert list(sections) == ["overview", "monitoring", "predictive", "agents", "reporting", "integration", "admin"]
-    assert len(set(sections.values())) == len(sections) == 7
-    assert len(links) == 17 and set(links) == set(NAV_PATHS)
-    assert len(set(links.values())) == 17
+    assert list(sections) == ["overview", "monitoring", "predictive", "agents", "reporting", "integration", "admin", "evaluation"]
+    assert len(set(sections.values())) == len(sections) == 8
+    assert len(links) == len(NAV_PATHS) == 19 and set(links) == set(NAV_PATHS)
+    assert len(set(links.values())) == len(links)
     # A link never reuses a section's icon either, so the rail and the flyout read apart.
     assert not set(sections.values()) & set(links.values())
     assert all(icon for icon in [*sections.values(), *links.values()])
@@ -269,7 +270,7 @@ def _links(menu):
 
 def test_each_section_is_a_header_button_over_its_own_links(full_nav):
     menu = build_menu_items(full_nav)
-    assert len(menu) == 7
+    assert len(menu) == 8
     for section, node in zip(full_nav, menu):
         header, panel = node.children
         assert type(header).__name__ == "Button" and header.type == "button"
@@ -294,6 +295,7 @@ def test_each_page_activates_exactly_its_own_link(full_nav, nav_id):
     [
         ("/overview/unit/CA-83", "overview-general"),  # drill-down: keeps its parent view lit
         ("/overview/unit/CA%2083", "overview-general"),
+        ("/overview/emin-historical", "overview-emin-historical"),
         ("/predictive/motor/", "predictive-motor"),
         ("/sin-servicios", None),
         ("/", None),

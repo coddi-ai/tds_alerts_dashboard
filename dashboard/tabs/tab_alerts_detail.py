@@ -7,7 +7,7 @@ Displays detailed view for a selected alert with:
   - Sensor Trends (time series)
   - GPS Route Map
   - Alert Context KPIs
-- Oil Evidence (conditional: if Trigger_type in ['Tribologia', 'Mixto'])
+- Oil Evidence (on every alert: the referenced sample, else the unit's last sample)
   - Essay Levels (radar chart)
   - Report Status
 - Maintenance Evidence (always displayed if available)
@@ -17,6 +17,7 @@ Displays detailed view for a selected alert with:
 from src.i18n import t
 from dash import html, dcc
 import dash_bootstrap_components as dbc
+from dashboard.components.labels import oil_status_badge_color
 from dashboard.tabs.tab_alerts_general import default_alert_dates
 from src.utils.logger import get_logger
 
@@ -38,6 +39,34 @@ def source_filter_options() -> list:
     ]
 
 
+# V2 page: "Gatillo" (which technique raised the alert) and "Multitécnica" replace "Con Tribología".
+GATILLO_FILTER_ALL = 'all'
+GATILLO_FILTER_TELEMETRY = 'TELEMETRY'
+GATILLO_FILTER_OIL = 'OIL'
+GATILLO_FILTER_ID = 'detail-filter-gatillo'
+MULTI_FILTER_ID = 'detail-filter-multi'
+
+
+def gatillo_filter_options() -> list:
+    return [
+        {'label': t("tab_alerts_detail.todos"), 'value': GATILLO_FILTER_ALL},
+        {'label': t("alerts_v2.gatillo_telemetry"), 'value': GATILLO_FILTER_TELEMETRY},
+        {'label': t("alerts_v2.gatillo_oil"), 'value': GATILLO_FILTER_OIL},
+    ]
+
+
+def multi_filter_options() -> list:
+    return source_filter_options()
+
+
+def _segmented(component_id: str, options: list, value: str) -> dbc.RadioItems:
+    return dbc.RadioItems(
+        id=component_id, options=options, value=value,
+        className="segmented-control btn-group w-100", inputClassName="btn-check",
+        labelClassName="btn btn-outline-primary", labelCheckedClassName="active",
+    )
+
+
 def create_layout() -> html.Div:
     """
     Create layout for Alerts Detail tab.
@@ -45,6 +74,9 @@ def create_layout() -> html.Div:
     Returns:
         Dash HTML Div with complete detail tab layout
     """
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    v2 = alerts_v2_config.enabled()
     logger.info("Creating Alerts Detail Tab layout")
     
     layout = html.Div([
@@ -81,7 +113,7 @@ def create_layout() -> html.Div:
                             searchable=True,
                             multi=True
                         )
-                    ], md=3),
+                    ], md=2 if v2 else 3),
                     
                     # System Filter
                     dbc.Col([
@@ -95,7 +127,7 @@ def create_layout() -> html.Div:
                             clearable=True,
                             multi=True
                         )
-                    ], md=3),
+                    ], md=2 if v2 else 3),
                     
                     # W34-05: Date-from filter (replaces "Con Telemetría").
                     # Inclusive: an alert exactly at midnight of the chosen
@@ -119,7 +151,28 @@ def create_layout() -> html.Div:
                             clearable=True,
                             className='w-100'
                         )
-                    ], md=3),
+                    ], md=2 if v2 else 3),
+
+                    # V2 page: Gatillo and Multitécnica. Both controls always exist (the filter
+                    # callbacks read them); the page that does not use them keeps them hidden on "all".
+                    dbc.Col([
+                        html.Label([
+                            html.I(className="fas fa-bolt me-1"),
+                            t("alerts_v2.filter_gatillo")
+                        ], className="fw-bold mb-2"),
+                        _segmented(GATILLO_FILTER_ID, gatillo_filter_options(), GATILLO_FILTER_ALL),
+                    ], md=3, style=None if v2 else {'display': 'none'}),
+                    dbc.Col([
+                        html.Label([
+                            html.I(className="fas fa-layer-group me-1"),
+                            t("alerts_v2.filter_multi")
+                        ], className="fw-bold mb-2"),
+                        _segmented(MULTI_FILTER_ID, [
+                            {'label': t("tab_alerts_detail.todas"), 'value': SOURCE_FILTER_ALL},
+                            {'label': t("common.yes"), 'value': SOURCE_FILTER_YES},
+                            {'label': t("common.no"), 'value': SOURCE_FILTER_NO},
+                        ], SOURCE_FILTER_ALL),
+                    ], md=3, style=None if v2 else {'display': 'none'}),
 
                     # The label and options adapt to the selected client.
                     dbc.Col([
@@ -133,13 +186,13 @@ def create_layout() -> html.Div:
                         dbc.RadioItems(
                             id='detail-filter-tribology',
                             options=source_filter_options(),
-                            value=SOURCE_FILTER_DEFAULT,
+                            value=SOURCE_FILTER_ALL if v2 else SOURCE_FILTER_DEFAULT,
                             className="segmented-control btn-group w-100",
                             inputClassName="btn-check",
                             labelClassName="btn btn-outline-primary",
                             labelCheckedClassName="active",
                         )
-                    ], md=3)
+                    ], md=3, style={'display': 'none'} if v2 else None)
                 ], className="g-3")
             ])
         ], className="shadow-sm mb-4"),
@@ -436,15 +489,9 @@ def create_oil_status_display(
     Returns:
         HTML Div with oil status information
     """
-    # Determine status color
-    status_colors = {
-        'Normal': 'success',
-        'Marginal': 'warning',
-        'Condenatorio': 'danger',
-        'Critico': 'danger'
-    }
-    status_color = status_colors.get(report_status, 'secondary')
-    
+    # Determine status color (Alerta is amber, like everywhere an oil status is drawn)
+    status_color = oil_status_badge_color(report_status)
+
     return html.Div([
         # Status Badge
         dbc.Badge(

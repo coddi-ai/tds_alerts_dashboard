@@ -5,7 +5,6 @@ import pandas as pd
 from dashboard.components.alerts_charts import (
     FEATURE_NAMES_ES,
     NO_SIGNAL_KEY,
-    PARETO_BAR_COLOR,
     create_alerts_per_unit_chart,
     create_alerts_per_week_chart,
     create_system_signal_treemap,
@@ -169,17 +168,17 @@ def test_capstone_system_labels_are_translated_in_alert_charts():
     # cumulative-percentage line that reaches 100% at the last point.
     bars = unit_chart.data[0]
     assert bars.name == "Motor" and list(bars.x) == ["CA-42"]
-    assert bars.marker.color == PARETO_BAR_COLOR  # Motor's palette color
+    assert bars.marker.color == "#257de0"  # Motor's fixed system color
     assert unit_chart.data[-1].y[-1] == 100
     assert {trace.name for trace in week_chart.data} == {"Motor"}
     # System/subsystem/signal treemap: translated Sistema is the sole level-1 node,
-    # colored via the shared system palette. This alert has neither a subsistema nor
+    # colored with the fixed system color. This alert has neither a subsistema nor
     # a signal, so both lower levels fall back to their "none" labels; each node says
     # which filter a click on it applies ([key, value]; subsystems filter nothing).
     treemap = system_chart.data[0]
     assert list(treemap.labels) == ["Motor", "Sin subsistema", "Sin señal registrada"]
     assert list(treemap.parents) == ["", "0", "0/0"]
-    assert treemap.marker.colors[0] == "#355c7d"
+    assert treemap.marker.colors[0] == "#257de0"
     assert [list(node) for node in treemap.customdata] == [
         ["system", "Motor"], ["", ""], ["trigger", NO_SIGNAL_KEY],
     ]

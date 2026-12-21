@@ -16,7 +16,7 @@ lookup, no JSON) and returns. A background thread does everything that can be sl
   * the buffer is capped: past `buffer_cap` records the oldest are dropped, with an ERROR.
 
 Capture is best-effort. Nothing here raises into the caller, and with `AUTH_EVENTS_PAGE_VIEWS`
-off (the default) nothing is recorded and no thread is started.
+turned off (0/false/off/no; it is on by default) nothing is recorded and no thread is started.
 """
 
 import atexit
@@ -185,6 +185,7 @@ class PageViewRecorder:
             key = batch_key(day, flushed_at, batch_id)
             if self._put_with_retry(storage, key, body, len(day_events)):
                 stored.append(key)
+                logger.info("Page-view flush: %d event(s) written to %s", len(day_events), key)
         return stored
 
     def _resolve(self, batch: list[dict]) -> list[dict]:
@@ -230,6 +231,34 @@ class PageViewRecorder:
             self.flush()
         except Exception as exc:  # noqa: BLE001
             logger.error("Page-view flush on shutdown failed: %s: %s", type(exc).__name__, exc)
+
+
+def describe_config() -> str:
+    """One line with the capture switch and every value that shapes the flush (no secrets)."""
+    window = settings.page_view_flush_window()
+    window_text = "always" if window is None else "%02d:%02d-%02d:%02d" % (
+        window[0] // 60, window[0] % 60, window[1] // 60, window[1] % 60)
+    local = settings.local_dir()
+    storage = f"local directory {local}" if local is not None else (
+        "S3 bucket configured" if os.getenv("BUCKET_NAME") else "NO STORAGE CONFIGURED")
+    return (f"flush_interval={settings.page_view_flush_seconds():g}s flush_size={settings.page_view_flush_size()} "
+            f"buffer_cap={settings.page_view_buffer_cap()} flush_window={window_text} ({settings.display_timezone()}) "
+            f"dedup={settings.page_view_dedup_seconds():g}s environment={settings.current_environment()} storage={storage}")
+
+
+def log_startup_config() -> bool:
+    """Log once per process whether page-view capture is on (TR-8 item 3). Returns the switch.
+
+    A disabled capture is a WARNING on purpose: the Actividad de Usuarios page-view views stay empty
+    while `AUTH_EVENTS_PAGE_VIEWS` is turned off.
+    """
+    if settings.page_views_enabled():
+        logger.info("Page-view capture ENABLED (AUTH_EVENTS_PAGE_VIEWS on): %s", describe_config())
+        return True
+    logger.warning("Page-view capture DISABLED: AUTH_EVENTS_PAGE_VIEWS is set to %r. No page view is recorded and "
+                   "the page-view views of Actividad de Usuarios stay empty; unset it (or set 1) to turn capture on. "
+                   "Configured flush values would be: %s", os.getenv("AUTH_EVENTS_PAGE_VIEWS", ""), describe_config())
+    return False
 
 
 _recorder = PageViewRecorder()

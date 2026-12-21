@@ -17,6 +17,24 @@
     outline-offset: -2px;
 }
 
+/* ---- Preview pill: after the label of a preview tab and after its page title ----------------- */
+/* Violet, a hue no status uses (#5b21b6 on #ede9fe is 7.6:1). The word is on the pill. */
+.oil-preview-pill {
+    display: inline-block;
+    margin-left: 4px;               /* on top of the space the markup puts before it */
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #ede9fe;
+    color: #5b21b6;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .06em;
+    line-height: 1.4;
+    text-transform: uppercase;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+
 /* ---- Page header ---------------------------------------------------------------------------- */
 .oil-caption {
     margin: 2px 0 0;
@@ -59,6 +77,7 @@
     background: var(--oil-soft);
     color: var(--oil-muted);
 }
+.oil-kpis--aligned .oil-kpi-title { min-height: 36px; }       /* room for a two-line label, so a row of tiles stays level */
 .oil-neutral-chip {
     background: var(--oil-soft);
     color: var(--oil-muted);
@@ -199,9 +218,12 @@
     border-color: var(--oil-focus);
     background: radial-gradient(circle, var(--oil-focus) 0 4px, #fff 5px);
 }
-.oil-row--selected > * { background-color: #eff6ff; }
+.oil-table .oil-row--selected > * { background-color: #eff6ff; }
+.oil-unit-btn { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 
-.oil-cell-btn {
+/* A component cell is a tinted pill: a button when it opens a report, plain text for the group's summary. */
+.oil-cell-btn,
+.oil-cell-pill {
     display: block;
     width: 100%;
     padding: 5px 10px;
@@ -210,13 +232,68 @@
     font: inherit;
     font-weight: 600;
     text-align: center;
-    cursor: pointer;
 }
+.oil-cell-btn { cursor: pointer; }
 .oil-cell-btn:hover { filter: brightness(.96); }
-.oil-cell-empty { color: var(--oil-muted); font-style: italic; font-weight: 400; }
+.oil-cell-empty { color: var(--oil-muted); font-weight: 400; }
 
+/* "Estado Máquina": a white cell, only the pill carries the color. */
 .oil-estado-cell { text-align: center; }
 .oil-estado-cell .status-chip { font-size: 12px; }
+
+/* ---- Frozen columns: the selector, Unidad and Estado Máquina stay put while the table scrolls ------
+   Opaque backgrounds (what scrolls underneath must not show through) and a thin separator on the right
+   edge of the last one. The widths are fixed so each column can offset the next one. */
+.oil-table--frozen {
+    --oil-w-select: 44px;
+    --oil-w-unit: 150px;
+    --oil-w-estado: 132px;
+}
+.oil-table--frozen .oil-frozen {
+    position: sticky;
+    z-index: 2;
+    box-sizing: border-box;
+    background: #fff;
+}
+.oil-table--frozen thead .oil-frozen { z-index: 4; background: #343a40; }
+.oil-table--frozen .oil-row--selected > .oil-frozen { background-color: #eff6ff; }
+.oil-table--frozen .oil-frozen--select {
+    left: 0;
+    width: var(--oil-w-select); min-width: var(--oil-w-select); max-width: var(--oil-w-select);
+}
+.oil-table--frozen .oil-frozen--unit {
+    left: var(--oil-w-select);
+    width: var(--oil-w-unit); min-width: var(--oil-w-unit); max-width: var(--oil-w-unit);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.oil-table--frozen .oil-frozen--estado {
+    left: calc(var(--oil-w-select) + var(--oil-w-unit));
+    width: var(--oil-w-estado); min-width: var(--oil-w-estado); max-width: var(--oil-w-estado);
+    border-right: 1px solid #94a3b8;
+}
+
+/* ---- "Otros componentes (N)": collapsed column header / expanded group bar ----------------------- */
+.oil-table thead th.oil-group__th { min-width: 200px; }
+.oil-table thead th.oil-group__bar { border-bottom: 1px solid rgba(255, 255, 255, .35); }
+.oil-group__toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border: 1px solid rgba(255, 255, 255, .55);
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+}
+.oil-group__toggle:hover { background: rgba(255, 255, 255, .14); }
+.oil-group__toggle:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.oil-group__chevron { font-size: 11px; }
+.oil-group__hint { margin-left: 10px; font-size: 11px; font-weight: 400; }
+.oil-group__caption { display: block; margin-top: 4px; font-size: 11px; font-weight: 400; }
 
 /* ---- Pager ------------------------------------------------------------------------------------ */
 .oil-pager {
@@ -243,24 +320,117 @@
 .oil-pager button:disabled { opacity: .5; cursor: default; }
 
 /* ---- Panel de Frecuencia ---------------------------------------------------------------------- */
+/* "Criterios de Criticidad": compact, one block per group. */
 .oil-group-card {
     height: 100%;
-    padding: 14px 16px;
+    padding: 10px 14px;
     border: 1px solid var(--oil-line);
-    border-radius: 12px;
+    border-radius: 10px;
     background: #fff;
 }
-.oil-group-card__title { font-size: 15px; font-weight: 700; color: var(--oil-ink); }
-.oil-group-card__stat  { font-size: 13px; color: var(--oil-muted); }
-.oil-group-card__label { margin-top: 10px; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--oil-muted); }
-.oil-group-card__value { font-size: 14px; color: var(--oil-ink); }
+.oil-group-card__title      { font-size: 14px; font-weight: 700; color: var(--oil-ink); }
+.oil-group-card__components { margin: 2px 0 6px; font-size: 13px; color: var(--oil-muted); }
+.oil-group-card__stats      { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; color: var(--oil-ink); }
+.oil-group-card__figure     { white-space: nowrap; }
+.oil-group-card__figure:first-child { font-weight: 600; }
 
 .oil-bar-cell { display: flex; align-items: center; gap: 8px; min-width: 110px; }
 .oil-bar { flex: 1 1 auto; height: 8px; border-radius: 999px; background: #e5e7eb; overflow: hidden; }
 .oil-bar__fill { height: 100%; border-radius: 999px; }
 .oil-bar__pct { min-width: 52px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
 
+/* The unit list: one <tbody> per unit holding its row and, hidden under it, its component detail
+   (opened by assets/oil_expandable_rows.js). */
+.oil-expand {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #fff;
+    color: var(--oil-ink);
+    line-height: 1;
+    cursor: pointer;
+}
+.oil-expand:hover { background: var(--oil-soft); }
+.oil-expand:focus-visible,
+.oil-expand-all:focus-visible { outline: 2px solid var(--oil-focus); outline-offset: 2px; }
+.oil-expand__icon { font-size: 11px; transition: transform .15s ease; }
+.oil-expand[aria-expanded="true"] .oil-expand__icon { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .oil-expand__icon { transition: none; } }
+
+.oil-expand-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #fff;
+    color: var(--oil-ink);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.oil-expand-all:hover:not(:disabled) { background: var(--oil-soft); }
+.oil-expand-all:disabled { opacity: .5; cursor: default; }
+
+/* "N de M" and the bar splitting the unit's components by status (vencidos, próximos, al día, sin muestra). */
+.oil-pending { display: flex; align-items: center; justify-content: center; gap: 10px; min-width: 170px; }
+.oil-pending__count { min-width: 52px; text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+.oil-stack {
+    display: flex;
+    flex: 0 0 110px;
+    width: 110px;
+    height: 8px;
+    border-radius: 999px;
+    background: #e5e7eb;
+    overflow: hidden;
+}
+.oil-stack__segment { display: block; height: 100%; border-right: 1px solid #fff; }
+.oil-stack__segment:last-child { border-right: 0; }
+
+/* The detail row spans the table; its own table lists the unit's components. */
+.oil-unit__detail > td { padding: 0; background: #f8fafc; }
+.oil-detail { padding: 8px 12px 12px 44px; overflow-x: auto; }
+.oil-table--detail { background: #fff; border: 1px solid var(--oil-line); border-radius: 8px; }
+.oil-table--detail thead th { position: static; background: var(--oil-soft); color: var(--oil-ink); }
+.oil-table--detail tbody tr:last-child > * { border-bottom: 0; }
+
 .oil-footnote { margin-top: 12px; font-size: 12px; color: var(--oil-muted); }
+
+/* ---- Días | Horas toggle ("Medir en") and what Horas adds ------------------------------------ */
+/* A segmented control of two real buttons; the pressed one is solid (not only a color: it is also
+   `aria-pressed`). No left border anywhere (the guard test forbids that accent): the first button
+   carries the divider on its right. */
+.oil-mode-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 16px; }
+.oil-mode__label { font-size: 13px; font-weight: 700; color: var(--oil-ink); }
+.oil-mode { display: inline-flex; border: 1px solid var(--oil-line); border-radius: 8px; overflow: hidden; background: #fff; }
+.oil-mode__btn {
+    min-width: 76px;
+    padding: 6px 16px;
+    border: 0;
+    background: #fff;
+    color: var(--oil-ink);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.oil-mode__btn:first-child { border-right: 1px solid var(--oil-line); }
+.oil-mode__btn:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--oil-soft); }
+.oil-mode__btn[aria-pressed="true"] { background: var(--oil-ink); color: #fff; }
+.oil-mode__btn:focus-visible { outline: 2px solid var(--oil-focus); outline-offset: -3px; }
+.oil-mode__btn:disabled, .oil-mode__btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.oil-mode-bar .oil-caption { margin: 0; }
+.oil-mode-bar .kpi-chip { margin: 0; }
+
+/* The second line of a cell ("31 d" under the hours, "N h operadas" under the latest sample). */
+.oil-subline { margin-top: 2px; font-size: 12px; color: var(--oil-muted); }
+
+/* A notice under the freshness line (stale hours data). Amber text on white, 7.1:1. */
+.oil-notice { margin: 4px 0 0; font-size: 13px; font-weight: 600; }
+.oil-notice--warning { color: #92400e; }
 
 /* ---- Filters / AI actions ---------------------------------------------------------------------- */
 .oil-filter-label { display: block; margin-bottom: 4px; font-size: 13px; font-weight: 700; }
@@ -269,3 +439,89 @@
 .oil-ai-box { height: 100%; padding: 16px; border-radius: 12px; background: #f8fafc; border: 1px solid var(--oil-line); }
 .oil-ai-box h6 { margin-bottom: 8px; color: var(--oil-ink); }
 .oil-ai-box p { margin: 0; line-height: 1.6; white-space: pre-wrap; color: #1e293b; }
+
+/* ---- Análisis por Componente -------------------------------------------------------------------- */
+/* "Componente" segmented control: one option pressed at a time (aria-pressed); the criticality chip sits beside it. */
+.oil-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 8px; }
+.oil-segmented { display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; }
+.oil-segmented__btn {
+    padding: 6px 16px;
+    border: 0;
+    border-right: 1px solid #cbd5e1;
+    background: #fff;
+    color: var(--oil-ink);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+.oil-segmented__btn:last-child { border-right: 0; }
+.oil-segmented__btn:hover { background: var(--oil-soft); }
+.oil-segmented__btn[aria-pressed="true"] { background: var(--oil-focus); color: #fff; }   /* 5.2:1 */
+.oil-segmented__btn:focus-visible { outline: 2px solid var(--oil-focus); outline-offset: -3px; box-shadow: inset 0 0 0 4px #fff; }
+
+/* Ranking bars (anomaly types, essays out of limit): the name and its figures in words, the stacked bar under them. */
+.oil-hbars { margin: 0 0 8px; padding: 0; list-style: none; }
+.oil-hbar { margin-bottom: 10px; }
+.oil-hbar__head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 12px; font-size: 13px; }
+.oil-hbar__name { font-weight: 600; color: var(--oil-ink); overflow-wrap: anywhere; }
+.oil-hbar__figures { color: var(--oil-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.oil-hbar__track { display: flex; height: 10px; margin-top: 3px; border-radius: 999px; background: #e5e7eb; overflow: hidden; }
+.oil-hbar__seg { display: block; height: 100%; border-right: 1px solid #fff; }
+.oil-hbar__seg:last-child { border-right: 0; }
+
+/* Color key under a card's bars */
+.oil-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--oil-ink); }
+.oil-legend__item { display: inline-flex; align-items: center; gap: 6px; }
+.oil-legend__swatch { flex: none; width: 12px; height: 12px; border-radius: 3px; }
+.oil-legend__clock { color: #9a330a; font-size: 12px; margin-right: -2px; }                /* the stale range's clock (palette STALE_INK) */
+
+/* "Antigüedad de la Última Muestra": every component in one bar, split by days since its last sample */
+.oil-agebar { display: flex; height: 18px; border-radius: 999px; background: #e5e7eb; overflow: hidden; }
+.oil-agebar__seg { display: block; height: 100%; border-right: 2px solid #fff; }
+.oil-agebar__seg:last-child { border-right: 0; }
+
+/* The matrix: Unidad and Estado are frozen (the shared frozen-column rules, without the selector column) */
+.oil-table--frozen.oil-table--frozen-2 { --oil-w-select: 0px; --oil-w-unit: 220px; --oil-w-estado: 118px; }
+.oil-table--frozen-2 td { vertical-align: middle; }
+.oil-subline { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 400; color: var(--oil-muted); white-space: nowrap; }
+/* A two-line cell is one string with a line break: the first line is the value (ink, 12 px), the second one
+   a smaller note under it, and a line is never wrapped. The trend cells color their first line (the word) and keep the note muted. */
+.oil-table .oil-two-line { white-space: pre; font-size: 11px; line-height: 1.35; color: var(--oil-muted); }
+.oil-two-line::first-line { font-size: 12px; font-weight: 400; color: var(--oil-ink); }
+.oil-table .oil-two-line--stale { font-weight: 700; color: #9a330a; }                     /* palette STALE_INK, 7.4:1 on white: the stale age is not an Alerta amber */
+.oil-two-line--stale::first-line { font-weight: 400; color: var(--oil-ink); }
+.oil-trend--worsening::first-line { font-weight: 700; color: #b42318; }                  /* palette ANORMAL, 6.6:1 on white */
+.oil-trend--improving::first-line { font-weight: 700; color: #1b7f3b; }                  /* palette NORMAL, 5.1:1 on white */
+.oil-trend--unchanged::first-line { font-weight: 600; color: var(--oil-muted); }
+.oil-trend--none { font-weight: 600; color: var(--oil-muted); }
+
+/* Essay cell: "Marg." / "Cond." pill (its tint comes from the severity tiers, inline); a button when it opens a report */
+.oil-level-pill {
+    display: inline-block;
+    min-width: 52px;
+    padding: 3px 10px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 700;
+    text-align: center;
+}
+button.oil-level-pill { cursor: pointer; }
+button.oil-level-pill:hover { filter: brightness(.96); }
+button.oil-level-pill:focus-visible { outline: 2px solid var(--oil-focus); outline-offset: 2px; }
+.oil-level-pill--legend { min-width: 0; padding: 1px 8px; }
+
+.oil-matrix-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 20px; }
+.oil-matrix-control { display: flex; align-items: center; gap: 8px; }
+.oil-matrix-show { min-width: 180px; }
+.oil-matrix-include { margin: 0; font-size: 13px; }
+.oil-level-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 12px; font-size: 12px; color: var(--oil-ink); }
+.oil-legend__title { font-weight: 700; }
+.oil-level-legend .oil-caption { margin: 0; }
+
+/* The "Descargar PDF" control: while there is no error to show, its message area takes no room, so the button
+   lines up with the dropdowns beside it. */
+.oil-pdf-control > div:empty {
+  margin-top: 0 !important;
+}

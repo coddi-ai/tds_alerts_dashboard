@@ -16,8 +16,9 @@ from dashboard.components.predictive_config import (
     get_failure_modes_dict,
     resolve_failure_modes,
 )
-from src.data import predictive_v2
+from src.data import predictive_v2, unit_filter
 from dashboard.components.predictive_kpis import create_kpi_card, create_kpi_row
+from dashboard.components.predictive_downloads_ui import fleet_pdf_control
 from dashboard.components.predictive_charts import (
     SCATTER_AXIS_FIELDS,
     create_empty_selection_figure,
@@ -81,8 +82,13 @@ def _load_component_data_cached(
     client: str,
     mtime_ns: int,
     size: int,
+    scope: str = "",
 ):
     """Load and precompute predictive data for a single component.
+
+    `scope` (`unit_filter.scope_token`) is part of the cache key only: the data is read through the
+    unit filter, so the frames built for the whole fleet must never be served to a viewer who sees
+    only some units, nor the other way round.
 
     Cached per (filepath, component, client): the rolling-window computation
     below isn't cheap, so re-reading and re-computing it on every
@@ -211,7 +217,7 @@ def _load_component_data(filepath: Path, component: str, client: str = "cda"):
         return None, None, {}
     mtime_ns, size = predictive_v2.risk_scores_generation(client, component)
     result = _load_component_data_cached(
-        str(filepath), component, client, mtime_ns, size
+        str(filepath), component, client, mtime_ns, size, unit_filter.scope_token(client)
     )
     # The cached frames are treated as immutable by the presentation layer.
     # Avoid copying tens of MB when Resumen and Evidencia mount together.
@@ -977,13 +983,17 @@ def _render_component_overview(df_latest, prev_ranking, component: str,
     state_sub = t("tab_predictive_overview.estado_general_subtitle") if active is not None else None
 
     hero = html.Div([
+        # Title and subtitle on the left, the whole-fleet PDF button right-aligned on the same row (wraps when narrow)
         html.Div([
             html.Div([
-                html.I(className="fas fa-chart-bar me-2"),
-                t("tab_predictive_overview.estado_de_flota", component_title=component.title())
-            ], className="page-title", style={"display": "flex", "alignItems": "center"}),
-            html.Div(t("tab_predictive_overview.resumen_de_riesgo_operacional_por_unidad", component=component), className="page-subtitle"),
-        ], style={"marginBottom": "16px"}),
+                html.Div([
+                    html.I(className="fas fa-chart-bar me-2"),
+                    t("tab_predictive_overview.estado_de_flota", component_title=component.title())
+                ], className="page-title", style={"display": "flex", "alignItems": "center"}),
+                html.Div(t("tab_predictive_overview.resumen_de_riesgo_operacional_por_unidad", component=component), className="page-subtitle"),
+            ], className="pf-hero-head__text"),
+            fleet_pdf_control(),
+        ], className="pf-hero-head"),
         create_kpi_row([
             create_kpi_card(f"{avg_ranking:.1f}", t("tab_predictive_overview.ranking_flota"), "fas fa-tachometer-alt", "primary", t("tab_predictive_overview.promedio_actual")),
             create_kpi_card(n_anormal, t("tab_predictive_overview.unidades_anormales"), "fas fa-exclamation-triangle", "danger", state_sub),

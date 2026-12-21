@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List
 import logging
 
+from src.data import unit_filter
 from src.data.dummy_generator import generate_dummy_tables
 from src.data.loaders import (
     _data_path,
@@ -3143,13 +3144,18 @@ class MaintenanceRepository:
             raise NotImplementedError("Production mode not yet implemented")
 
 
-# Global instance - now keyed by (mode, client)
+# Global instance - keyed by (mode, client, unit-filter scope)
 _repositories = {}
 
 
 def get_repository(mode="dummy", client="cda") -> MaintenanceRepository:
     """
     Get or create repository instance.
+
+    A repository keeps the frames it loaded for as long as it lives, and those frames are read through the
+    unit filter (`src/data/unit_filter.py`). The scope the caller sees is therefore part of the key: the
+    instance an admin filled with the whole fleet is never handed to a viewer who may only see some units,
+    nor the filtered one to an admin.
     
     Args:
         mode: "dummy" for in-memory data, "parquet" for parquet files
@@ -3159,7 +3165,7 @@ def get_repository(mode="dummy", client="cda") -> MaintenanceRepository:
         MaintenanceRepository instance
     """
     global _repositories
-    key = (mode, client.lower())
+    key = (mode, client.lower(), unit_filter.scope_token(client))
     if key not in _repositories:
         _repositories[key] = MaintenanceRepository(mode, client)
     return _repositories[key]

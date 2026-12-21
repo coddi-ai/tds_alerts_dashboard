@@ -20,9 +20,10 @@ el orden en que aparecen (Aceite solo si el cliente tiene muestras de aceite):
        3.4 Estado general del motor para sus horas de uso (cumulative_risk_curve): solo si el motor se evalua;
            Normal, solo la frase; Alerta o Anormal, la frase y el grafico.
   4. Detenciones: las intervenciones previas del sistema (mantenciones.py) en cifras, linea de tiempo, una tabla
-     de antecedentes y el listado de la mas reciente a la mas antigua, con un diagnostico y una causa probable
-     escritos por la IA (secciones.redactar_detenciones). La marca de la detencion lleva los dias detenida si los
-     registros lo dicen (solo se muestra; nunca es evidencia).
+     de antecedentes y el listado de la mas reciente a la mas antigua, con un diagnostico (de los datos: cuantas
+     programadas y no programadas y en que sistemas) y una causa probable de la IA (secciones.redactar_detenciones).
+     Sin rellenos ni fila de la detencion: no hay informacion de lo que se hizo en la fecha de analisis, que queda
+     solo como marca (MARCA_FECHA) en las lineas de tiempo.
 Sin Aceite, Monitoreo de riesgo pasa a ser la 2 y Detenciones la 3. El pie (alcance y brechas) va al final, en
 letra chica.
 
@@ -216,7 +217,7 @@ def _grafico(evid, modo):
     s.append(f'<line class="g-detencion" x1="{x(fecha_det):.1f}" x2="{x(fecha_det):.1f}" y1="{arr}" y2="{H - aba}"/>')
     s.append(f'<text class="g-eje" x="{izq}" y="{H - 6}">{_e(_fecha_media(puntos[0][0].isoformat()))}</text>')
     s.append(f'<text class="g-eje" x="{x(fecha_det):.1f}" y="{H - 6}" text-anchor="end">'
-             f'Detención: {_e(_fecha_corta(fecha_det.isoformat()))}</text>')
+             f'{MARCA_FECHA}: {_e(_fecha_corta(fecha_det.isoformat()))}</text>')
     s.append("</svg>")
     svg = "".join(s)
     for clase, atributos in _SVG_ATRIBUTOS.items():
@@ -260,7 +261,7 @@ def nota_cobertura_mantenciones(evid) -> str:
     return ""
 
 def _resumen_antecedentes(evid) -> list:
-    """[(antecedente, detalle)] para la tabla de antecedentes: ultimo PM, rellenos, recurrencia y lo omitido."""
+    """[(antecedente, detalle)] para la tabla de antecedentes: ultimo PM, recurrencia y lo omitido."""
     a = evid.get("antecedentes_mantencion") or {}
     if not a:
         return []
@@ -268,9 +269,6 @@ def _resumen_antecedentes(evid) -> list:
     if a.get("ultimo_pm"):
         filas.append(("Último mantenimiento programado", f"{_fecha_media(a['ultimo_pm']['fecha'])}, "
                       f"{a['ultimo_pm']['dias_antes']} días antes de la detención"))
-    rellenos = [f"{v['n']} de {k}" for k, v in (a.get("rellenos") or {}).items() if v["n"] and k != "otro"]
-    if rellenos:
-        filas.append(("Rellenos en el período", _y(rellenos)))
     recurrencia = [f"{r['subsistema']}: {r['correctivas']}" for r in a.get("recurrencia") or []]
     if recurrencia:
         filas.append((f"No programadas en los últimos {a.get('ventana_extendida_dias', 180)} días", " · ".join(recurrencia)))
@@ -279,12 +277,9 @@ def _resumen_antecedentes(evid) -> list:
         filas.append(("Otros registros del período", f"{extra} más, fuera del detalle" if extra > 1 else "1 más, fuera del detalle"))
     return filas
 
-def _dias_detenida(evid) -> str:
-    """" · 3 días" junto a la marca de la detencion, si los registros de mantencion lo dicen ("" si no)."""
-    d = evid.get("detencion_actual") or {}
-    if not d.get("dias"):
-        return ""
-    return f" · {d['dias']} día" + ("" if d["dias"] == 1 else "s")
+# Marca de la fecha que el usuario eligio para el informe: los antecedentes son anteriores a ella. No hay
+# informacion de lo que se hizo en esa fecha ni despues.
+MARCA_FECHA = "Fecha de análisis"
 
 
 def _lista(items):
@@ -754,7 +749,7 @@ def _linea_detenciones(evid, previas) -> str:
                  f'font-weight="600" fill="{TINTA_2}">{_e(_fecha_corta(p["fecha"]))}</text>')
     s.append(f'<circle cx="{x(fecha):.1f}" cy="{YL}" r="14" fill="{ROJO}" stroke="#FFFFFF" stroke-width="3"/>')
     s.append(f'<text x="{x(fecha):.1f}" y="{YL + 45}" text-anchor="end" font-size="16" font-weight="700" fill="{ROJO}">'
-             f'Detención {_e(_fecha_corta(fecha.isoformat()))}{_e(_dias_detenida(evid))}</text>')
+             f'{MARCA_FECHA} {_e(_fecha_corta(fecha.isoformat()))}</text>')
     s.append("</svg>")
     return "".join(s)
 
@@ -773,11 +768,12 @@ def _bloque_detenciones(evid, inf, numero: int = 3) -> str:
         return (f'<section class="tarjeta"><h2>{numero}. Detenciones</h2>{intro}<p>{_e(texto)}</p>'
                 + _cierre("No hay registros de mantención de la unidad para este período.",
                           "Las detenciones no permiten orientar la causa.", pendiente=True) + "</section>")
-    no_programadas = sum(1 for p in previas if p.get("tipo") == "Correctiva")
+    # Las cajas cuentan todas las intervenciones de la ventana (resumen_ventana), no solo las del detalle.
+    rv = (evid.get("antecedentes_mantencion") or {}).get("resumen_ventana")
+    total = rv["total"] if rv else len(previas)
+    no_programadas = rv["por_tipo"]["Correctiva"]["n"] if rv else sum(1 for p in previas if p.get("tipo") == "Correctiva")
     horas = [p["horas_dia"] for p in previas if p.get("horas_dia") is not None]
-    actual = evid.get("detencion_actual") or {}
-    filas = [_fila_detencion(_fecha_corta(evid["consulta"]["fecha"]), "Detención actual", _pill("Detención analizada", "rojo"),
-                             "Motivo por confirmar en la inspección.", _dias_detenida(evid)[3:] or "—")]
+    filas = []
     for p in sorted(previas, key=lambda q: q["fecha"], reverse=True):
         texto, estilo, _ = TIPO_DETENCION.get(p.get("tipo"), TIPO_DETENCION["Sin clasificar"])
         pill = _pill(texto, estilo) + (_pill("Días previos", "ambar") if p.get("cerca_de_la_detencion") else "")
@@ -801,12 +797,12 @@ def _bloque_detenciones(evid, inf, numero: int = 3) -> str:
   <h2>{numero}. Detenciones</h2>
   {intro}
   <div class="cajas tres">
-    <div class="caja"><div class="etq">Detenciones relevantes</div><div class="val">{len(previas)} en los 3 meses previos</div></div>
+    <div class="caja"><div class="etq">Detenciones relevantes</div><div class="val">{total} en los 3 meses previos</div></div>
     <div class="caja"><div class="etq">No programadas</div><div class="val">{no_programadas}</div></div>
     <div class="caja"><div class="etq">Horas de intervención</div><div class="val">{_e(_num(sum(horas)) + " h" if horas else "—")}</div></div>
   </div>
   <div class="tarjeta-int">{_linea_detenciones(evid, previas)}
-    <div class="leyenda">{leyenda}<span><i class="punto" style="background:{ROJO}"></i>Detención analizada</span></div></div>
+    <div class="leyenda">{leyenda}<span><i class="punto" style="background:{ROJO}"></i>{MARCA_FECHA}</span></div></div>
   {tabla_ant}
   <h3 class="lista-tit">Detalle, de la más reciente a la más antigua</h3>
   <ol class="detenciones">{"".join(filas)}</ol>
@@ -890,7 +886,7 @@ def _linea_muestras(a, fecha_det, evid=None) -> str:
     s.append(f'<line x1="{xf:.1f}" x2="{xf:.1f}" y1="{Y0 - 34}" y2="{y_fin + 12}" stroke="{ROJO}" stroke-width="5" '
              f'stroke-linecap="round"/>')
     s.append(f'<text x="{xf - 8:.1f}" y="{Y0 - 40}" text-anchor="end" font-size="16" font-weight="700" fill="{ROJO}">'
-             f'Detención {_fecha_corta(fin.isoformat())}{_e(_dias_detenida(evid or {}))}</text>')
+             f'{MARCA_FECHA} {_fecha_corta(fin.isoformat())}</text>')
     s.append("</svg>")
     return "".join(s)
 
@@ -901,7 +897,7 @@ def _leyenda_muestras() -> str:
     return (f'<div class="leyenda">{puntos}'
             f'<span><i style="width:0;height:0;border-radius:0;background:none;border-left:5px solid transparent;'
             f'border-right:5px solid transparent;border-bottom:8px solid {GRIS}"></i>Cambio de aceite</span>'
-            f'<span><i style="width:3px;border-radius:0;background:{ROJO}"></i>Detención</span></div>')
+            f'<span><i style="width:3px;border-radius:0;background:{ROJO}"></i>{MARCA_FECHA}</span></div>')
 
 
 def _bloque_aceite(evid, numero: int = 2) -> str:
@@ -935,8 +931,10 @@ def _bloque_aceite(evid, numero: int = 2) -> str:
     obs = a.get("observaciones") or {}
     observaciones = ""
     if obs.get("diagnostico"):
-        nota = (f"Resumen de las recomendaciones del laboratorio de {len(a['muestras'])} muestras, del "
-                f"{_fecha_media(a['muestras'][0]['fecha'])} al {_fecha_media(a['muestras'][-1]['fecha'])}.")
+        # Los textos se cinen a la ultima muestra de cada componente (aceite.observaciones_laboratorio).
+        fechas = _y([_fecha_media([m for m in a["muestras"] if m["componente"] == comp][-1]["fecha"])
+                     for comp in a["componentes"]])
+        nota = f"Según la última muestra antes de la detención ({fechas}) y el diagnóstico del laboratorio."
         observaciones = f'<div class="sub separada">{_cierre(obs["diagnostico"], obs.get("causa_probable", ""), nota)}</div>'
     return f'''
 <section class="tarjeta">
@@ -1053,7 +1051,7 @@ def generar(res, cliente: str = "[Cliente]", numero: Optional[str] = None, versi
 <header class="tarjeta cabecera">
   <h1>Informe preliminar de fallas</h1>
   <div class="cajas cuatro sin-fondo">
-    <div><div class="etq">Detención</div><div class="val">{_e(_fecha_media(fecha))}</div></div>
+    <div><div class="etq">{MARCA_FECHA}</div><div class="val">{_e(_fecha_media(fecha))}</div></div>
     <div><div class="etq">Equipo</div><div class="val">{_e(unidad)}</div></div>
     <div><div class="etq">Fecha de emisión</div><div class="val">{_e(_fecha_media(emision.isoformat()))}</div></div>
     <div><div class="etq">N.º de informe</div><div class="val">{_e(numero)}</div></div>

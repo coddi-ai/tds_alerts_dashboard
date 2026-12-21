@@ -28,7 +28,7 @@ SERVICE_SECTIONS = [
         "section": "overview",
         "label": "Resumen",
         "icon": "fas fa-tachometer-alt",
-        "services": ["overview-general"],
+        "services": ["overview-general", "overview-emin-historical"],
     },
     {
         "section": "monitoring",
@@ -61,6 +61,7 @@ SERVICE_SECTIONS = [
 
 SERVICE_LABELS = {
     "overview-general": "General",
+    "overview-emin-historical": "Histórico de flota · Beta",
     "monitoring-alerts": "Alertas",
     "monitoring-telemetry": "Telemetría",
     "monitoring-oil": "Aceite",
@@ -79,6 +80,7 @@ SERVICE_LABELS = {
 # service id / admin nav id -> URL path.
 NAV_PATHS = {
     "overview-general": "/overview/general",
+    "overview-emin-historical": "/overview/emin-historical",
     "monitoring-alerts": "/monitoring/alerts",
     "monitoring-telemetry": "/monitoring/telemetry",
     "monitoring-oil": "/monitoring/oil",
@@ -95,6 +97,7 @@ NAV_PATHS = {
     "admin-main": "/admin",
     "admin-user-registry": "/admin/actividad-usuarios",   # renamed from /admin/registro-usuarios (redirected)
     "admin-mailing": "/admin/mailing",
+    "evaluation-oil": "/evaluation/oil",                  # Evaluación IA: role-gated like admin, not a client service
 }
 
 # One Font Awesome icon per sidebar link. Every entry is unique, and none repeats a
@@ -102,6 +105,7 @@ NAV_PATHS = {
 # dashboard/layout.py), so a link is never mistaken for its own section in the rail.
 NAV_ICONS = {
     "overview-general": "fas fa-th-large",
+    "overview-emin-historical": "fas fa-history",
     "monitoring-alerts": "fas fa-bell",
     "monitoring-telemetry": "fas fa-wave-square",
     "monitoring-oil": "fas fa-oil-can",
@@ -118,12 +122,22 @@ NAV_ICONS = {
     "admin-main": "fas fa-sliders-h",
     "admin-user-registry": "fas fa-users",
     "admin-mailing": "fas fa-envelope",
+    "evaluation-oil": "fas fa-star-half-alt",
 }
+
+# Evaluación IA (AI evaluation of reports): a sidebar section of its own, last, below Administración. Like the admin routes it is
+# gated by role (dashboard/callbacks/access_control_callbacks.py, src/data/ai_evaluation_access.py), not by client services, so it is
+# not in SERVICE_SECTIONS, KNOWN_SERVICE_IDS or client_services.json.
+EVALUATION_SECTION = "evaluation"
+EVALUATION_SECTION_ICON = "fas fa-clipboard-list"
+EVALUATION_ROUTE_PREFIX = "evaluation"
+EVALUATION_NAV_IDS = ("evaluation-oil",)
 
 # Route guard resolution: stripped pathname ('dash.strip_relative_path' form,
 # no leading/trailing slash) -> service id.
 SERVICE_EXACT_ROUTES = {
     "overview/general": "overview-general",
+    "overview/emin-historical": "overview-emin-historical",
     "monitoring/alerts": "monitoring-alerts",
     "monitoring/telemetry": "monitoring-telemetry",
     "monitoring/oil": "monitoring-oil",

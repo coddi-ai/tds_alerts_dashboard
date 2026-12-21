@@ -1,0 +1,80 @@
+# Alerts V2: the ONE place that says where the V2 data lives and which alert set each client reads.
+#
+# Nothing else in the code names a `test/` or `_prueba_modelo_v2/` folder (a test guards that).
+# Changing a V2 location, or switching a client to another alert set, is a change in this file.
+#
+# All paths are relative to the data root (DASHBOARD_DATA_ROOT, default `data/`). `{client}` is
+# replaced by the client key (cda, capstone, emin).
+
+# Release switch. While false, Monitoreo > Alertas keeps showing today's page (spec 1) and every
+# other consumer keeps reading today's alert files. true shows the V2 page for every client:
+# there is no per-client switch. Spec 3 flips it. `ALERTS_V2_ENABLED=1` (or `0`) overrides it
+# for a single process, for development.
+enabled: false
+
+# Named alert sets. `alerts` is the folder that holds the three tables of the set (`alerts`,
+# `alert_evidence`, `ai_analyses`), each either as one file (`alerts.parquet`) or as a folder of
+# month partitions (`alert_evidence/month=YYYY-MM/part-0.parquet`); both layouts are read.
+# `pre_alerts` is the folder of the pre-alerts the set's alerts point to (`source=*/month=*`).
+sources:
+  test:                      # temporary subsets built from the replay of the telemetry model
+    alerts: alerts/{client}/gold/subsets/test
+    pre_alerts: _prueba_modelo_v2/alerts/silver/{client}/pre_alerts
+  live:                      # what the scheduled pipeline writes
+    alerts: alerts/{client}/gold
+    pre_alerts: alerts/silver/{client}/pre_alerts
+
+# Telemetry tables: `{root}/gold/signal_daily`, `{root}/gold/limits`, `{root}/gold/events`,
+# `{root}/gold/component_status`. The MINUTE series of the signal windows is not here: see `minute_series`.
+# `default` is the root of the clients that have signals; a client listed under `clients` with its
+# own `telemetry` uses that instead (EMIN has events and component status only).
+telemetry:
+  default: _prueba_modelo_v2/telemetry/{client}
+
+# Minute series of "Tendencia" (the signal windows): the weekly wide files of the telemetry pipeline,
+# `{path}/Week{WW}Year{YYYY}.parquet`, one row per unit (`Unit`) and minute (`Fecha`, UTC) with every
+# signal as a column. The V2 `silver/signals_minute` folders are NOT used: the data mirror skips them
+# (EXCLUDED_KEYS in src/data/s3_downloader.py). A client without the folder (EMIN) has no minute series.
+# The operating state of a minute is read from `state_column` and written the way `limits` names it
+# (accents off, upper case, spaces as underscores, then `state_aliases`); a state the limits do not
+# name gets no limit line: the page never guesses a state.
+minute_series:
+  path: telemetry/silver/{client}/Telemetry_Wide_With_States
+  state_column: Estado
+  state_aliases: {OPERACIONAL: OPERATIONAL, RALENTI: IDLE, ND: UNKNOWN}
+  clients:
+    capstone:
+      state_column: EstadoMaquina
+      state_aliases: {}
+
+# "Evidencia de telemetría" (Tendencia: Momento de la alerta / Largo plazo; Análisis de criticidad).
+# `fixed_states` is OPERATING_STATE_PRIORITY: the state that supplies the flat limits and the dark line is the first
+# of this list that has readings AND limits; `values` are the state names of the minute files and of `limits`
+# (after `minute_series.state_aliases`). Nothing outside the list is ever used, and nothing is guessed.
+# `windows` are the "Ventana" options in days (the first of them that equals `default_window` is selected).
+evidence:
+  windows: [14, 30, 60, 90]
+  default_window: 30
+  smoothing_hours: [6, 12]
+  default_smoothing_hours: 6
+  fixed_states:
+    - {name: operation, values: [OPERATIONAL]}     # CDA: Estado = OPERACIONAL
+    - {name: power, values: [POTENCIA]}            # Capstone: EstadoMaquina = POTENCIA
+
+# Limits of the live rule (2 levels: warn / crit), used when the trigger pre-alert's rule is the
+# live one. The replay rule (3 levels) reads `{telemetry root}/gold/limits`.
+live_limits: telemetry/golden/{client}/limits
+
+# Oil: the V2 page reads `oil/golden/{client}/classified.parquet` through the loader the oil tabs
+# use (`src.data.loaders.load_oil_classified`), so the location is the one of the oil pipeline.
+# Oil compartment of each (component, position): the V2 table that replaces the one of spec 1.
+oil_compartments: config/alert_oil_compartments_v2.yaml
+
+clients:
+  cda:
+    alert_source: test
+  capstone:
+    alert_source: test       # use `live` to see oil and multi-technique alerts (24 alerts)
+  emin:
+    alert_source: test
+    telemetry: telemetry/emin   # events and component status only: no minute signals, no limits

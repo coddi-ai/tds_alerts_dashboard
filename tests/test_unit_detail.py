@@ -64,36 +64,34 @@ def _oil_rows(statuses):
 
 # ── Telemetría ──────────────────────────────────────────────────────────────
 
-def _telemetry_frame(statuses):
-    return pd.DataFrame({
-        "unit": ["U1"] * len(statuses),
-        "system": [f"Sistema {i}" for i in range(len(statuses))],
-        "system_score": [10.0 * (i + 1) for i in range(len(statuses))],
-        "system_status": statuses,
-        "week": [31] * len(statuses), "year": [2026] * len(statuses),
-    })
+_RAW_STATUS = {"Normal": "NORMAL", "Alerta": "WARNING", "Anormal": "ABNORMAL", "Sin Datos": "INSUFFICIENT_DATA"}
+
+
+def _telemetry_rows(statuses):
+    """Component rows as dashboard/components/telemetry_health_view.component_rows gives them."""
+    return [{"component": f"C{i}", "name": f"Componente {i}", "status": _RAW_STATUS[status],
+             "group": None if status == "Normal" else "Refrigeración", "priority": "ROUTINE", "strip": []}
+            for i, status in enumerate(statuses)]
 
 
 def _telemetry_card(monkeypatch, statuses, card_status="Anormal"):
-    monkeypatch.setattr(usc, "load_telemetry_system_health", lambda client: _telemetry_frame(statuses))
+    monkeypatch.setattr(usc, "_telemetry_unit", lambda snapshot, unit: "U1")
+    monkeypatch.setattr(usc.health_view, "component_rows", lambda snapshot, unit: _telemetry_rows(statuses))
     return usc._telemetry_section("TESTCO", "U1", card_status)
 
 
-def test_telemetry_shows_one_status_row_per_system_and_no_score(monkeypatch):
+def test_telemetry_shows_one_status_row_per_component_and_what_explains_it(monkeypatch):
     card = _telemetry_card(monkeypatch, ["Normal", "Alerta", "Normal"])
     text = _text(card)
-    assert text.count("Sistema ") == 3
-    for score in ("10.0", "20.0", "30.0"):
-        assert score not in text
+    assert text.count("Componente ") == 3 and "Refrigeración" in text
     assert not _find(card, dcc.Graph)  # no bar chart either
-    assert "Semana más reciente" in text
 
 
 def test_telemetry_rows_are_worst_first(monkeypatch):
     card = _telemetry_card(monkeypatch, ["Normal", "Normal", "Alerta", "Anormal"])
     (table,) = _find(card, html.Table)
     order = [_text(tr.children[0]) for tr in table.children[2].children]
-    assert order == ["Sistema 3", "Sistema 2", "Sistema 1", "Sistema 0"]  # inside a status: higher score first
+    assert order == ["Componente 3", "Componente 2", "Componente 0", "Componente 1"]  # ties keep their order
 
 
 def test_telemetry_explains_visibly_what_anormal_combines(monkeypatch):
@@ -117,7 +115,7 @@ def test_more_than_three_normal_rows_collapse_but_alerta_and_anormal_never_do(mo
     (details,) = _find(card, html.Details)
     shown = [t for t in _find(card, html.Table) if t not in list(_walk(details))]
     assert len(shown) == 1
-    assert [_text(tr.children[0]) for tr in shown[0].children[2].children] == ["Sistema 1", "Sistema 0"]
+    assert [_text(tr.children[0]) for tr in shown[0].children[2].children] == ["Componente 1", "Componente 0"]
     assert "Mostrar 4 en Normal" in _text(details.children[0])
     hidden_rows = [r for r in _find(details, html.Tr) if _find(r, html.Td)]
     assert len(hidden_rows) == 4
@@ -129,7 +127,7 @@ def test_card_header_counts_statuses_worst_first(monkeypatch):
 
 
 def test_telemetry_without_data_is_an_empty_state(monkeypatch):
-    monkeypatch.setattr(usc, "load_telemetry_system_health", lambda client: pd.DataFrame())
+    monkeypatch.setattr(usc.health_view, "component_rows", lambda snapshot, unit: [])
     assert "Sin evaluación de telemetría" in _text(usc._telemetry_section("TESTCO", "U1", "Sin Datos"))
 
 
@@ -513,16 +511,24 @@ def test_stale_alertas_keeps_its_chip_notice_and_empty_state(monkeypatch):
 
 # ── Display names ───────────────────────────────────────────────────────────
 
-def test_telemetry_systems_are_shown_in_spanish(monkeypatch):
-    monkeypatch.setattr(usc, "load_telemetry_system_health", lambda client: pd.DataFrame({
-        "unit": ["U1"] * 4, "system": ["Engine", "Transmission", "Steering", "Brakes"],
-        "system_score": [1.0, 2.0, 3.0, 4.0], "system_status": ["Normal"] * 4, "week": [1] * 4, "year": [2026] * 4,
-    }))
-    text = _text(usc._telemetry_section("TESTCO", "U1", "Normal"))
-    for shown in ("Motor", "Transmisión", "Dirección", "Frenos"):
-        assert shown in text
-    for english in ("Engine", "Transmission", "Steering", "Brakes"):
-        assert english not in text
+def test_telemetry_reads_the_published_snapshot_whatever_the_unit_spelling(tmp_path, monkeypatch):
+    from src.data import telemetry_health as th
+    from tests import telemetry_health_support as support
+
+    support.publish(tmp_path / "_prueba_modelo_v2")
+    monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
+    monkeypatch.delenv(th.ROOT_ENV, raising=False)
+    th.reset_cache()
+    try:
+        card = usc._telemetry_section("cda", "T-12", "Anormal")
+        text = _text(card)
+        assert "Día 18-10-2026" in text and "Motor" in text and "Transmisión" in text and "Refrigeración" in text
+        (table,) = _find(card, html.Table)
+        assert [_text(tr.children[0]) for tr in table.children[2].children] == ["Motor", "Transmisión"]
+        assert usc._telemetry_data_date("cda", "T-12") == pd.Timestamp("2026-10-19 02:59")
+        assert "Sin evaluación de telemetría" in _text(usc._telemetry_section("cda", "T-99", "Sin Datos"))
+    finally:
+        th.reset_cache()
 
 
 @pytest.mark.parametrize("raw,shown", [

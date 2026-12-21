@@ -69,15 +69,99 @@ MAILING_TIMEZONE = "America/Santiago"
 # file. A temporary test schedule must never be committed (manual send is the way to test; a test
 # in tests/test_mailing.py guards these exact values).
 MAILING_SCHEDULES: Dict[str, dict] = {
-    "emin": {"frequency": "daily", "time": "12:00"},
-    "capstone": {"frequency": "weekly", "weekday": "wednesday", "time": "12:00"},
+    # EMIN is WEEKLY, like capstone (ticket 05). It used to be daily ("the previous calendar day") and
+    # went out empty: EMIN's alerts reach the server with a median delay of ~53 h (34 h at best; of 35
+    # new alerts measured, only 2 were there the next morning), so the previous day was empty at send
+    # time almost every time. A whole previous Monday-Sunday week is what the data can honestly fill.
+    # 12:30: EMIN's CSV reaches S3 around 11:10 and the partitioner reconciles at 12:00 (four runs a day,
+    # src/data/partition_scheduler.py), so the e-mail leaves that run 30 minutes. It was 12:00, which was the
+    # time of the run itself. What keeps the order is MAILING_PARTITION_DEPENDENCY, not the clock.
+    "emin": {"frequency": "weekly", "weekday": "wednesday", "time": "12:30"},
+    # 08:30: the 08:00 partitioner run follows the 07:00 alert creation by an hour (the capstone CSV lands about
+    # 07:30) and leaves the e-mail 30 minutes. The time leaves the partitioner time to finish; it is NOT what keeps
+    # the order: see MAILING_PARTITION_DEPENDENCY.
+    "capstone": {"frequency": "weekly", "weekday": "wednesday", "time": "08:30"},
 }
+
+# The clients whose scheduled e-mail depends on the partitioner. Before building, the scheduled send looks at the
+# newest partitioner run scheduled at or before its send time that day (the 08:00 run for capstone's 08:30, the 12:00
+# run for EMIN's 12:30): that run must have finished OK AND have found the client's alerts complete in the partitions
+# and in S3. Otherwise the e-mail is NOT sent and the reason is logged as an error. No retry.
+# A client missing here has no dependency (the check is not made).
+MAILING_PARTITION_DEPENDENCY: frozenset = frozenset({"emin", "capstone"})
+
+# Clients whose scheduled e-mail also needs ALERTS to exist: before building, the period's partitions must hold
+# at least one alert of the client, otherwise the e-mail is NOT sent (error logged, no retry): the weekly
+# alert creation (07:00) either did not run or did not reach the partitions, and an e-mail built on that
+# would be the incomplete one of 25/11. Capstone only. EMIN is NOT here on purpose: its alerts are sparse
+# and a quiet period is a real result, so it still gets its (empty-state) e-mail; the build logs a WARNING
+# with the client and the period whenever an e-mail has zero alerts (alert_summary.build_alert_summary).
+# The cost: a week in which capstone truly has zero alerts sends nothing (an error is logged instead).
+MAILING_REQUIRE_ALERTS: frozenset = frozenset({"capstone"})
 
 # >>> TEMPORARY, EMIN IN TEST: the SCHEDULED email of these clients goes ONLY to the Coddi technical
 # >>> contacts (CODDI_RECIPIENTS["technical"]); no client contact and no Gerencia. Capstone keeps the
 # >>> real audience. To put Emin live, make this `frozenset()`. It never affects the manual send,
 # >>> where the admin picks the recipients (any registry contact, every environment).
 SCHEDULED_TECHNICAL_ONLY_CLIENTS = frozenset({"emin"})
+
+# ---------------------------------------------------------------------------
+# One e-mail per high-severity alert (requirement of 2026-12-09, "EMIN: one e-mail per high-severity alert")
+# ---------------------------------------------------------------------------
+
+# The clients that get ONE e-mail per alert whose `severity` is `high`. A client that is not listed gets nothing:
+# the feature is OFF by default, and turning it on for another client is adding its key here (no code change), as
+# long as that client's consolidated_alerts.csv has the `severity` column. The recipients are the ones of the
+# client's weekly summary (`recipients.scheduled_emails`), so they follow `SCHEDULED_TECHNICAL_ONLY_CLIENTS` too.
+HIGH_SEVERITY_ALERT_CLIENTS: frozenset = frozenset({"emin"})
+
+# The check runs this long after each partitioner slot (08:00, 12:00, 16:00 and 20:00 -> 08:30, 12:30, 16:30 and
+# 20:30): the same offset the weekly summary uses. What keeps the order is the partitioner-run gate, not the clock.
+HIGH_SEVERITY_CHECK_OFFSET_MINUTES = 30
+
+# The published column and the value that triggers an e-mail. The value is compared ignoring case, accents and
+# surrounding spaces; any other value (or an empty one) never triggers one.
+HIGH_SEVERITY_COLUMN = "severity"
+HIGH_SEVERITY_VALUE = "high"
+
+# Support contact printed in the footer of the e-mail (a `mailto:` link).
+HIGH_SEVERITY_SUPPORT_EMAIL = "tds@coddi.ai"
+
+
+def high_severity_enabled(client: Optional[str]) -> bool:
+    """Is the one-e-mail-per-high-severity-alert feature on for this client?"""
+    return normalize_client(client) in HIGH_SEVERITY_ALERT_CLIENTS
+
+
+# ---------------------------------------------------------------------------
+# Fleet-history e-mails of EMIN (requirement of 2026-12-09, "weekly e-mails Problemas críticos and Evolución")
+# ---------------------------------------------------------------------------
+
+# The clients that get the two weekly fleet-history e-mails. OFF by default: a client that is not listed gets nothing, and
+# turning it on for another one is adding its key here (it also needs `daily_scores` objects). The recipients are the ones
+# of the client's weekly summary (`recipients.scheduled_emails`), so they follow `SCHEDULED_TECHNICAL_ONLY_CLIENTS` too.
+FLEET_HISTORY_CLIENTS: frozenset = frozenset({"emin"})
+
+# Fixed in code on purpose, like MAILING_SCHEDULES (America/Santiago): a test in tests/test_fleet_history_mail.py guards
+# these exact values. "critical" = Problemas críticos (Monday), "evolution" = Evolución (Thursday).
+FLEET_HISTORY_SCHEDULES: Dict[str, dict] = {
+    "critical": {"weekday": "monday", "time": "16:30"},
+    "evolution": {"weekday": "thursday", "time": "18:00"},
+}
+
+# Support contact printed in the footer of both e-mails (a `mailto:` link).
+FLEET_HISTORY_SUPPORT_EMAIL = "tds@coddi.ai"
+
+
+def fleet_history_enabled(client: Optional[str]) -> bool:
+    """Are the two fleet-history e-mails on for this client?"""
+    return normalize_client(client) in FLEET_HISTORY_CLIENTS
+
+
+def fleet_history_button_url() -> Optional[str]:
+    """Where the e-mails' button goes: the dashboard's home (no deep link to a tab), taken from `DASHBOARD_URL`."""
+    return f"{DASHBOARD_URL.rstrip('/')}/" if DASHBOARD_URL else None
+
 
 # Refresh `data/` from S3 (the app's own startup sync) right before a scheduled email is built, so a
 # process that has been up for days does not send a summary from stale files. Failure never blocks

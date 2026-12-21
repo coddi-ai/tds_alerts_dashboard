@@ -56,6 +56,16 @@ SIGNALS_LABELS_ID = 'alert-signals-toggle-labels'
 
 
 @dataclass
+class LimitLevel:
+    """One level of the limits a rule used (Marginal / Condenatorio / Crítico, or warn / crit), drawn as
+    its own line. Limits follow the operating state of each minute, so the line can step."""
+    label: str
+    color: str
+    values: pd.DataFrame                      # TimeStart (local), limit
+    at_alert: Optional[float] = None
+
+
+@dataclass
 class SignalPanel:
     """One signal's window of data, ready to chart."""
     feature: str
@@ -68,6 +78,10 @@ class SignalPanel:
     upper_at_alert: Optional[float] = None
     lower_at_alert: Optional[float] = None
     out_of_range: bool = field(default=False)
+    # Alerts V2 (all optional; the legacy panels leave them unset and draw as before):
+    level_lines: List[LimitLevel] = field(default_factory=list)   # replace upper / lower when present
+    rank: Optional[int] = None                                    # explicit order among supporting panels (lower first)
+    window: Optional[Tuple[pd.Timestamp, pd.Timestamp]] = None    # local x range to show, data or not
 
 
 def _nearest(df: pd.DataFrame, column: str, when: pd.Timestamp) -> Optional[float]:
@@ -182,7 +196,7 @@ def split_signal_panels(panels: List[SignalPanel]) -> Tuple[Optional[SignalPanel
     """
     trigger = next((panel for panel in panels if panel.is_trigger), None)
     supporting = [panel for panel in panels if panel is not trigger]
-    supporting.sort(key=lambda panel: not panel.out_of_range)
+    supporting.sort(key=lambda panel: (panel.rank if panel.rank is not None else 0, not panel.out_of_range))
     return trigger, supporting
 
 
@@ -205,6 +219,13 @@ def _peak_point(panel: SignalPanel) -> Tuple[pd.Timestamp, float, bool]:
     use_min = (below and not above) or (panel.lower is not None and panel.upper is None)
     idx = values['value'].idxmin() if use_min else values['value'].idxmax()
     return values.loc[idx, 'TimeStart'], float(values.loc[idx, 'value']), bool(use_min)
+
+
+def _time_ticks(low: pd.Timestamp, high: pd.Timestamp) -> list:
+    """Ticks of a window: its two ends when short, five evenly spaced ones when long."""
+    if high - low <= pd.Timedelta(hours=3):
+        return [low] if low == high else [low, high]
+    return list(pd.date_range(low, high, periods=5))
 
 
 def build_signal_figure(panel: SignalPanel, alert_time, featured: bool = False) -> go.Figure:
@@ -234,7 +255,7 @@ def build_signal_figure(panel: SignalPanel, alert_time, featured: bool = False) 
         (panel.lower, t("alerts_charts.limite_inferior")),
         (panel.upper, t("alerts_charts.limite_superior")),
     ):
-        if limit_df is None:
+        if limit_df is None or panel.level_lines:
             continue
         limit_values.extend(limit_df['limit'].tolist())
         for segment in _split_gap_segments(limit_df, 'TimeStart'):
@@ -244,6 +265,32 @@ def build_signal_figure(panel: SignalPanel, alert_time, featured: bool = False) 
                 hovertemplate=limit_label + '<br>' + t("alerts_charts.hora_br_2") + t("alerts_charts.valor_br")
                 + '<extra></extra>',
             ))
+
+    for level in panel.level_lines:
+        if level.values is None or level.values.empty:
+            continue
+        limit_values.extend(level.values['limit'].tolist())
+        for segment in _split_gap_segments(level.values, 'TimeStart'):
+            fig.add_trace(go.Scatter(
+                x=segment['TimeStart'], y=segment['limit'], mode='lines', showlegend=False,
+                line=dict(color=level.color, width=2 if featured else 1.5, dash='dash'),
+                hovertemplate=level.label + '<br>' + t("alerts_charts.hora_br_2") + t("alerts_charts.valor_br")
+                + '<extra></extra>',
+            ))
+    # Labels of the levels, at the left edge. Close levels would print over each other, so the lowest
+    # label hangs under its line, the highest sits over its own and one in between goes to the right edge.
+    labelled = sorted((level for level in panel.level_lines if level.at_alert is not None), key=lambda level: level.at_alert)
+    for position, level in enumerate(labelled):
+        if position == 0 and len(labelled) > 1:
+            side = dict(x=0, xanchor='left', yanchor='top')
+        elif position == len(labelled) - 1 or len(labelled) == 1:
+            side = dict(x=0, xanchor='left', yanchor='bottom')
+        else:
+            side = dict(x=1, xanchor='right', yanchor='bottom')
+        fig.add_annotation(
+            xref='paper', y=level.at_alert, yref='y', showarrow=False,
+            text=f"{level.label} {_fmt(level.at_alert)}", font=dict(size=11 if featured else 9, color=level.color), **side,
+        )
 
     # The alert moment, marked on every chart so the signals read against one reference.
     fig.add_shape(type='line', x0=alert_time, x1=alert_time, y0=0, y1=1, yref='y domain',
@@ -259,10 +306,15 @@ def build_signal_figure(panel: SignalPanel, alert_time, featured: bool = False) 
     y_lo, y_hi = min(y_all), max(y_all)
     pad = (y_hi - y_lo) * 0.12 or max(abs(y_hi) * 0.05, 1.0)
     y_ticks = sorted({y_lo, y_hi})
-    x_lo, x_hi = values['TimeStart'].min(), values['TimeStart'].max()
-    x_ticks = [x_lo] if x_lo == x_hi else [x_lo, x_hi]
+    if panel.window is not None:
+        x_lo, x_hi = panel.window
+        x_ticks = _time_ticks(x_lo, x_hi)
+    else:
+        x_lo, x_hi = values['TimeStart'].min(), values['TimeStart'].max()
+        x_ticks = [x_lo] if x_lo == x_hi else [x_lo, x_hi]
+    tick_format = '%H:%M' if x_hi - x_lo <= pd.Timedelta(hours=26) else '%d/%m %H:%M'
 
-    right_margin = 10
+    right_margin = 36 if panel.level_lines else 10   # room for the last time tick
     if featured:
         peak_time, peak_value, is_minimum = _peak_point(panel)
         peak_text = t("alerts_charts.minimo_valor" if is_minimum else "alerts_charts.pico_valor", value=_fmt(peak_value))
@@ -289,7 +341,7 @@ def build_signal_figure(panel: SignalPanel, alert_time, featured: bool = False) 
                 ) if value is not None),
                 (None, None),
             )
-        if limit_value is not None:
+        if limit_value is not None and not panel.level_lines:
             fig.add_annotation(
                 x=1, xref='paper', y=limit_value, yref='y', xanchor='left', yanchor='middle',
                 text=t("alerts_charts.limite_con_valor", label=limit_label, value=_fmt(limit_value)),
@@ -305,8 +357,9 @@ def build_signal_figure(panel: SignalPanel, alert_time, featured: bool = False) 
     )
     fig.update_xaxes(
         tickmode='array', tickvals=x_ticks,
-        ticktext=[tick.strftime('%H:%M') for tick in x_ticks],
+        ticktext=[tick.strftime(tick_format) for tick in x_ticks],
         tickfont=dict(size=10), showgrid=False, showline=True, linecolor='#e0e0e0',
+        **({'range': [x_lo, x_hi]} if panel.window is not None else {}),
     )
     fig.update_yaxes(
         tickmode='array', tickvals=y_ticks, ticktext=[_fmt(tick) for tick in y_ticks],
@@ -353,8 +406,19 @@ def _legend(panels: List[SignalPanel]) -> html.Div:
                   className='alert-signal-legend__item')
         for label, color in seen.items()
     ]
-    items.append(html.Span([html.Span(className='alert-signal-legend__dash'), t("alerts_charts.limite")],
-                           className='alert-signal-legend__item'))
+    levels = {}
+    for panel in panels:
+        for level in panel.level_lines:
+            levels.setdefault(level.label, level.color)
+    if levels:
+        items.extend(
+            html.Span([html.Span(className='alert-signal-legend__dash', style={'borderTopColor': color}), label],
+                      className='alert-signal-legend__item')
+            for label, color in levels.items()
+        )
+    else:
+        items.append(html.Span([html.Span(className='alert-signal-legend__dash'), t("alerts_charts.limite")],
+                               className='alert-signal-legend__item'))
     return html.Div(items, className='alert-signal-legend')
 
 

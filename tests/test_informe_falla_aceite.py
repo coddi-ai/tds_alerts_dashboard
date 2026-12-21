@@ -94,60 +94,82 @@ def _con_muestras(fuente):
     return _evid(a.muestras_aceite("CAPSTONE", "CA-30", FECHA, DESDE))
 
 
-def test_observaciones_con_la_ia(fuente):
-    evid = _con_muestras(fuente)
-    recibido = {}
-
-    def llm(system, user, esquema):
-        recibido.update(json.loads(user))
-        assert esquema is a.ESQUEMA_OBSERVACIONES
-        return json.dumps({"diagnostico": "Cobre crítico desde el 6 nov.", "causa_probable": "Se sospecha desgaste."})
-
-    obs = a.observaciones_laboratorio(evid, "CAPSTONE", PERFIL, llm)
-    assert obs == {"origen": "ia", "diagnostico": "Cobre crítico desde el 6 nov.",
-                   "causa_probable": "Se sospecha desgaste.", "controles": []}
-    # La IA recibe los modos destacados con sus ensayos de aceite (un modo sin ensayos queda con la lista vacia)
-    # y el diagnostico y la accion del laboratorio por separado.
-    modos = {m["modo"]: m["ensayos_aceite"] for m in recibido["modos_destacados"]}
-    assert "Cobre" in modos["Desgaste de cojinetes"]
-    assert modos["Temperatura dispareja entre lados del motor"] == []
-    primera = recibido["muestras"][0]
-    assert primera["ensayos_fuera_de_limite"] == {"Cobre": "crítico"}
-    assert (primera["diagnostico_laboratorio"], primera["accion_laboratorio"]) == ("desgaste.", "Cambio inmediato de lubricante.")
+REFRIGERANTE = "Diagnóstico: contaminación por refrigerante, posible fuga. Acción: revisar el sistema de refrigeración."
 
 
-def test_asentamiento_y_cambio_de_motor(fuente):
-    """Las horas del motor que vuelven a partir marcan un cambio de motor; bajo RODAJE_HORAS_MOTOR, asentamiento."""
-    fuente([{**_muestra("2025-10-01"), "componentHours": 28000.0}, {**_muestra("2025-10-29"), "componentHours": 0.0},
-            {**_muestra("2025-11-29"), "componentHours": a.RODAJE_HORAS_MOTOR + 92.0}])
-    muestras = a.entrada_observaciones(_evid(a.muestras_aceite("CAPSTONE", "CA-30", FECHA, DESDE)), "CAPSTONE", PERFIL)["muestras"]
-    assert [m["horas_motor_reinician_desde_la_anterior"] for m in muestras] == [False, True, False]
-    assert [m["motor_en_asentamiento"] for m in muestras] == [False, True, False]
+def _obs(fuente, filas):
+    fuente(filas)
+    return a.observaciones_laboratorio(_evid(a.muestras_aceite("CAPSTONE", "CA-30", FECHA, DESDE)), "CAPSTONE", PERFIL,
+                                       lambda *_: pytest.fail("la sección Aceite no llama a la IA"))
 
 
-@pytest.mark.parametrize("respuesta", [
-    lambda *_: json.dumps({"diagnostico": "Cobre en 8,4 ppm.", "causa_probable": "Desgaste."}),   # valores
-    lambda *_: json.dumps({"veredicto": "otro formato"}),                                          # esquema
-    lambda *_: (_ for _ in ()).throw(RuntimeError("sin red")),                                    # error
-])
-def test_observaciones_sin_ia_cuando_la_respuesta_no_sirve(fuente, respuesta):
-    obs = a.observaciones_laboratorio(_con_muestras(fuente), "CAPSTONE", PERFIL, respuesta)
-    assert obs["origen"] == "sin_ia"
-    assert obs["diagnostico"] == "1 de 2 muestras con resultado fuera de lo normal: Desgaste de Componentes (1, desde el 6 nov)."
+def test_la_ultima_fuera_de_normal_con_su_diagnostico_y_la_recurrencia(fuente):
+    obs = _obs(fuente, [
+        {**_muestra("2025-10-10", estado="Anormal", fuera=[("Potasio", "Critico")], recomendacion=REFRIGERANTE),
+         "trackingState": "Seguimiento"},
+        {**_muestra("2025-10-20", estado="Alerta", fuera=[("Cobre", "Marginal")], recomendacion=REFRIGERANTE),
+         "trackingState": "Seguimiento"},
+        {**_muestra("2025-11-29", estado="Anormal", fuera=[("Potasio", "Critico"), ("Sodio", "Marginal")],
+                    recomendacion=REFRIGERANTE), "trackingState": "Seguimiento"},
+    ])
+    # Solo el "Diagnóstico:" de ai_recommendation (la "Acción:" no va); la recurrencia por elemento.
+    assert obs == {
+        "origen": "laboratorio",
+        "diagnostico": "La última muestra, del 29 nov, salió anormal. Contaminación por "
+                       "refrigerante, posible fuga. El problema se repite: Potasio ya había salido fuera de límite en "
+                       "una muestra anterior del período, el 10 oct.",
+        "causa_probable": "En los últimos 3 meses, las muestras de aceite han salido anormales para: Potasio, Cobre "
+                          "y Sodio.",
+        "controles": []}
 
 
-def test_texto_largo_se_acepta_con_aviso(fuente):
-    largo = " ".join(["palabra"] * 80)
-    obs = a.observaciones_laboratorio(_con_muestras(fuente), "CAPSTONE", PERFIL,
-                                      lambda *_: json.dumps({"diagnostico": largo, "causa_probable": "Desgaste."}))
-    assert obs["origen"] == "ia" and obs["controles"] == ["diagnostico: 1 frases, 80 palabras"]
-    assert "Observaciones del laboratorio" in report_html.problemas({"evidencia": {"aceite": {"observaciones": obs}}})[0]
+def test_la_ultima_normal_y_las_anteriores(fuente):
+    obs = _obs(fuente, [
+        {**_muestra("2025-10-10", estado="Alerta", fuera=[("Hierro", "Critico")], recomendacion=REFRIGERANTE),
+         "trackingState": "Seguimiento"},
+        # Normal con un ensayo marginal: no esta en seguimiento, su elemento no cuenta como anormal.
+        {**_muestra("2025-11-29", fuera=[("Vanadio", "Marginal")]), "trackingState": "Normal"},
+    ])
+    assert obs["diagnostico"] == ("La última muestra, del 29 nov, salió normal. Antes, en el período, una muestra "
+                                  "había salido fuera de lo normal; la más reciente, el 10 oct, por Hierro.")
+    assert obs["causa_probable"] == "En los últimos 3 meses, las muestras de aceite han salido anormales para: Hierro."
 
 
-def test_sin_muestras_no_se_llama_a_la_ia(fuente):
+def test_primera_vez_y_sin_elementos_anormales(fuente):
+    obs = _obs(fuente, [{**_muestra("2025-11-29", estado="Alerta", fuera=[("Cobre", "Critico")],
+                                    recomendacion="Diagnóstico: desgaste. Acción: cambio de lubricante."),
+                         "trackingState": "Alerta"}])
+    assert obs["diagnostico"] == ("La última muestra, del 29 nov, salió en alerta. "
+                                  "Desgaste. Es la primera muestra fuera de lo normal del período.")
+    obs = _obs(fuente, [_muestra("2025-11-01"), _muestra("2025-11-29")])
+    assert obs["diagnostico"] == "La última muestra, del 29 nov, salió normal."
+    assert obs["causa_probable"] == ("En los últimos 3 meses, las muestras de aceite no han salido anormales para "
+                                     "ningún elemento.")
+
+
+def test_el_estado_de_seguimiento_manda_sobre_el_resultado(fuente):
+    """trackingState Normal con resultado Alerta: no es una muestra fuera de lo normal para estos textos."""
+    obs = _obs(fuente, [{**_muestra("2025-11-29", estado="Alerta", fuera=[("Cobre", "Marginal")]),
+                         "trackingState": "Normal"}])
+    assert obs["diagnostico"] == "La última muestra, del 29 nov, salió en alerta."
+    assert "ningún elemento" in obs["causa_probable"]
+
+
+def test_dos_motores_cada_uno_con_su_ultima_muestra(fuente):
+    obs = _obs(fuente, [
+        _muestra("2025-11-20", componente="Motor diesel delantero", normalizado="motor diesel delantero"),
+        {**_muestra("2025-11-21", componente="Motor diesel trasero", normalizado="motor diesel trasero",
+                    estado="Alerta", fuera=[("Potasio", "Critico")], recomendacion=REFRIGERANTE),
+         "trackingState": "Seguimiento"},
+    ])
+    assert obs["diagnostico"].startswith("La última muestra del motor diesel delantero, del 20 nov, salió normal. "
+                                         "La última muestra del motor diesel trasero, del 21 nov, salió en alerta.")
+
+
+def test_sin_muestras_no_hay_observaciones(fuente):
     fuente([_muestra("2025-12-08")])
     evid = _evid(a.muestras_aceite("CAPSTONE", "CA-30", FECHA, DESDE))
-    assert a.observaciones_laboratorio(evid, "CAPSTONE", PERFIL, lambda *_: pytest.fail("no debe llamarse")) is None
+    assert a.observaciones_laboratorio(evid, "CAPSTONE", PERFIL, None) is None
 
 
 def test_tarjeta_del_informe(fuente):
@@ -161,7 +183,8 @@ def test_tarjeta_del_informe(fuente):
     assert "Cobre (crítico)" in html and "ppm" not in html
     # El diagnostico y la causa probable van en el mismo recuadro que Monitoreo de riesgo, con su nota.
     assert report_html._cierre("Cobre crítico desde el 6 nov.", "Se sospecha desgaste.",
-                               "Resumen de las recomendaciones del laboratorio de 2 muestras, del 6 nov 2025 al 29 nov 2025.") in html
+                               "Según la última muestra antes de la detención (29 nov 2025) y el diagnóstico "
+                               "del laboratorio.") in html
 
 
 def test_tarjeta_sin_muestras_y_sin_fuente(fuente):
@@ -236,13 +259,13 @@ def test_data_real_informe_con_la_tarjeta(monkeypatch, tmp_path, unidad, fecha, 
     assert etapas == list(service.ETAPAS)             # la barra de progreso de la vista pasa por todas, en orden
     # Aceite, Detenciones (solo con registros de mantencion: CA-80 no tiene) y el Resumen, en ese orden.
     con_registros = unidad == "CA-30"
-    assert esquemas == (["aceite_diagnostico_causa"] + (["detenciones_diagnostico_causa"] if con_registros else [])
-                        + ["resumen_secciones"])
+    assert esquemas == ((["detenciones_causa"] if con_registros else []) + ["resumen_secciones"])
     html = documentos[0]
     assert (html.index("<h2>1. Resumen</h2>") < html.index("<h2>2. Aceite</h2>")
             < html.index("<h2>3. Monitoreo de riesgo</h2>") < html.index("<h2>4. Detenciones</h2>"))
     assert "calefacción" not in html                # la cabina no es del motor (CA-30 tiene un registro)
     assert f"{n} muestras de aceite" in html and f"{fuera} con resultado fuera de lo normal" in html
     assert f"Última: {report_html._fecha_corta(ultima)}" in html
-    assert "Resumen de las recomendaciones del laboratorio" in html and "ppm" not in html
+    assert "Según la última muestra antes de la detención" in html and "ppm" not in html
     assert "Aceite: incorporado" in html
+

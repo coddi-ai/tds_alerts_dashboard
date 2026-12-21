@@ -56,9 +56,13 @@ def raw_retention_days() -> int:
     return int(_float("AUTH_EVENTS_RAW_RETENTION_DAYS", 7))
 
 
+PAGE_VIEWS_OFF_VALUES = ("0", "false", "off", "no")
+
+
 def page_views_enabled() -> bool:
-    """TR-6 item 7: page-view capture is OFF unless `AUTH_EVENTS_PAGE_VIEWS` is a truthy value."""
-    return os.getenv("AUTH_EVENTS_PAGE_VIEWS", "").strip().lower() in ("1", "true", "on", "yes")
+    """Page-view capture is ON by default (TR-8: a default-off switch nobody set meant no page view
+    was ever stored). Set `AUTH_EVENTS_PAGE_VIEWS` to 0/false/off/no to turn it off."""
+    return os.getenv("AUTH_EVENTS_PAGE_VIEWS", "").strip().lower() not in PAGE_VIEWS_OFF_VALUES
 
 
 def page_view_flush_size() -> int:
