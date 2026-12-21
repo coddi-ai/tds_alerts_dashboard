@@ -766,17 +766,17 @@ def test_unit_callbacks(data_root):
     # A unit clicked on the fleet card (a scatter bubble: customdata[0]; a unit of the table: its
     # button's id) becomes the unit under analysis, and its evidence opens.
     _trigger("opp-fleet-graph.clickData", {})
-    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, [], options) == ("T2", "unidad")
-    assert cb.select_unit({"points": [{"customdata": "T4"}]}, [], options) == ("T4", "unidad")
+    assert cb.select_unit({"points": [{"customdata": ["T2", 3]}]}, [], [], options) == ("T2", "unidad")
+    assert cb.select_unit({"points": [{"customdata": "T4"}]}, [], [], options) == ("T4", "unidad")
     with pytest.raises(PreventUpdate):
-        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, [], options)
+        cb.select_unit({"points": [{"customdata": ["ZZ", 1]}]}, [], [], options)
     with pytest.raises(PreventUpdate):
-        cb.select_unit(None, [], options)
+        cb.select_unit(None, [], [], options)
     _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 1)
-    assert cb.select_unit(None, [1], options) == ("T5", "unidad")
+    assert cb.select_unit(None, [1], [], options) == ("T5", "unidad")
     _trigger('{"type":"opp-fleet-unit","unit":"T5"}.n_clicks', 0)
     with pytest.raises(PreventUpdate):                                # the table redrawn is not a click
-        cb.select_unit(None, [0], options)
+        cb.select_unit(None, [0], [], options)
     assert cb.remember_view("unidad") == "unidad"
     assert cb.update_unit_focus("T2", CLIENT, folder, "all") is not None
     figure, caption = cb.update_curve("T4", CLIENT, folder, "all")

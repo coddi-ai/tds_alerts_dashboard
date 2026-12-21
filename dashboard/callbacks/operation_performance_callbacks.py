@@ -27,11 +27,13 @@ from dash import ALL, Input, Output, State, callback, ctx, html, no_update
 from dash.exceptions import PreventUpdate
 
 from dashboard.components import operation_performance_charts as charts
+from dashboard.components import operation_performance_explanation as explain
 from dashboard.components import operation_performance_views as views
 from dashboard.components.source_status import render_service_data_sources
 from dashboard.tabs import tab_operation_performance as tab
 from src.data import operation_performance as op
 from src.data import operation_performance_evidence as evidence_data
+from src.data import operation_performance_explanation as ex
 from src.i18n import t
 from src.utils.logger import get_logger
 
@@ -187,14 +189,16 @@ def _clicked_unit(click, index: int = 0) -> Optional[str]:
     Output("opp-view-tabs", "value"),
     Input("opp-fleet-graph", "clickData"),
     Input({"type": "opp-fleet-unit", "unit": ALL}, "n_clicks"),
+    Input({"type": explain.UNIT_BUTTON, "unit": ALL}, "n_clicks"),
     State("opp-unit", "options"),
     prevent_initial_call=True,
 )
-def select_unit(click, _unit_clicks, options):
+def select_unit(click, _unit_clicks, _explanation_clicks, options):
     """A unit clicked on the fleet card (a bubble of the scatter: customdata[0]; a unit of the table: the
-    unit in its button's id) becomes the unit under analysis and its evidence opens."""
+    unit in its button's id) or on the explanation's per-unit table becomes the unit under analysis and
+    its evidence opens."""
     trigger = ctx.triggered_id
-    if isinstance(trigger, dict) and trigger.get("type") == "opp-fleet-unit":
+    if isinstance(trigger, dict) and trigger.get("type") in ("opp-fleet-unit", explain.UNIT_BUTTON):
         if not (ctx.triggered and ctx.triggered[0].get("value")):     # the buttons redrawn, not a click
             raise PreventUpdate
         unit = trigger.get("unit")
@@ -601,3 +605,26 @@ def update_unit_map(color_by, unit, rampa_id, client, folder, fleet):
                 below=int((shown["iv"] < 1).sum()), total=int(shown["iv"].notna().sum()),
                 iv=charts.fmt(shown["iv"].median()))
     return figure, caption
+
+
+# ------------------------------------------------------------------------------------------------
+# Explicación del desempeño
+# ------------------------------------------------------------------------------------------------
+
+@callback(
+    Output("opp-exp-ranking", "figure"),
+    Output("opp-exp-ranking-caption", "children"),
+    Output("opp-exp-units", "children"),
+    Input("opp-exp-population", "value"),
+    *PAGE_STATE,
+)
+def update_explanation(which, client, folder, fleet):
+    """The causes ranked by units affected, and the per-unit table, over the chosen units (Revisar,
+    Revisar and Seguimiento, or the whole fleet)."""
+    data = week_data(client, folder, fleet)
+    if data is None:
+        raise PreventUpdate
+    gps = ex.load_gps(data.client, data.week)
+    table = ex.population(ex.explanation(data, gps), which or ex.POPULATIONS[0])
+    ranking = ex.cause_ranking(table, gps)
+    return explain.ranking_figure(ranking), explain.ranking_caption(table, which), explain.units_table(table, gps)

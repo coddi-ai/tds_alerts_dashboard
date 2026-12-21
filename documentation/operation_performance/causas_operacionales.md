@@ -10,10 +10,10 @@
 > dashboard solo los muestre, igual que con el motor.
 >
 > **Copia** de `GPS-Analytics/docs/causas_operacionales.md` (21-12-2026), que es el original. Si cambia allá, se
-> copia de nuevo acá; no se edita esta copia. Es una **propuesta**: el dashboard todavía no muestra estos
-> criterios, y la etapa de OP-PE que los publicaría (sección 7) no existe aún. Los criterios y umbrales son los
-> del diagnóstico de GPS Analytics (`gps_analytics/diagnostico_iv.py`, regla `IV_BAJO = 0,95` acordada el
-> 17-12-2026); las diferencias con OP-PE están en la sección 6.
+> copia de nuevo acá; no se edita esta copia. La vista «Explicación del desempeño» aplica las secciones 3 a 5 con
+> la salida provisional de GPS Analytics (sección 7); la etapa de OP-PE que la reemplazaría aún no existe. Los
+> criterios y umbrales son los del diagnóstico de GPS Analytics (`gps_analytics/diagnostico_iv.py`, regla
+> `IV_BAJO = 0,95` acordada el 17-12-2026); las diferencias con OP-PE están en la sección 6.
 
 ---
 
@@ -259,6 +259,15 @@ El dashboard **no recalcula el método**: lee las tablas de oro. Para los criter
 Las hipótesis del tren de potencia y los controles del dato (2.1) no necesitan tablas nuevas: al reincorporarlas, siguen escribiéndose en `verificacion.parquet` como hoy el motor.
 
 Todas se calculan con lo que OP-PE ya tiene: oro `pasadas_eval`, plata `tramos`, `senales` y `pasadas`, y `verificacion`. La tasa base (3.5) y la persistencia (`operacion_periodo`) usan **todas** las semanas comparables. Se recalculan con cada semana nueva, como hoy la tendencia.
+
+**Implementación provisional (21-12-2026).** Mientras no exista la etapa de OP-PE, GPS Analytics publica una versión de estas tablas con `python -m gps_analytics.exportar_dashboard`, en `operation-performance/<cliente>/gps_analytics/`. Escribe:
+- `causas_unidad`, `causas_rampa` y `unidades` por semana;
+- `vista_camion`, `tasa_base` y `sectores` del período.
+
+El dashboard ya las muestra en la vista «Explicación del desempeño», en la rama `claude/causas-operacionales` de `tds_alerts_dashboard`. Por ahora quedan fuera:
+- el tren de potencia (2.1);
+- `detenciones_unidad`, porque la detención va como un criterio más en `causas_unidad`;
+- `camino_rampas`.
 
 ### 7.1 Dónde va en la página (propuesta)
 

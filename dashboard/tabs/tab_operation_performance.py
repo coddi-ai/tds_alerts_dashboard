@@ -18,6 +18,14 @@ pit and which ones are reviewed, and why. Two views:
            100 m (chosen in a dropdown; a click selects the ramp), next to one box per truck on the
            selected ramp: power on the grade, speed or IV (chosen in a dropdown).
 
+    Explicación del desempeño (why the units perform as they do, and which probable causes affect the most)
+        OP-PE's engine verification and GPS Analytics' operational criteria (load, driving, hard sections),
+        road context (route slow for everyone, slow sectors) and stops, joined per unit: the week's
+        conclusions, the causes ranked by units affected, one row per unit (a click opens its evidence),
+        whether each criterion tells a slow truck apart, and the road portfolio. Rules:
+        documentation/operation_performance/causas_operacionales.md; data:
+        src/data/operation_performance_explanation.py.
+
     Evidencia por unidad (why a unit got its decision)
         the unit's card (decision, IVs, what it operated, probable cause, worst ramps), its possible
         causes and its alerts of the week (each opens in Monitoreo > Alertas > Vista Detallada), its weeks
@@ -42,12 +50,14 @@ import dash_bootstrap_components as dbc
 from dash import dcc, html
 
 from dashboard.components import operation_performance_charts as charts
+from dashboard.components import operation_performance_explanation as explain
 from dashboard.components import operation_performance_views as views
 from src.data import operation_performance as op
+from src.data import operation_performance_explanation as ex
 from src.i18n import t
 
 MAP_BASES = ("satelite", "calles")
-VIEWS = ("flota", "unidad")
+VIEWS = ("flota", "explicacion", "unidad")
 
 
 def create_layout() -> html.Div:
@@ -88,6 +98,7 @@ def build_page(data: op.WeekData, all_fleets: bool, view: Optional[str] = None) 
     unit = op.default_unit(data.camiones)
     tabs = dcc.Tabs(id="opp-view-tabs", value=view if view in VIEWS else VIEWS[0], className="mb-4", children=[
         _tab(t("opp.view.fleet"), "flota", _fleet_view(data, unit, all_fleets)),
+        _tab(t("opp.view.explanation"), "explicacion", _explanation_view(data)),
         _tab(t("opp.view.unit"), "unidad", _unit_view(data, unit)),
     ])
     return html.Div([views.method_accordion(data.measured_payload), tabs])
@@ -256,6 +267,45 @@ def _ramp_card(data: op.WeekData, unit: str | None) -> dbc.Card:
         views.graph("opp-ramp-graph", scroll="x"), controls=controls, caption=html.Span(id="opp-ramp-caption"),
         how_to_read=html.Span(id="opp-ramp-how"), icon="fa-mountain",
     )
+
+
+# ------------------------------------------------------------------------------------------------
+# Explicación del desempeño
+# ------------------------------------------------------------------------------------------------
+
+def _explanation_view(data: op.WeekData) -> list:
+    # Top to bottom: the week's conclusions; the causes that affect the most units (and, chosen with the
+    # same control, the units it counts, one row each: a click opens the unit's evidence); whether each
+    # operational criterion tells a slow truck apart, next to the road portfolio.
+    gps = ex.load_gps(data.client, data.week)
+    table = ex.explanation(data, gps)
+    population = views.control(t("opp.exp.population"), dbc.RadioItems(
+        id="opp-exp-population", value=ex.POPULATIONS[0], inline=True,
+        options=[{"label": t(f"opp.exp.population.{p}"), "value": p} for p in ex.POPULATIONS]),
+        "opp-exp-population")
+    ranking = views.panel_card(
+        t("opp.panel.exp_ranking.title"), t("opp.panel.exp_ranking.question"),
+        views.graph("opp-exp-ranking"), controls=[population], caption=html.Span(id="opp-exp-ranking-caption"),
+        how_to_read=t("opp.panel.exp_ranking.how"), icon="fa-ranking-star", panel_id="opp-exp-ranking-card",
+    )
+    units = views.panel_card(
+        t("opp.panel.exp_units.title"), t("opp.panel.exp_units.question"),
+        html.Div([html.P([html.I(className="fas fa-hand-pointer me-2", **{"aria-hidden": "true"}), t("opp.exp.units.hint")],
+                         className="opp-hint mb-2"),
+                  html.Div(id="opp-exp-units")]),
+        how_to_read=t("opp.panel.exp_units.how"), icon="fa-table-list", panel_id="opp-exp-units-card",
+    )
+    readings = views.panel_card(
+        t("opp.panel.exp_readings.title"), t("opp.panel.exp_readings.question"), explain.readings_table(gps),
+        how_to_read=t("opp.panel.exp_readings.how"), icon="fa-scale-balanced",
+    )
+    sectors = views.panel_card(
+        t("opp.panel.exp_sectors.title"), t("opp.panel.exp_sectors.question"), explain.sectors_table(ex.top_sectors(gps)),
+        how_to_read=t("opp.panel.exp_sectors.how"), icon="fa-road-circle-exclamation",
+    )
+    children = [explain.gps_notice(gps), explain.conclusion_row(ex.conclusion_counts(table)), ranking, units,
+                dbc.Row([dbc.Col(readings, xs=12, xl=6), dbc.Col(sectors, xs=12, xl=6)], className="opp-row")]
+    return [c for c in children if c is not None]
 
 
 # ------------------------------------------------------------------------------------------------

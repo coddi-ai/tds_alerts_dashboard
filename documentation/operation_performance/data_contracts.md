@@ -5,7 +5,8 @@ Pestaña **Monitoreo > Operación y rendimiento** (`/monitoring/operation-and-pe
 fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **conforme** y quién se
 **revisa**, y por qué. En pantalla el IV se llama **índice de velocidad**.
 
-**Dos pestañas**:
+**Tres pestañas** (Flota, Explicación del desempeño, Evidencia por unidad; la del medio se describe en
+[Explicación del desempeño](#explicación-del-desempeño-op-pe--gps-analytics)):
 
 - **Flota** (la decisión): los **indicadores de la semana** (desempeño ligado a la operación, con su
   color contra las semanas anteriores); una tarjeta a todo el ancho con un selector de vista: el
@@ -153,14 +154,46 @@ Consistencia:
   - suma de `cuenta` = `n_fuera_limite` en 2.578 de 2.578.
 - En el dashboard, `test_real_evidence_matches_the_verdict_and_draws` repite la primera comprobación con la data local y arma la vista de cada causa.
 
-### Causas operacionales (propuesta, aún no en la página)
+### Explicación del desempeño (OP-PE + GPS Analytics)
 
-Cuando una unidad en **Revisar** queda en **Sin causa mecánica**, el paso siguiente son los criterios
-operacionales: carga, conducción y tramos difíciles de la unidad frente a sus pares en cada rampa; aparte, el
-contexto de camino (ruta lenta para todos, sectores lentos) y las detenciones. El flujo, los umbrales y el
-contrato de tablas de oro que OP-PE tendría que publicar (etapa `verificacion_operacional/`) están en
-[causas_operacionales.md](causas_operacionales.md), copia de `GPS-Analytics/docs/causas_operacionales.md`.
-Igual que con el motor, el dashboard no recalcularía nada: solo leería esas tablas.
+Tercera pestaña, entre **Flota** y **Evidencia por unidad**. Explica por qué rinde así cada camión y qué causas probables afectan a más camiones. Junta dos productos y no recalcula ninguno:
+
+- **De OP-PE**, la decisión de cada camión (IV relativo) y el veredicto de las causas del motor (`verificacion`).
+- **De GPS Analytics**, los criterios operacionales de cada camión frente a sus pares en cada rampa (carga, conducción, tramos difíciles), el contexto de camino (ruta lenta para todos, sector lento), las detenciones, la tasa base y la persistencia.
+
+Reglas: [causas_operacionales.md](causas_operacionales.md). Datos: `src/data/operation_performance_explanation.py`. Vista: `dashboard/components/operation_performance_explanation.py`.
+
+La pestaña tiene, de arriba abajo:
+1. Las conclusiones de la semana: camiones en Revisar, cuántos explica el motor, cuántos la operación, cuántos quedan sin causa identificada y cuántos son persistentes.
+2. **¿Qué causas afectan a más camiones?**: una barra por causa. El tramo sólido son los camiones en que la causa explica la pérdida y el claro, aquellos en que solo está presente. El conteo se hace sobre los camiones en Revisar, en Revisar y Seguimiento, o sobre toda la flota.
+3. **Causas por camión**: una fila por camión con su decisión, persistencia, conclusión, causas del motor y el estado de cada criterio. Un clic abre su evidencia.
+4. **¿Qué criterios distinguen al camión?**: la tasa base de cada criterio.
+5. **Cartera de caminos**: los 10 primeros sectores lentos.
+
+Cómo se decide la conclusión de un camión en Revisar (`explanation`, `_conclusion`):
+- **Motor**: alguna causa del motor está Confirmada o Apoyada.
+- **Operación**: ninguna causa del motor explica la pérdida, pero un criterio de operación da «Sí» y su tasa base lo marca como «distingue al camión».
+- **Sin causa identificada**: ni el motor ni la operación explican la pérdida.
+
+El camino y las detenciones nunca explican un Revisar: el IV relativo ya descuenta la rampa y una detención corta la pasada. Se cuentan solo como causas presentes.
+
+**Datos de GPS Analytics**, en `data/operation-performance/<cliente>/gps_analytics/`. Es espejo del prefijo S3 `MultiTechnique Alerts/operation-performance/<cliente>/gps_analytics/`, y los escribe `python -m gps_analytics.exportar_dashboard --destino <data>` en el repositorio GPS-Analytics:
+
+| Archivo | Una fila por | Columnas que usa la vista |
+|---|---|---|
+| `WeekNNYearYYYY/causas_unidad.parquet` | unidad × criterio | `unidad`, `criterio` (`carga`, `conduccion`, `tramos_dificiles`, `ruta_lenta`, `sector_lento`, `peor_en_ruta_lenta`, `detenciones`), `familia`, `estado` (Sí, Parcial, No, Sin datos, No descartable), `rampas_evaluadas`, `rampas_si`, `subidas_evaluadas`, `subidas_si` |
+| `WeekNNYearYYYY/causas_rampa.parquet` | unidad × rampa × criterio | `rampa_id`, `estado`, `iv_p50`, `iv_pares_p50`, `pasadas`, `pares` y, en los casos de IV bajo, `valor`, `valor_pares` y `detalle` (para un detalle por rampa; la vista aún no lo dibuja) |
+| `WeekNNYearYYYY/unidades.parquet` | unidad | `rampas`, `subidas`, `iv_p50`, `iv_pares_p50`, `dif_pares`, `min_perdidos`, `casos` |
+| `periodo/vista_camion.parquet` | unidad | `estado` (confirmado, a confirmar), `dif_contraida`, `semanas_bajo` |
+| `periodo/tasa_base.parquet` | criterio | `tasa_iv_bajo`, `tasa_sin_iv_bajo`, `lift_ruta_semana`, `lectura` |
+| `periodo/sectores.parquet` | sector | `rango`, `prioridad`, `semanas_candidato`, `horas_perdidas_semana`, `persistente`, `rutas`, `confirmacion_terreno`, polígono (`poli_lats`, `poli_lons`) |
+| `manifest.json` | — | semanas, reglas y versión del código de GPS Analytics |
+
+Casos sin datos de GPS Analytics:
+- Una semana que GPS Analytics no analizó no tiene carpeta, porque no es comparable (Capstone W43 y W49, CDA W29). En esa semana la vista muestra las causas del motor y la persistencia, con un aviso.
+- Si no existe la carpeta `gps_analytics`, la vista muestra solo el motor.
+
+Hoy la carpeta la publica GPS Analytics y no una etapa de OP-PE. La etapa `verificacion_operacional` propuesta en [causas_operacionales.md](causas_operacionales.md), sección 7, la reemplazaría con el mismo contrato.
 
 ## Reglas que aplica el dashboard
 

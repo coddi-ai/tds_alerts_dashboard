@@ -304,3 +304,13 @@
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: help;
 }
 .opp-alerts__go { white-space: nowrap; }
+
+/* Explicación del desempeño (tab_operation_performance._explanation_view) */
+.opp-exp__notice { font-size: 0.875rem; }
+.opp-exp__scroll { max-height: 620px; overflow: auto; }
+.opp-exp__table th, .opp-exp__table td { white-space: nowrap; vertical-align: middle; }
+.opp-exp__table thead tr:first-child th { border-bottom: 0; padding-bottom: 0; }
+.opp-exp__group { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; }
+.opp-exp__chip { font-size: 0.75rem; border: 1px solid transparent; white-space: nowrap; }
+.opp-exp__no { color: #64748b; font-size: 0.8rem; }
+.opp-exp__cause { font-size: 0.75rem; color: #475569; white-space: normal; max-width: 260px; margin-top: 2px; }
