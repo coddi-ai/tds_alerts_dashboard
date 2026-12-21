@@ -21,6 +21,9 @@ from dashboard.components.language_selector import create_language_selector, LAN
 from dashboard.auth import current_dashboard_user_data, is_admin
 from dashboard.callbacks.unit_filter_callbacks import UNIT_FILTER_NOTICE_ID
 from dashboard.services_registry import (
+    EVALUATION_NAV_IDS,
+    EVALUATION_SECTION,
+    EVALUATION_SECTION_ICON,
     SERVICE_SECTIONS,
     nav_icon,
     nav_path as _nav_path,
@@ -29,6 +32,7 @@ from dashboard.services_registry import (
 )
 from dashboard.troubleshooting_handoff import troubleshooting_agent_configured
 from src.data import erp_warning_store
+from src.data.ai_evaluation_access import role_allows
 
 
 # Predictive components that get a sidebar link (icons live in services_registry.NAV_ICONS)
@@ -524,6 +528,18 @@ def build_navigation_items(selected_client: str, user_data: dict) -> list:
                 },
                 {'id': 'admin-mailing', 'label': service_label('admin-mailing'), 'icon': nav_icon('admin-mailing')},
             ]
+        })
+
+    # Evaluación IA: last section, below Administración. Role-gated (one function: ai_evaluation_access.role_allows); the route guard
+    # and every callback re-check on the server.
+    if role_allows(user_data.get('role')):
+        navigation_items.append({
+            'section': EVALUATION_SECTION,
+            'label': section_label(EVALUATION_SECTION),
+            'icon': EVALUATION_SECTION_ICON,
+            'subsections': [
+                {'id': nav_id, 'label': service_label(nav_id), 'icon': nav_icon(nav_id)} for nav_id in EVALUATION_NAV_IDS
+            ],
         })
 
     return navigation_items

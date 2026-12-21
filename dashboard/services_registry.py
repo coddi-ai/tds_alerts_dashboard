@@ -34,7 +34,10 @@ SERVICE_SECTIONS = [
         "section": "monitoring",
         "label": "Monitoreo",
         "icon": "fas fa-chart-line",
-        "services": ["monitoring-alerts", "monitoring-telemetry", "monitoring-oil", "monitoring-mantenciones"],
+        "services": [
+            "monitoring-alerts", "monitoring-telemetry", "monitoring-oil", "monitoring-mantenciones",
+            "monitoring-operation-performance",
+        ],
     },
     {
         "section": "agents",
@@ -63,6 +66,7 @@ SERVICE_LABELS = {
     "monitoring-telemetry": "Telemetría",
     "monitoring-oil": "Aceite",
     "monitoring-mantenciones": "Informe de confiabilidad",
+    "monitoring-operation-performance": "Operación y rendimiento",
     "predictive-motor": "Predictivo - Motor",
     "predictive-transmision": "Predictivo - Transmisión",
     "agents-campbell-ai": "Campbell AI",
@@ -81,6 +85,7 @@ NAV_PATHS = {
     "monitoring-telemetry": "/monitoring/telemetry",
     "monitoring-oil": "/monitoring/oil",
     "monitoring-mantenciones": "/monitoring/mantenciones",
+    "monitoring-operation-performance": "/monitoring/operation-and-performance",
     "predictive-motor": "/predictive/motor",
     "predictive-transmision": "/predictive/transmision",
     "agents-campbell-ai": "/agents/campbell-ai",
@@ -92,6 +97,7 @@ NAV_PATHS = {
     "admin-main": "/admin",
     "admin-user-registry": "/admin/actividad-usuarios",   # renamed from /admin/registro-usuarios (redirected)
     "admin-mailing": "/admin/mailing",
+    "evaluation-oil": "/evaluation/oil",                  # Evaluación IA: role-gated like admin, not a client service
 }
 
 # One Font Awesome icon per sidebar link. Every entry is unique, and none repeats a
@@ -104,6 +110,7 @@ NAV_ICONS = {
     "monitoring-telemetry": "fas fa-wave-square",
     "monitoring-oil": "fas fa-oil-can",
     "monitoring-mantenciones": "fas fa-tools",
+    "monitoring-operation-performance": "fas fa-truck-moving",
     "predictive-motor": "fas fa-cog",
     "predictive-transmision": "fas fa-exchange-alt",
     "agents-campbell-ai": "fas fa-comments",
@@ -115,7 +122,16 @@ NAV_ICONS = {
     "admin-main": "fas fa-sliders-h",
     "admin-user-registry": "fas fa-users",
     "admin-mailing": "fas fa-envelope",
+    "evaluation-oil": "fas fa-star-half-alt",
 }
+
+# Evaluación IA (AI evaluation of reports): a sidebar section of its own, last, below Administración. Like the admin routes it is
+# gated by role (dashboard/callbacks/access_control_callbacks.py, src/data/ai_evaluation_access.py), not by client services, so it is
+# not in SERVICE_SECTIONS, KNOWN_SERVICE_IDS or client_services.json.
+EVALUATION_SECTION = "evaluation"
+EVALUATION_SECTION_ICON = "fas fa-clipboard-list"
+EVALUATION_ROUTE_PREFIX = "evaluation"
+EVALUATION_NAV_IDS = ("evaluation-oil",)
 
 # Route guard resolution: stripped pathname ('dash.strip_relative_path' form,
 # no leading/trailing slash) -> service id.
@@ -126,6 +142,7 @@ SERVICE_EXACT_ROUTES = {
     "monitoring/telemetry": "monitoring-telemetry",
     "monitoring/oil": "monitoring-oil",
     "monitoring/mantenciones": "monitoring-mantenciones",
+    "monitoring/operation-and-performance": "monitoring-operation-performance",
     "agents/campbell-ai": "agents-campbell-ai",
     "agents/troubleshooting": "agents-troubleshooting",
     "integration/validacion-avisos": "integration-validacion-avisos",

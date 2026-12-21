@@ -1,0 +1,306 @@
+/* Monitoreo > Operación y rendimiento (dashboard/tabs/tab_operation_performance.py).
+   Layout and neutral tones only: value-driven colors come from shared/severity.py (decision chips,
+   KPI tiles) and from dashboard/components/operation_performance_charts.py (figures). KPI tiles,
+   filter labels and the keyboard-reachable tabs reuse the Monitor de Aceite classes (oil_monitor.css). */
+
+.opp-week-caption {
+    font-size: 13px;
+    color: var(--oil-muted, #475569);
+    line-height: 1.4;
+    padding-bottom: 6px;
+}
+
+/* ---- Panel card ------------------------------------------------------------------------------ */
+.opp-panel .card-body { padding: 18px 20px; }
+
+.opp-panel__header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+}
+
+.opp-panel__heading { display: flex; align-items: flex-start; gap: 12px; }
+
+.opp-panel__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: var(--oil-soft, #f1f5f9);
+    color: #1e3a5f;
+    font-size: 15px;
+}
+
+.opp-panel__title { font-size: 16px; font-weight: 700; color: var(--oil-ink, #0f172a); }
+.opp-panel__question { font-size: 13px; color: var(--oil-muted, #475569); }
+.opp-panel__caption { font-size: 13px; color: var(--oil-muted, #475569); padding-top: 4px; }
+
+.opp-panel__controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px 20px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    border-radius: 8px;
+    background: #f8fafc;
+}
+
+.opp-control { flex: 0 1 auto; }
+.opp-control .form-check-inline { margin-right: 14px; }
+
+.opp-panel__howto {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--oil-line, #e2e8f0);
+    font-size: 12.5px;
+    color: var(--oil-muted, #475569);
+}
+
+.opp-panel__howto .fa-circle-info { color: #64748b; }
+
+/* ---- Decision filter: each option is the decision's own chip --------------------------------- */
+.opp-decision-filter .form-check-label { cursor: pointer; }
+.opp-decision-filter .form-check-input:not(:checked) + .form-check-label .kpi-chip { opacity: .45; }
+
+/* ---- Method accordion and lists -------------------------------------------------------------- */
+.opp-method .accordion-button { font-size: 14px; font-weight: 600; padding: 10px 16px; }
+.opp-method .accordion-body { font-size: 13px; color: var(--oil-ink, #0f172a); }
+
+.opp-list { padding-left: 1.1rem; }
+.opp-list li { margin-bottom: 6px; line-height: 1.5; }
+
+/* ---- Empty / error states -------------------------------------------------------------------- */
+.opp-empty {
+    max-width: 560px;
+    margin: 48px auto;
+    padding: 32px 24px;
+    text-align: center;
+    border: 1px dashed var(--oil-line, #e2e8f0);
+    border-radius: 12px;
+    background: #ffffff;
+}
+
+.opp-empty__icon { font-size: 34px; color: #94a3b8; }
+
+/* ---- One page: ranking + unit under analysis --------------------------------------------------- */
+.opp-hint { font-size: 12.5px; color: var(--oil-muted, #475569); margin: 0 0 4px; }
+
+.opp-counts { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.opp-count { font-size: 13px; color: var(--oil-ink, #0f172a); white-space: nowrap; }
+
+#opp-ranking-card { border-top: 3px solid #1e3a5f; }
+#opp-ranking-card .opp-panel__title { font-size: 18px; }
+
+/* ---- Rows of cards: each card fills its row's height, so neighbours line up ------------------ */
+.opp-row > [class*="col"] { display: flex; flex-direction: column; }
+.opp-row > [class*="col"] > .opp-panel { flex: 1 1 auto; }
+
+/* Tall figures (a row per unit) and wide ones (a box per unit) scroll inside their card. */
+.opp-scroll-y { overflow-y: auto; overflow-x: hidden; border-radius: 6px; }
+.opp-scroll-x { overflow-x: auto; overflow-y: hidden; }
+.opp-scroll-y::-webkit-scrollbar, .opp-scroll-x::-webkit-scrollbar { width: 8px; height: 8px; }
+.opp-scroll-y::-webkit-scrollbar-thumb, .opp-scroll-x::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 4px;
+}
+
+/* The decision table scrolls with its header in view. */
+#opp-decision-table-wrap th { position: sticky; top: 0; z-index: 2; }
+
+/* ---- The unit under analysis: one horizontal strip ------------------------------------------- */
+.opp-focus-card__top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px 24px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--oil-line, #e2e8f0);
+}
+.opp-focus__unit { font-size: 30px; font-weight: 800; line-height: 1.1; color: var(--oil-ink, #0f172a); }
+.opp-focus__rank { font-size: 13px; color: var(--oil-muted, #475569); }
+.opp-focus__who .kpi-chip { font-size: 13px; padding: 4px 12px; }
+.opp-focus__cause { font-size: 14px; font-weight: 600; color: var(--oil-ink, #0f172a); }
+
+.opp-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+@media (max-width: 767.98px) { .opp-stats { grid-template-columns: 1fr 1fr; } }
+.opp-stat { padding: 10px 12px; border-radius: 8px; background: #f8fafc; }
+.opp-stat__label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    color: var(--oil-muted, #475569);
+}
+.opp-stat__value { font-size: 22px; font-weight: 700; color: var(--oil-ink, #0f172a); line-height: 1.2; }
+.opp-stat__caption { font-size: 11.5px; color: var(--oil-muted, #475569); }
+
+.opp-ramp-list { display: flex; flex-direction: column; gap: 6px; }
+.opp-ramp-btn {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0 8px;
+    width: 100%;
+    padding: 8px 10px;
+    text-align: left;
+    border: 1px solid var(--oil-line, #e2e8f0);
+    border-radius: 8px;
+    background: #ffffff;
+    cursor: pointer;
+}
+.opp-ramp-btn:hover { background: var(--oil-soft, #f1f5f9); }
+.opp-ramp-btn:focus-visible { outline: 2px solid var(--oil-focus, #2563eb); outline-offset: 2px; }
+.opp-ramp-btn__id { font-weight: 700; color: #1e3a5f; }
+.opp-ramp-btn__name { font-size: 13px; color: var(--oil-ink, #0f172a); }
+.opp-ramp-btn__value { grid-column: 2; font-size: 12px; color: var(--oil-muted, #475569); }
+
+/* The unit's ramps next to its map: a swatch of the ramp's demand band, the selected one marked. */
+.opp-unit-ramps { padding-right: 4px; }
+.opp-unit-ramps .opp-ramp-btn { grid-template-columns: 14px 1fr; align-items: start; }
+.opp-unit-ramps .opp-ramp-btn--all { grid-template-columns: 1fr; font-weight: 600; color: #1e3a5f; }
+.opp-unit-ramps .opp-ramp-btn.is-active {
+    border-color: #1e3a5f;
+    box-shadow: inset 3px 0 0 #1e3a5f;
+    background: var(--oil-soft, #f1f5f9);
+}
+.opp-ramp-btn__swatch {
+    width: 12px;
+    height: 12px;
+    margin-top: 4px;
+    border-radius: 3px;
+    border: 1px solid rgba(15, 23, 42, .25);
+}
+.opp-ramp-btn__name { display: block; }
+.opp-ramp-btn__flag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+/* A figure's change against the unit's earlier weeks: a chip in its tier's tint under the value (the
+   color lives in the chip, never on an edge: ui_notes_improved.md §2). */
+.opp-stat__trend { margin: 2px 0 2px; }
+.opp-stat__trend .kpi-chip { font-size: 11px; padding: 1px 8px; }
+
+/* The unit's card: eight figures on one row at desktop width. */
+.opp-stats--wide { grid-template-columns: repeat(4, 1fr); }
+@media (min-width: 1400px) { .opp-stats--wide { grid-template-columns: repeat(8, 1fr); } }
+
+/* Ranking: the hint and "Ver evidencia de <unidad>" share a row. */
+.opp-ranking-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    margin-bottom: 4px;
+}
+.opp-ranking-actions .opp-hint { flex: 1 1 260px; margin: 0; }
+
+/* The unit's card has eight figures: two rows of four. */
+.opp-focus-card .opp-stat__value { font-size: 20px; }
+
+/* A hint next to a panel control takes the rest of the row and wraps under it on narrow screens. */
+.opp-panel__controls .opp-hint {
+    flex: 1 1 240px;
+    margin: 0;
+}
+
+/* ---- Fleet table: who goes to the bottom of the pit ------------------------------------------- */
+/* Built on the oil monitor's .oil-table (dark sticky header, sort buttons). Unit, decision, load and
+   IV stay pinned on the left; "Más variables" shows the rest, which scroll sideways behind them. */
+.opp-ftable__scroll { overflow: auto; border: 1px solid #e2e8f0; border-radius: 6px; }
+.opp-ftable__scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.opp-ftable__scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+.opp-ftable:not(.opp-ftable--expanded) .opp-ftable__extra { display: none; }
+.opp-ftable--expanded .opp-ftable__table { width: max-content; min-width: 100%; }
+.opp-ftable__table th.opp-ftable__extra { min-width: 120px; max-width: 160px; }
+
+.opp-ftable__sticky { position: sticky; z-index: 1; background: #fff; }
+.opp-ftable__table thead th.opp-ftable__sticky { z-index: 3; background: #343a40; }
+.opp-ftable__table thead th { z-index: 2; }
+.opp-ftable__sticky--1 { left: 0;     width: 96px;  min-width: 96px; }
+.opp-ftable__sticky--2 { left: 96px;  width: 132px; min-width: 132px; }
+.opp-ftable__sticky--3 { left: 228px; width: 128px; min-width: 128px; }
+.opp-ftable__sticky--4 { left: 356px; width: 128px; min-width: 128px; }
+/* A shadow under the last pinned column while the others scroll behind it. */
+.opp-ftable--expanded .opp-ftable__table--pinned-4 .opp-ftable__sticky--4,
+.opp-ftable--expanded .opp-ftable__table--pinned-3 .opp-ftable__sticky--3 {
+    box-shadow: inset -1px 0 0 #cbd5e1, 6px 0 6px -6px rgba(15, 23, 42, .35);
+}
+
+/* Like the oil matrix's component cells: the tint fills the whole cell. */
+.opp-ftable__value {
+    display: block;
+    width: 100%;
+    padding: 5px 10px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+.opp-ftable__value[title] { cursor: help; }
+/* The decision paints its whole cell (like "Estado Máquina"); the row hover must not wash it out. */
+.oil-table tbody tr:hover > .opp-ftable__decision-cell { filter: brightness(.97); }
+.opp-ftable__decision { font-weight: 700; }
+.opp-control--button { align-self: flex-end; }
+
+/* The unit's possible causes: evidence and notes wrap (the oil table keeps one line per cell). */
+.opp-causes__table th, .opp-causes__table td { white-space: normal; vertical-align: top; }
+.opp-causes__table tbody th { font-weight: 600; min-width: 200px; }
+.opp-causes__table td:nth-child(3) { min-width: 260px; }
+.opp-causes__note { font-weight: 400; font-size: 11.5px; color: var(--oil-muted, #475569); margin-top: 2px; }
+.opp-causes__verdict { border: 1px solid transparent; font-weight: 700; white-space: nowrap; cursor: help; }
+.opp-causes__evidence > div + div { margin-top: 2px; }
+.opp-causes__none { color: #15803d; font-weight: 600; }
+
+/* "Posibles causas" turns over: a row of the table shows its evidence on the back. Only the face on
+   show is in the layout, and it comes in with a turn; no 3D transform stays on the charts (Plotly
+   misplaces the hover of points under a transform). */
+.opp-flip { perspective: 1600px; }
+.opp-flip__face { animation: opp-flip-in .45s ease-out; transform-origin: center; backface-visibility: hidden; }
+.opp-flip:not(.opp-flip--back) .opp-flip__back { display: none; }
+.opp-flip--back .opp-flip__front { display: none; }
+@keyframes opp-flip-in {
+    from { transform: rotateY(-90deg); opacity: .2; }
+    to   { transform: none; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .opp-flip__face { animation: none; } }
+.opp-causes__row { cursor: pointer; }
+.opp-causes__row:hover > * { background-color: #f1f5f9 !important; }
+.opp-causes__open {
+    background: none; border: 0; padding: 0; text-align: left;
+    font-weight: 600; color: #1e3a5f; text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.opp-causes__open:focus-visible { outline: 2px solid #1e3a5f; outline-offset: 2px; }
+.opp-cause-detail__header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 6px; }
+.opp-cause-detail__cause { font-size: 17px; font-weight: 700; color: var(--oil-ink, #0f172a); }
+.opp-cause-detail__facts { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.opp-cause-detail__fact { font-size: 12.5px; color: var(--oil-muted, #475569); }
+.opp-cause-detail__section { border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 12px; }
+.opp-cause-detail__title { font-weight: 700; color: var(--oil-ink, #0f172a); }
+.opp-cause-detail__caption { display: block; font-size: 12px; color: var(--oil-muted, #475569); margin-top: 4px; }
+.opp-cause-detail__notice { font-size: 13px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 8px 10px; margin: 8px 0 0; }
+
+/* The unit's alerts of the week: one short row each, the probable cause cut at two lines (whole on hover). */
+.opp-alerts__table tbody th { min-width: 180px; }
+.opp-alerts__table td:nth-child(3) { min-width: 0; }
+.opp-alerts__table td:nth-child(4) { min-width: 280px; }
+.opp-alerts__signal { font-weight: 600; }
+.opp-alerts__date { white-space: nowrap !important; }
+.opp-alerts__source { border: 1px solid transparent; }
+.opp-alerts__cause {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: help;
+}
+.opp-alerts__go { white-space: nowrap; }

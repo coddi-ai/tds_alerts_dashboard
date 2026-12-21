@@ -59,6 +59,9 @@ import dashboard.callbacks.telemetry_callbacks
 # Import oil callbacks (uses @callback decorator, auto-registered on import)
 import dashboard.callbacks.oil_callbacks
 
+# Import Operación y rendimiento callbacks (uses @callback decorator, auto-registered on import)
+import dashboard.callbacks.operation_performance_callbacks
+
 # "Fuentes de Datos" popover of the remaining pages (auto-registered on import)
 import dashboard.callbacks.data_sources_callbacks
 
@@ -73,6 +76,9 @@ import dashboard.callbacks.hot_sheet_callbacks
 
 # Import Conexión ERP callbacks (uses @callback decorator, auto-registered on import)
 import dashboard.callbacks.integration_avisos_callbacks
+
+# Import Evaluación IA callbacks (uses @callback decorator, auto-registered on import)
+import dashboard.callbacks.ai_evaluation_callbacks
 
 # Import health index callbacks module
 from dashboard.callbacks.health_index_callbacks import register_health_index_callbacks
@@ -187,6 +193,7 @@ import dashboard.pages.monitoring_alerts
 import dashboard.pages.monitoring_telemetry
 import dashboard.pages.monitoring_oil
 import dashboard.pages.monitoring_mantenciones
+import dashboard.pages.monitoring_operation_performance
 import dashboard.pages.predictive_motor
 import dashboard.pages.predictive_transmision
 import dashboard.pages.agents_campbell_ai
@@ -198,6 +205,7 @@ import dashboard.pages.reporting_informe_falla
 import dashboard.pages.admin_main
 import dashboard.pages.admin_user_registry
 import dashboard.pages.admin_mailing
+import dashboard.pages.evaluation_oil
 import dashboard.pages.no_services
 
 # Set app layout
