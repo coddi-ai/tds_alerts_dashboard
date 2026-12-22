@@ -430,8 +430,8 @@ def low_efficiency_card(camiones: Optional[pd.DataFrame]) -> Optional[dbc.Card]:
     )
 
 
-def method_accordion(measured_payload: bool) -> dbc.Accordion:
-    """What IV, relative IV and the decision mean, collapsed by default."""
+def method_accordion(measured_payload: bool, *more) -> dbc.Accordion:
+    """What IV, relative IV and the decision mean, collapsed by default; `more`: other collapsed items."""
     load = t("opp.method.load_measured" if measured_payload else "opp.method.load_nominal")
     ok, review = fmt(op.IV_REL_OK), fmt(op.IV_REL_REVIEW)
     items = [
@@ -445,7 +445,7 @@ def method_accordion(measured_payload: bool) -> dbc.Accordion:
                  t("opp.method.min_climbs", n=op.MIN_CLIMBS)]),
     ]
     return dbc.Accordion(
-        dbc.AccordionItem(html.Ul(items, className="opp-list mb-0"), title=t("opp.method.title"), item_id="method"),
+        [dbc.AccordionItem(html.Ul(items, className="opp-list mb-0"), title=t("opp.method.title"), item_id="method"), *more],
         start_collapsed=True, className="mb-4 opp-method",
     )
 
@@ -462,8 +462,10 @@ VS_FLEET_BAND = 0.15
 MORE_TONE = {"bg": "#ffedd5", "text": "#9a3412", "border": "#fdba74"}
 LESS_TONE = {"bg": "#dbeafe", "text": "#1e40af", "border": "#93c5fd"}
 # Figures with a range of their own: a severity tint (op.kpi_level), not a comparison with the fleet.
+PERIOD_STATE = "estado_periodo"     # below its peers over the whole period (GPS Analytics)
+PERIOD_STATE_TIER = {"confirmado": "alto", "a confirmar": "atencion"}
 LEVELED = ("iv_rel_p50", "iv_p50", "s_perdidos_viaje")
-TEXT_COLUMNS = ("unidad", "decision", "flota")
+TEXT_COLUMNS = ("unidad", "decision", "flota", PERIOD_STATE)
 
 
 def next_fleet_sort(sort: Optional[dict], col: str) -> dict:
@@ -483,6 +485,8 @@ def sort_fleet_rows(stress: pd.DataFrame, sort: Optional[dict]) -> pd.DataFrame:
         col, ascending = FLEET_TABLE_SORT["col"], False
     if col == "decision":
         key = stress["decision"].map({d: i for i, d in enumerate(op.DECISIONS)})
+    elif col == PERIOD_STATE:
+        key = stress[col].map({s: i for i, s in enumerate(PERIOD_STATE_TIER)})
     elif col in TEXT_COLUMNS:
         key = stress[col].astype(str).str.casefold()
     else:
@@ -515,6 +519,15 @@ def _decision_cell(decision) -> html.Td:
         badge = {"background": tier["badge_bg"], "color": tier["badge_text"]}
     return html.Td(html.Span(decision or "—", className="kpi-chip opp-ftable__decision", style=badge),
                    className=_cell_classes(2) + " opp-ftable__decision-cell", style=cell)
+
+
+def _period_state(state) -> html.Span:
+    tier = PERIOD_STATE_TIER.get(state) if isinstance(state, str) else None
+    if tier is None:
+        return html.Span("—", className="oil-cell-empty")
+    key = state.replace(" ", "_")
+    return html.Span(t(f"opp.gps.persistence.{key}"), className="kpi-chip", title=t(f"opp.gps.persistence.{key}.help"),
+                     style={"background": SEVERITY_TIERS[tier]["bg"], "color": SEVERITY_TIERS[tier]["text"]})
 
 
 def _fleet_cell(metric: str, row, medians: dict, sticky: Optional[int]) -> html.Td:
@@ -557,7 +570,7 @@ def fleet_table(stress: Optional[pd.DataFrame], fixed: list, extra: list, measur
     shown_extra = [m for m in extra if m in df.columns]
     medians = {}
     for metric in [*pinned, *shown_extra]:
-        if metric == "flota":
+        if metric in ("flota", PERIOD_STATE):
             continue
         for fleet, value in pd.to_numeric(df[metric], errors="coerce").groupby(df["flota"]).median().items():
             medians[(fleet, metric)] = value
@@ -569,6 +582,8 @@ def fleet_table(stress: Optional[pd.DataFrame], fixed: list, extra: list, measur
         return cell
 
     def label(metric):
+        if metric == PERIOD_STATE:
+            return t("opp.gps.persistence.col")
         return t("opp.fleet.table.fleet") if metric == "flota" else stress_label(metric, measured_payload)
 
     header = html.Tr([
@@ -590,6 +605,8 @@ def fleet_table(stress: Optional[pd.DataFrame], fixed: list, extra: list, measur
         for metric in shown_extra:
             if metric == "flota":
                 cells.append(html.Td(row["flota"], className=_cell_classes(None)))
+            elif metric == PERIOD_STATE:
+                cells.append(html.Td(_period_state(row[metric]), className=_cell_classes(None)))
             else:
                 cells.append(_fleet_cell(metric, row, medians, None))
         body.append(html.Tr(cells))
