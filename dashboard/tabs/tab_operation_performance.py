@@ -1,7 +1,7 @@
 """Monitoreo > Operación y rendimiento: rimpull and performance of haul trucks (OP-PE).
 
 Each truck is compared with its manufacturer curve to decide which trucks go to the bottom of the
-pit and which ones are reviewed, and why. Two views:
+pit and which ones are reviewed, and why. Five views, the last three in tab_operation_performance_gps.py:
 
     Flota (the decision for the whole fleet)
         1. the week in figures that tie performance to the operation (minutes lost, engine hours at
@@ -24,10 +24,19 @@ pit and which ones are reviewed, and why. Two views:
         (weekly value against the band of its fleet), then its climbs over the manufacturer curve
         next to the map of where along each ramp it is slower than the fleet.
 
+        Between its alerts and its weeks, GPS Analytics' sheet of the unit: where it is slower than its peers,
+        where its time goes and its fuel.
+
+    Caminos · Carga, combustible y frenos · Recorridos
+        what GPS Analytics publishes for every comparable week (the first two ignore the week filter) and the
+        trucks' paths from the silver signals. Filled when they are opened.
+
+"Supuestos y calidad" (how solid the diagnosis is, the rules in force) is collapsed next to the method.
+
 Tall or wide figures (a row or a box per unit: 44 in Capstone) scroll inside their card, and the
 cards of a row share its height.
 
-The week and fleet filters apply to both views. Left out of the page for now, their figures kept in
+The week and fleet filters apply to the first two views. Left out of the page for now, their figures kept in
 operation_performance_charts.py: the ranking per unit, the decision table and the heat map (replaced
 by the scatter and the fleet table), the other stress readings (performance by load bins, bars of one figure) and the
 diagnosis, trend, descent and data-quality panels of the OP-PE specification. Callbacks: dashboard/callbacks/operation_performance_callbacks.py;
@@ -43,11 +52,13 @@ from dash import dcc, html
 
 from dashboard.components import operation_performance_charts as charts
 from dashboard.components import operation_performance_views as views
+from dashboard.tabs import tab_operation_performance_gps as gps_tab
 from src.data import operation_performance as op
+from src.data import operation_performance_gps as gd
 from src.i18n import t
 
 MAP_BASES = ("satelite", "calles")
-VIEWS = ("flota", "unidad")
+VIEWS = ("flota", "unidad", "caminos", "carga", "recorridos")
 
 
 def create_layout() -> html.Div:
@@ -84,13 +95,16 @@ def no_data_state(client: str | None) -> html.Div:
 
 def build_page(data: op.WeekData, all_fleets: bool, view: Optional[str] = None) -> html.Div:
     """The whole page for one week (already restricted to the selected fleet): what IV and the
-    decision mean, and the two views, opened on `view` ("flota" by default)."""
+    decision mean, and the views, opened on `view` ("flota" by default)."""
     unit = op.default_unit(data.camiones)
     tabs = dcc.Tabs(id="opp-view-tabs", value=view if view in VIEWS else VIEWS[0], className="mb-4", children=[
         _tab(t("opp.view.fleet"), "flota", _fleet_view(data, unit, all_fleets)),
         _tab(t("opp.view.unit"), "unidad", _unit_view(data, unit)),
+        _tab(t("opp.view.roads"), "caminos", gps_tab.lazy_tab("caminos")),
+        _tab(t("opp.view.load"), "carga", gps_tab.lazy_tab("carga")),
+        _tab(t("opp.view.routes"), "recorridos", gps_tab.lazy_tab("recorridos")),
     ])
-    return html.Div([views.method_accordion(data.measured_payload), tabs])
+    return html.Div([views.method_accordion(data.measured_payload, gps_tab.quality_item(data.client)), tabs])
 
 
 def _tab(label: str, value: str, children) -> dcc.Tab:
@@ -106,7 +120,7 @@ def _fleet_view(data: op.WeekData, unit: Optional[str], all_fleets: bool = True)
     # The week's figures, the fleet card (scatter or table, chosen in its selector) across the whole
     # width, then the map next to the ramp boxes. A unit clicked on the fleet card opens its evidence.
     window = op.fleet_window(data)
-    stress = op.unit_stress(window.pasadas, window.camiones)
+    stress = with_period_state(op.unit_stress(window.pasadas, window.camiones), data.client)
     fleet = None if all_fleets or not data.fleets else data.fleets[0]
     baseline = op.kpi_baseline(data.client, data.week, fleet)
     children = [
@@ -156,11 +170,20 @@ def fleet_table_columns(stress, measured_payload: bool = True) -> list:
     return [load, "iv_rel_p50"]
 
 
+def with_period_state(stress, client: str):
+    """The fleet table's rows with each unit's state over the whole period (GPS Analytics' vista_camion):
+    confirmed or to be confirmed below its peers; empty for the others, no column when it is not published."""
+    gps = gd.load_gps(client)
+    if stress is None or stress.empty or gps is None or not gd.present(gps.vista_camion):
+        return stress
+    return stress.assign(estado_periodo=stress["unidad"].map(dict(zip(gps.vista_camion["unidad"], gps.vista_camion["estado"]))))
+
+
 def fleet_table_extra(stress, measured_payload: bool = True) -> list:
-    """The figures behind "Más variables": the IV against the curve, the loss per trip, the operation
+    """The figures behind "Más variables": the state over the whole period, the IV against the curve, the loss per trip, the operation
     figures, the stress index and, with more than one fleet, the unit's fleet."""
     base = set(fleet_table_columns(stress, measured_payload))
-    candidates = ["iv_p50", "s_perdidos_viaje", *op.stress_metrics(stress), "indice_estres"]
+    candidates = ["estado_periodo", "iv_p50", "s_perdidos_viaje", *op.stress_metrics(stress), "indice_estres"]
     extra = [c for c in dict.fromkeys(candidates) if c not in base and c in stress.columns]
     if "flota" in stress.columns and stress["flota"].nunique() > 1:
         extra.append("flota")
@@ -206,6 +229,9 @@ def _fleet_card(data: op.WeekData, stress) -> dbc.Card:
     note = window_caption(data)
     if note:
         caption = html.Div([caption, html.Small(note, className="opp-hint d-block mt-1")])
+    period = gps_tab.persistence_note(data.client, stress["unidad"].tolist() if stress is not None and not stress.empty else [])
+    if period is not None:
+        caption = html.Div([caption, period])
     return views.panel_card(
         t("opp.panel.heatmap.title"), t("opp.panel.fleet.question"), body, controls=controls,
         caption=caption, how_to_read=html.Span(id="opp-fleet-how"),
@@ -268,13 +294,14 @@ EVIDENCE_HEIGHT = 460       # the weeks and the curve share a row at this height
 
 def _unit_view(data: op.WeekData, unit: Optional[str]) -> list:
     # Top to bottom: the unit (its one selector, top left, and its figures); its possible causes; its
-    # alerts of the week (Monitoreo > Alertas, each one opens there); its weeks next to its climbs over
+    # alerts of the week (Monitoreo > Alertas, each one opens there); its GPS sheet; its weeks next to its climbs over
     # the curve; then its ramps, most demanding first, next to the map of
     # the unit on them.
     return [
         _focus_card(data, unit),
         _causes_card(data, unit),
         _alerts_card(data, unit),
+        gps_tab.unit_gps_card(data.client, unit),
         dbc.Row([
             dbc.Col(_history_card(), xs=12, xl=6),
             dbc.Col(_curve_card(data), xs=12, xl=6),

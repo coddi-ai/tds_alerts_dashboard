@@ -5,7 +5,8 @@ Pestaña **Monitoreo > Operación y rendimiento** (`/monitoring/operation-and-pe
 fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **conforme** y quién se
 **revisa**, y por qué. En pantalla el IV se llama **índice de velocidad**.
 
-**Dos pestañas**:
+**Cinco pestañas**: Flota y Evidencia por unidad, que siguen la semana y la flota elegidas; y Caminos, Carga,
+combustible y frenos y Recorridos, que salen de GPS Analytics (ver "Vistas de GPS Analytics").
 
 - **Flota** (la decisión): los **indicadores de la semana** (desempeño ligado a la operación, con su
   color contra las semanas anteriores); una tarjeta a todo el ancho con un selector de vista: el
@@ -56,6 +57,9 @@ data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_unidad.
 data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_rampa.parquet   su detalle por rampa
 data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/modos_unidad.parquet   minutos detenidos (respaldo)
 data/operation-performance/<cliente>/gps_analytics/combustible/WeekNNYearYYYY.parquet    litros y km por camión (scatter)
+data/operation-performance/<cliente>/gps_analytics/periodo/*.parquet, solidez.json, vistas.json   vistas del período (Caminos, Carga, ficha GPS, Supuestos)
+data/operation-performance/<cliente>/gps_analytics/detenciones/WeekNNYearYYYY.parquet     detenciones clasificadas (Recorridos)
+data/operation-performance/<cliente>/silver/WeekNNYearYYYY/senales.parquet, pasadas.parquet   señales cada ~5 s y estado de carga (Recorridos)
 ```
 
 - `<cliente>` en minúsculas (`cda`, `capstone`). La raíz respeta `DASHBOARD_DATA_ROOT`.
@@ -65,7 +69,8 @@ data/operation-performance/<cliente>/gps_analytics/combustible/WeekNNYearYYYY.pa
 - El pipeline reescribe las 2 últimas semanas cada vez; la lectura se cachea por (mtime, tamaño), así
   que un archivo reescrito se vuelve a leer y uno intacto no.
 - De plata se usa `tramos.parquet` (solo `pasada_id`, `tramo`, `lat`, `lon`, `pend_pct`, `v_kmh`, para el
-  mapa) y `calidad.parquet`. `senales.parquet` (75–115 MB) **no** se usa.
+  mapa) y `calidad.parquet`. `senales.parquet` (75–115 MB) y
+  `pasadas.parquet` los usa solo Recorridos, filtrados por camión y hora al leer.
 
 ## Tablas
 
@@ -204,6 +209,43 @@ La segunda tabla aparece solo si GPS Analytics publicó las causas de la semana,
 
 Las filas operacionales no giran la tarjeta.
 
+### Vistas de GPS Analytics (`gps_analytics/periodo`)
+
+Cubren **todas las semanas comparables** (`vistas.json → semanas`; Capstone S44–S48, CDA S25–S28) y **no cambian con el
+filtro de semana**: cada tarjeta dice qué semanas usa. El método es de GPS Analytics (`docs/handoff_dashboard.md`, §9); aquí
+solo se lee, filtra y resume, con las mismas reglas que su tablero local. Las escribe `scripts/exportar_dashboard.py` y las
+publica `scripts/publicar_s3.py --tablas todo` de GPS-Analytics.
+
+| Tabla | Una fila por | Dónde se usa |
+|---|---|---|
+| `vista_camion` | camión | Flota: columna "Todo el período" (confirmado / a confirmar) y nota de la tarjeta |
+| `mapa_tramos`, `areas` | tramo visible; área de carga o descarga | Caminos > Zonas; fondo de la ficha GPS y de Recorridos |
+| `sectores` | sector lento de 200 m | Caminos > Zonas: cartera, polígono y horas por semana (`serie_semanas`, `serie_horas`) |
+| `zonas` | zona de detención | Caminos > Zonas: capa opcional; solo zonas con 3 camiones o más |
+| `pendiente_velocidad` | celda de 50 m × rumbo × camión (o `todos`) × estado | Caminos > Pendiente y velocidad. Se lee solo al abrir esa vista |
+| `viajes` | viaje pesado | Carga por viaje (CDA); solo `pesaje_valido` |
+| `consumo_camion` | camión | Consumo: L/h, L/km, L/ciclo y L/t, y su diferencia con la mediana del modelo (`*_rel`) |
+| `tendencias` | camión × día × señal | Patinaje y frenos (CDA) |
+| `ficha_camion`, `lento_camion` | camión; camión × enlace lento | Evidencia por unidad > Ficha GPS |
+| `tasa_base`, `sensibilidad`, `solidez.json` | criterio; variante de una regla | Supuestos y calidad |
+| `vistas.json` | — | Semanas, carga nominal por modelo y km de un día operativo |
+
+- **Falta la tabla ≠ tabla sin filas.** Si el archivo no existe, la tarjeta dice que aún no está publicado. Si existe y no
+  tiene filas, el cliente no mide esa señal, y la página lo dice (Capstone: sin pesaje, patinaje ni temperatura de frenos).
+- **Regla 10/10/20**: cumple si la media no pasa del objetivo, a lo más el 10 % de los viajes supera el 110 % y ninguno
+  supera el 120 %. El objetivo parte en la carga nominal de la ficha (177 t en CDA), se edita en pantalla y todo se recalcula.
+- **Celdas visibles**: pendiente dentro del rango elegido (−15 a 15 %) y al menos 3 secciones de 100 m. Una celda sin
+  pendiente válida se ve solo al colorear por velocidad o giro. Las velocidades por clase son medianas ponderadas por secciones.
+- **Desvío diario**: en patinaje, veces la flota; en temperatura de frenos, °C sobre la flota; en asimetría, los °C entre
+  izquierda y derecha. `alto` y `tope` ya vienen calculados.
+- **L/km puede diferir** del scatter de Flota: `combustible/` es semanal y descarta más días dudosos. La página lo dice.
+- **Umbrales provisionales**, por validar con Operaciones: índice de velocidad 0,95; 5 subidas; sector lento al 80 % con 3
+  camiones; carga objetivo de ficha. Así se presentan en Supuestos y calidad.
+- **Fuera de la página**: el ranking de causas, la red completa y los enlaces sin simplificar del tablero local.
+
+**Recorridos** no usa tablas del período para el movimiento: lee `senales`, `pasadas` y `detenciones` de la ventana pedida
+(hasta 8 camiones), en hora local de faena.
+
 ## Reglas que aplica el dashboard
 
 - **Subida cargada a fondo** (población con la que se decide cada camión):
@@ -324,6 +366,10 @@ IV / mediana de la flota en la misma rampa (es el que decide). **HP en pendiente
 | `dashboard/components/operation_performance_views.py` | Tarjetas de panel, KPIs, tabla de decisión, estados vacíos |
 | `dashboard/tabs/tab_operation_performance.py` | Layout de la página |
 | `dashboard/callbacks/operation_performance_callbacks.py` | Callbacks |
+| `src/data/operation_performance_gps.py`, `operation_performance_routes.py` | Tablas del período de GPS Analytics y sus reglas; consulta de Recorridos |
+| `dashboard/components/operation_performance_gps.py`, `_load.py`, `_routes.py` | Figuras y tablas de Caminos, ficha GPS y supuestos; de Carga; de Recorridos |
+| `dashboard/tabs/tab_operation_performance_gps.py`, `dashboard/callbacks/operation_performance_gps_callbacks.py` | Layout y callbacks de esas pestañas; se llenan al abrirlas |
+| `tests/test_operation_performance_gps.py`, `tests/test_operation_performance_routes.py` | Pruebas de esas vistas |
 | `tests/test_operation_performance.py` | Reglas, figuras, layout, callbacks y registro |
 
 Acceso por cliente: `config/client_services.json` (habilitado para CDA y CAPSTONE). Fuentes del

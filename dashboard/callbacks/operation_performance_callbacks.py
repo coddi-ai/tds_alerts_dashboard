@@ -1,7 +1,7 @@
 """Callbacks of Monitoreo > Operación y rendimiento (registered on import, like oil_callbacks).
 
-client -> weeks (latest selected) -> fleets -> the page (the week's figures and two views: Flota and
-Evidencia por unidad). Three selections tie the views together:
+client -> weeks (latest selected) -> fleets -> the page (the week's figures and its views; the ones that read
+GPS Analytics have their callbacks in operation_performance_gps_callbacks.py). Three selections tie the views together:
 
 - the unit under analysis (`opp-unit`, the one selector at the top left of the unit's view): chosen
   there, or by clicking a unit on the fleet view's scatter or table, which also opens the unit's
@@ -26,6 +26,7 @@ import pandas as pd
 from dash import ALL, Input, Output, State, callback, ctx, html, no_update
 from dash.exceptions import PreventUpdate
 
+from dashboard.callbacks import operation_performance_gps_callbacks  # noqa: F401  (registers its callbacks)
 from dashboard.components import operation_performance_charts as charts
 from dashboard.components import operation_performance_views as views
 from dashboard.components.source_status import render_service_data_sources
@@ -534,7 +535,7 @@ def sort_fleet_table(_clicks, sort, client, folder, fleet):
         raise PreventUpdate
     sort = views.next_fleet_sort(sort, trigger.get("col"))
     data = op.fleet_window(data)
-    stress = op.unit_stress(data.pasadas, data.camiones)
+    stress = tab.with_period_state(op.unit_stress(data.pasadas, data.camiones), data.client)
     table = views.fleet_table(stress, tab.fleet_table_columns(stress, data.measured_payload),
                               tab.fleet_table_extra(stress, data.measured_payload), data.measured_payload, sort)
     return table, sort
