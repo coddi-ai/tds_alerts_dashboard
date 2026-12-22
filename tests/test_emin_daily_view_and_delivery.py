@@ -204,7 +204,7 @@ def test_fallback_banner_text_and_package_details():
 
 
 def test_sources_pill_without_published_dates_says_not_available():
-    rows = emin_ui.data_source_rows(None, [], __import__("datetime").date(2026, 12, 8))
+    rows = emin_ui.data_source_rows(None, [], None)
     assert all(r.status == "unavailable" and r.last_record == "No disponible" for r in rows)
 
 

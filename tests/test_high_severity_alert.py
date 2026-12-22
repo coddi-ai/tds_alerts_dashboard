@@ -315,6 +315,28 @@ def test_a_crash_in_the_transport_leaves_it_pending_not_lost(world, monkeypatch)
     assert result.status == "failed" and "F-1" not in store.entries("emin")
 
 
+def test_an_alert_with_outcome_unknown_keeps_its_claim_and_is_never_mailed_again(world, caplog):
+    """Spec 1, change 3: the transport did not answer in time; the mail may have gone out."""
+    world.put([alert("F-0")])
+    world.run()
+    world.put([alert("F-0"), alert("F-1", unit="BULL-035")])
+    partitioner_run("partition_1600")
+    calls = []
+
+    def timed_out(subject, html, to):
+        calls.append(subject)
+        return delivery.unknown_result()
+
+    with caplog.at_level(logging.ERROR):
+        first = hs.run_check("emin", WEDNESDAY, day_time(16, 0), send=timed_out)
+    assert (first.status, first.unknown, first.sent) == ("failed", 1, 0) and "unknown" in first.detail
+    assert any("UNKNOWN" in r.getMessage() for r in caplog.records)
+    assert store.entries("emin")["F-1"]["status"] == "sending"   # the claim stays
+    partitioner_run("partition_2000")
+    second = hs.run_check("emin", WEDNESDAY, day_time(20, 0))
+    assert second.sent == 0 and world.mail.calls == [] and len(calls) == 1
+
+
 def test_an_alert_left_sending_by_a_dead_process_is_never_mailed_twice(world, caplog):
     world.put([alert("F-0")])
     world.run()
@@ -537,7 +559,7 @@ def text_of(html: str) -> str:
 def test_subject_preview_header_rows_diagnosis_button_and_footer_match_the_copy():
     content = mail_for()
     html, text = content.html, text_of(content.html)
-    assert content.subject == "Emin · Alerta de severidad alta · CF-027 (Sistema de Motor)"
+    assert content.subject == "EMIN · Alerta de severidad alta · CF-027 (Sistema de Motor)"
     assert "Válvula EGR · 09-12-2026 11:05. Le pedimos revisar la unidad." in html            # the preview text
     assert "ALERTA DE SEVERIDAD ALTA · EMIN" in html and "#0f172a" in html
     assert "CF-027 generó una alerta de severidad alta" in html
@@ -547,7 +569,7 @@ def test_subject_preview_header_rows_diagnosis_button_and_footer_match_the_copy(
     assert order == sorted(order)
     assert "Diagnóstico Diagnóstico: Presión anómala. Texto redactado por IA a partir de los datos de la alerta." in text
     assert "Ver la alerta en el dashboard" in html
-    assert "Recibe este correo porque el aviso por cada alerta de severidad alta está activado para Emin. Se envía un correo por alerta. " \
+    assert "Recibe este correo porque el aviso por cada alerta de severidad alta está activado para EMIN. Se envía un correo por alerta. " \
            "El resumen semanal de alertas no cambia. Para modificar los destinatarios o desactivar este aviso, escriba a tds@coddi.ai." in text
 
 
@@ -606,7 +628,7 @@ def test_without_a_diagnosis_the_box_says_no_disponible_and_the_ai_note_is_omitt
 
 def test_without_a_system_the_row_says_sin_sistema_with_a_grey_dot_and_the_subject_has_no_parentheses():
     content = mail_for(system_stored="", system_label="")
-    assert content.subject == "Emin · Alerta de severidad alta · CF-027" and "(" not in content.subject
+    assert content.subject == "EMIN · Alerta de severidad alta · CF-027" and "(" not in content.subject
     assert "Sistema Sin sistema" in text_of(content.html) and 'color:#d0d5db;font-size:18px' in content.html
 
 
@@ -675,7 +697,7 @@ def test_the_end_to_end_email_carries_the_page_labels_of_the_alert(world):
     hs.run_check("emin", WEDNESDAY, day_time(16, 0))
     [(subject, html, to)] = world.mail.calls
     text = text_of(html)
-    assert subject.startswith("Emin · Alerta de severidad alta · BULL-035 (")
+    assert subject.startswith("EMIN · Alerta de severidad alta · BULL-035 (")
     assert "Observada el 08-12-2026 a las 11:00" in html and "alert=F-7" in html
     assert "Diagnóstico: freno." in text and "Causa probable: desgaste." in text
 
@@ -688,3 +710,73 @@ def test_the_new_text_is_in_both_catalogs():
     keys = {name: {k for k in json.loads((root / f"{name}.json").read_text(encoding="utf-8")) if k.startswith("high_severity_mail.")}
             for name in ("es", "en")}
     assert keys["es"] == keys["en"] and len(keys["es"]) >= 20
+
+
+# --------------------------------------------------------------------------- Spec 1, change 4: mails read V1
+
+
+@pytest.fixture
+def v2_switched_on(monkeypatch):
+    """The Alerts V2 switch on for every client, with a V2 reader that fails if anything reaches it."""
+    from src.data import loaders
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    class NoV2:
+        def __getattr__(self, name):
+            def refuse(*args, **kwargs):
+                raise AssertionError(f"an alert mail read V2 ({name})")
+            return refuse
+
+    monkeypatch.setattr(alerts_v2_config, "active", lambda client: True)
+    monkeypatch.setattr(loaders, "_alerts_v2", lambda: NoV2())
+
+
+def test_with_v2_on_the_mails_still_read_v1_and_warn(world, v2_switched_on, caplog):
+    from src.data import loaders
+    from src.mailing.alerts_v1 import V2_WARNING
+
+    world.put([alert("F-0"), alert("F-1", unit="BULL-035", severidad="low")])
+    with caplog.at_level(logging.WARNING):
+        frame = hs.load_alerts("emin")
+        period = alert_summary.load_period_data("emin", date(2026, 12, 1), date(2026, 12, 14))
+        newest = alert_summary._newest_alert("emin")
+    assert sorted(frame["FusionID"]) == ["F-0", "F-1"]
+    assert {r.alert_id for r in period.records} == {"F-0", "F-1"}
+    assert newest.startswith("2026-12-08")
+    warnings = [r for r in caplog.records if V2_WARNING in r.getMessage() and r.levelno == logging.WARNING]
+    assert len(warnings) == 2 and all("emin" in r.getMessage() for r in warnings)
+    with pytest.raises(AssertionError, match="read V2"):  # outside a mail the page keeps following the switch
+        loaders.load_alerts_for_scope("emin")
+
+
+def test_with_v2_off_the_mails_read_v1_without_the_warning(world, caplog, monkeypatch):
+    from src.data.alerts_v2 import config as alerts_v2_config
+    from src.mailing.alerts_v1 import V2_WARNING
+
+    monkeypatch.setattr(alerts_v2_config, "active", lambda client: False)  # whatever the working copy says
+
+    world.put([alert("F-0")])
+    with caplog.at_level(logging.WARNING):
+        assert list(hs.load_alerts("emin")["FusionID"]) == ["F-0"]
+    assert not any(V2_WARNING in r.getMessage() for r in caplog.records)
+
+
+def test_a_run_failed_only_by_another_client_still_lets_this_clients_mail_go(world):
+    """Spec 1, change 2: EMIN complete, Capstone incomplete in the same run -> EMIN's mail goes."""
+    world.put([alert("F-0")])
+    world.run()
+    world.put([alert("F-0"), alert("F-1", unit="BULL-035")])
+    partitioner_run("partition_1600", status="failed",
+                    clients={"emin": {"status": "complete", "s3": "ok"}, "capstone": {"status": "incomplete", "s3": "skipped"}})
+    result = hs.run_check("emin", WEDNESDAY, day_time(16, 0))
+    assert (result.status, result.sent) == ("ok", 1)
+
+
+def test_a_run_in_which_this_client_was_incomplete_gates_it_with_its_name(world):
+    world.put([alert("F-0")])
+    world.run()
+    world.put([alert("F-0"), alert("F-1", unit="BULL-035")])
+    partitioner_run("partition_1600", status="failed",
+                    clients={"emin": {"status": "incomplete", "s3": "skipped"}, "capstone": {"status": "complete", "s3": "ok"}})
+    result = hs.run_check("emin", WEDNESDAY, day_time(16, 0))
+    assert result.status == "failed" and result.sent == 0 and "emin was not complete" in result.detail

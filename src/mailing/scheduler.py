@@ -13,6 +13,10 @@ It also starts the high-severity alert checks (`high_severity_alert.due_checks`:
 after it, for every client that has the feature on). They are a separate kind of work with their own marker per
 `(client, date, slot)`; `tick` (the summaries) is unchanged and `tick_high_severity` is the same idea for them.
 
+It also starts the per-alert engine checks (`per_alert_engine.due_checks`, mailing Spec 4): after each partitioner run and
+at the latest 30 minutes after its slot, for every client switched on in `config/per_alert_mail.yaml` (none by default).
+The engine runs in shadow mode: it fills its ledger and logs "would send"; it never sends a mail.
+
 Runs only in production (`DEPLOY_STATUS`); `MAILING_SCHEDULER_ENABLED=false` also turns it off there.
 """
 
@@ -24,7 +28,7 @@ from typing import Callable, Optional, Set, Tuple
 
 from src.utils.logger import get_logger
 
-from . import config, fleet_history_job, high_severity_alert, periods, service
+from . import config, config_store, fleet_history_job, high_severity_alert, per_alert_engine, periods, rehearsal, service, state_store
 
 logger = get_logger(__name__)
 
@@ -37,6 +41,8 @@ class MailingScheduler:
         clock: Callable[[], datetime] = periods.now_local,
         severity_runner: Optional[Callable[[str, date, day_time], object]] = None,
         fleet_runner: Optional[Callable[[str, str, date], object]] = None,
+        per_alert_runner: Optional[Callable[[str, date, day_time], object]] = None,
+        rehearsal_runner: Optional[Callable[[datetime], object]] = None,
     ):
         self.poll_seconds = poll_seconds
         self._runner = runner or (lambda client, day: service.run_scheduled(client, day))
@@ -50,14 +56,23 @@ class MailingScheduler:
         self._handled: Set[Tuple[str, date]] = set()
         self._fleet_handled: Set[Tuple[str, str, date]] = set()
         self._severity_handled: Set[Tuple[str, date, day_time]] = set()
+        self._per_alert_runner = per_alert_runner or (
+            lambda client, day, slot: per_alert_engine.run_check(client, day, slot)
+        )
+        self._per_alert_handled: Set[Tuple[str, date, day_time]] = set()
+        self._rehearsal_runner = rehearsal_runner or (lambda moment: rehearsal.run(moment))
+        self._rehearsal_handled: Set[str] = set()
         self._workers: list = []
 
     # -- one evaluation ----------------------------------------------------
     def tick(self, now: Optional[datetime] = None) -> list:
-        """Start a run for every client due at `now`. Returns the `(client, date)` started."""
+        """Start a run for every client due at `now`. Returns the `(client, date)` started.
+
+        The schedules are read at every tick (``config_store.weekly_schedules``: the constants, or the config store when
+        ``MAILING_CONFIG_SOURCE=store``), so a saved change applies from the next tick to every slot not yet claimed."""
         now = now or self._clock()
         started = []
-        for client, schedule in config.MAILING_SCHEDULES.items():
+        for client, schedule in config_store.weekly_schedules().items():
             day = periods.due_scheduled_date(schedule, now)
             if day is None or (client, day) in self._handled:
                 continue
@@ -119,6 +134,53 @@ class MailingScheduler:
         self._fleet_handled = {k for k in self._fleet_handled if (now.date() - k[2]).days <= 2}
         return started
 
+    def tick_per_alert(self, now: Optional[datetime] = None) -> list:
+        """Start the per-alert engine check (Spec 4, shadow mode: it never sends) of every `(client, date, slot)` due at
+        `now`. The persisted slot marker decides which worker runs it; this set only avoids restarting it every poll."""
+        now = now or self._clock()
+        started = []
+        for client, day, slot in per_alert_engine.due_checks(now):
+            if (client, day, slot) in self._per_alert_handled:
+                continue
+            self._per_alert_handled.add((client, day, slot))
+            worker = threading.Thread(
+                target=self._run_per_alert, args=(client, day, slot),
+                name=f"per-alert-{client}-{slot.strftime('%H%M')}", daemon=True,
+            )
+            self._workers.append(worker)
+            worker.start()
+            started.append((client, day, slot))
+        self._workers = [w for w in self._workers if w.is_alive()]
+        self._per_alert_handled = {k for k in self._per_alert_handled if (now.date() - k[1]).days <= 2}
+        return started
+
+    def tick_rehearsal(self, now: Optional[datetime] = None) -> Optional[str]:
+        """Start the mail rehearsal (``rehearsal``) when its configured moment is due. Its claim decides which process
+        runs it; this set only avoids restarting it every poll. Off unless ``MAILING_REHEARSAL_AT`` is set."""
+        moment = rehearsal.due(now or self._clock())
+        if moment is None:
+            return None
+        slot = rehearsal.slot_key(moment)
+        if slot in self._rehearsal_handled:
+            return None
+        self._rehearsal_handled.add(slot)
+        worker = threading.Thread(target=self._run_rehearsal, args=(moment,), name=f"mail-rehearsal-{slot}", daemon=True)
+        self._workers.append(worker)
+        worker.start()
+        return slot
+
+    def _run_rehearsal(self, moment: datetime) -> None:
+        try:
+            self._rehearsal_runner(moment)
+        except Exception:  # noqa: BLE001
+            logger.exception("mailing: mail rehearsal crashed (moment=%s)", moment)
+
+    def _run_per_alert(self, client: str, day: date, slot: day_time) -> None:
+        try:
+            self._per_alert_runner(client, day, slot)
+        except Exception:  # noqa: BLE001
+            logger.exception("mailing: per-alert check crashed (client=%s date=%s slot=%s)", client, day, slot)
+
     def _run_fleet(self, client: str, kind: str, day: date) -> None:
         try:
             self._fleet_runner(client, kind, day)
@@ -152,6 +214,14 @@ class MailingScheduler:
                 self.tick_fleet_history()
             except Exception:  # noqa: BLE001
                 logger.exception("mailing: fleet-history scheduler tick failed")
+            try:
+                self.tick_per_alert()
+            except Exception:  # noqa: BLE001 - the shadow engine must never stop the mails that are live
+                logger.exception("mailing: per-alert scheduler tick failed")
+            try:
+                self.tick_rehearsal()
+            except Exception:  # noqa: BLE001 - a rehearsal must never stop the real mails
+                logger.exception("mailing: rehearsal scheduler tick failed")
             self._stop.wait(self.poll_seconds)
 
     def start(self) -> "MailingScheduler":
@@ -160,10 +230,14 @@ class MailingScheduler:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="mailing-scheduler", daemon=True)
         self._thread.start()
+        if state_store.store_written():
+            state_store.report_stuck()
         logger.info(
-            "mailing scheduler started (tz=%s, clients=%s, high-severity alert e-mails for %s, fleet-history e-mails for %s)",
-            config.MAILING_TIMEZONE, sorted(config.MAILING_SCHEDULES), sorted(config.HIGH_SEVERITY_ALERT_CLIENTS) or "nobody",
-            sorted(config.FLEET_HISTORY_CLIENTS) or "nobody",
+            "mailing scheduler started (tz=%s, clients=%s, high-severity alert e-mails for %s, fleet-history e-mails for %s, "
+            "config=%s, state reads=%s, dual-write=%s)",
+            config.MAILING_TIMEZONE, sorted(config_store.weekly_schedules()), config_store.per_alert_clients() or "nobody",
+            config_store.fleet_clients() or "nobody", config_store.source(), state_store.read_source(),
+            state_store.dual_write(),
         )
         return self
 

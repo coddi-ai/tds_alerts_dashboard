@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block content %}
+<p>La configuración de correos aún no está inicializada en este entorno.</p>
+<form method="post" action="{{ url_for('seed') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Inicializar con los valores actuales</button></form>
+{% endblock %}

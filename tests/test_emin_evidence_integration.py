@@ -57,7 +57,7 @@ def test_weekly_bars_stack_the_three_sources_and_show_gaps_and_partial_weeks():
 
 def test_weekly_bar_scale_is_the_highest_weekly_mean_rounded_up_and_has_no_threshold():
     assert emin_evidence._axis_top(7.1) == 10 and emin_evidence._axis_top(12.0) == 15
-    assert emin_evidence._axis_top(15.01) == 20
+    assert emin_evidence._axis_top(15.01) == 20 and emin_evidence._axis_top(0) == 5  # no fixed floor for a threshold
     view = _with_fields(_unit_report())["units"]["CT-226"]
     lane = emin_evidence.weekly_bars(view, ["2026-W45", "2026-W46"])
     heights = [float(_props(part)["style"]["height"].rstrip("%")) for part in _classes(lane, "eh-wbar__part")]
@@ -81,7 +81,8 @@ def test_heat_map_counts_alerts_events_and_oil_and_marks_interventions():
     for cell in _classes(top, "eh-heat"):
         by_week.setdefault(_props(cell)["title"].split(" · ")[0], []).append(cell)
     tires_w40 = next(c for c in by_week["2026-W40"] if _text(c) == "3")  # 1 alert + 2 events
-    assert "eh-heat--3" in _props(tires_w40)["className"]
+    assert "eh-heat--2" in _props(tires_w40)["className"]            # steps: 1, 2-4, 5-9, 10+
+    assert _props(tires_w40)["title"] == "2026-W40 · Rodado / Neumáticos · 3 registros"
     assert [_props(c)["title"].split(" · ")[0] for c in _classes(top, "eh-heat--marked")] == ["2026-W32", "2026-W41"]
     assert any("Intervención del grupo" in _props(c)["title"] for c in _classes(top, "eh-heat--marked"))
 
@@ -99,7 +100,7 @@ def test_heat_map_rows_are_the_recurring_groups_plus_a_muted_ungrouped_row():
 
 
 def test_heat_bucket_boundaries():
-    assert [emin_evidence._bucket(n) for n in (1, 2, 3, 4, 5, 231)] == [1, 2, 3, 3, 4, 4]
+    assert [emin_evidence._bucket(n) for n in (1, 2, 4, 5, 9, 10, 231)] == [1, 2, 2, 3, 3, 4, 4]
 
 
 # ── "+n pts" ─────────────────────────────────────────────────────────────────────────────────────
@@ -179,8 +180,32 @@ def test_provenance_fields_that_are_present_are_still_checked(change):
         _validate_condition_model(model, dict(manifest), report)
 
 
-def test_manifest_naming_a_base_package_run_the_model_does_not_is_rejected():
+def test_base_package_run_is_checked_only_when_the_model_carries_it():
     model, manifest, report = _model()
     manifest["base_package_run"] = "run-x"
-    with pytest.raises(InvalidHistoricalBundle):
+    _validate_condition_model(model, dict(manifest), report)  # the model does not name one: nothing to compare
+    model["provenance"]["base_package_run"] = "run-y"
+    with pytest.raises(InvalidHistoricalBundle, match="base_package_run"):
         _validate_condition_model(model, dict(manifest), report)
+
+
+@pytest.mark.parametrize("field, wrong", [("run_id", "other-run"), ("sha256", "b" * 64), ("manifest_sha256", "c" * 64),
+                                          ("cutoff", "2026-12-08")])
+def test_a_required_provenance_field_that_disagrees_is_named_with_expected_and_found(field, wrong):
+    model, manifest, report = _model()
+    model["provenance"][field] = wrong
+    with pytest.raises(InvalidHistoricalBundle) as caught:
+        _validate_condition_model(model, dict(manifest), report)
+    message = str(caught.value)
+    assert f"provenance.{field}" in message and repr(wrong) in message and repr(manifest[field]) in message
+
+
+def test_provenance_version_other_than_2_loads_with_a_warning_and_absent_is_accepted(caplog):
+    import logging
+    from src.data.emin_historical import _check_provenance_version
+    for model, warns in (({"provenance_version": 2}, False), ({}, False), ({"provenance_version": 3}, True),
+                         ({"provenance": {"provenance_version": 1}}, True)):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            _check_provenance_version(model, "run-x")
+        assert any("provenance_version=" in r.getMessage() and "run-x" in r.getMessage() for r in caplog.records) is warns

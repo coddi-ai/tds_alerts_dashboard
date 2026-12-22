@@ -21,6 +21,9 @@
     <div style="font-size:12px;line-height:16px;font-weight:bold;letter-spacing:1px;color:#cbd5e1;">{{ header_label }}</div>
     <h1 style="margin:8px 0 6px 0;font-size:24px;line-height:30px;font-weight:bold;color:#ffffff;">{{ headline }}</h1>
     <div style="font-size:14px;line-height:20px;color:#e2e8f0;">{{ subtitle }}</div>
+    {%- if partial %}
+    <div style="padding-top:8px;"><span style="display:inline-block;padding:1px 10px;border:1px solid #ffffff;color:#ffffff;font-size:12px;line-height:18px;font-weight:bold;border-radius:9px;">{{ partial }}</span></div>
+    {%- endif %}
   </td></tr>
 
   <!-- Intro -->
@@ -28,21 +31,30 @@
 
   <!-- Counts -->
   <tr><td style="padding:12px 20px 4px 20px;font-family:Arial,Helvetica,sans-serif;">
+    {%- if counts_title %}
     <div style="font-size:16px;line-height:22px;font-weight:bold;color:#0f172a;padding-bottom:8px;">{{ counts_title }}</div>
-    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;table-layout:fixed;">
-      <tr>
-        {%- for tile in counts %}
-        <td width="25%" valign="top" style="width:25%;padding:0 3px;">
-          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{{ tile.bg }}" style="width:100%;background-color:{{ tile.bg }};border:1px solid {{ tile.border }};border-radius:6px;">
-            <tr><td align="center" style="padding:10px 2px 8px 2px;font-family:Arial,Helvetica,sans-serif;">
-              <div style="font-size:26px;line-height:30px;font-weight:bold;color:{{ tile.text }};">{{ tile.value }}</div>
-              <div style="font-size:12px;line-height:16px;font-weight:bold;color:{{ tile.text }};">{{ tile.label }}</div>
-            </td></tr>
-          </table>
-        </td>
-        {%- endfor %}
-      </tr>
-    </table>
+    {%- endif %}
+    {#- Fluid tiles: four in a row at 640 px, two by two on a phone (no media query). Outlook desktop ignores max-width on a
+        div, so it gets a fixed four-column table through the conditional comments. -#}
+    <div style="font-size:0;line-height:0;margin:0 -3px;">
+    <!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><![endif]-->
+    {%- for tile in counts %}
+    <!--[if mso]><td width="150" valign="top"><![endif]-->
+    <div style="display:inline-block;width:50%;min-width:140px;max-width:150px;vertical-align:top;font-size:13px;line-height:17px;">
+      <div style="margin:0 3px 6px 3px;background-color:#ffffff;border:1px solid #cbd5e1;border-radius:6px;padding:10px 8px 10px 10px;font-family:Arial,Helvetica,sans-serif;">
+        {%- if tile.swatch %}
+        <div style="font-size:13px;line-height:17px;color:#0f172a;"><span style="display:inline-block;width:11px;height:11px;vertical-align:middle;background-color:{{ tile.swatch }};border-radius:2px;font-size:1px;line-height:1px;">&nbsp;</span> {{ tile.label }}</div>
+        <div style="padding-top:4px;font-size:26px;line-height:30px;font-weight:bold;color:#0f172a;">{{ tile.value }}</div>
+        {%- else %}
+        <div style="font-size:26px;line-height:30px;font-weight:bold;color:#0f172a;">{{ tile.value }}</div>
+        <div style="padding-top:4px;font-size:13px;line-height:17px;color:#334155;min-height:34px;">{{ tile.label }}</div>
+        {%- endif %}
+      </div>
+    </div>
+    <!--[if mso]></td><![endif]-->
+    {%- endfor %}
+    <!--[if mso]></tr></table><![endif]-->
+    </div>
     {%- for line in notes %}
     <div style="padding-top:8px;font-size:13px;line-height:19px;color:#475569;">{{ line }}</div>
     {%- endfor %}
@@ -52,13 +64,14 @@
   <tr><td style="padding:16px 20px 4px 20px;font-family:Arial,Helvetica,sans-serif;">
     <div style="font-size:16px;line-height:22px;font-weight:bold;color:#0f172a;padding-bottom:8px;">{{ position_title }}</div>
     {{ chart }}
-    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:8px;">
+    {%- for line in chart_notes %}
+    <div style="padding-top:6px;font-size:13px;line-height:19px;color:#475569;">{{ line }}</div>
+    {%- endfor %}
+    <div style="padding-top:8px;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:22px;color:#334155;">
       {%- for item in legend %}
-      <tr><td style="padding:2px 0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:18px;color:#334155;">
-        <span style="display:inline-block;width:14px;height:14px;line-height:14px;vertical-align:middle;{{ item.style }}">{{ item.mark }}</span>&nbsp;{{ item.text }}
-      </td></tr>
+      <span style="display:inline-block;white-space:nowrap;margin-right:14px;"><span style="display:inline-block;width:14px;height:14px;line-height:14px;vertical-align:middle;{{ item.style }}">{{ item.mark }}</span>&nbsp;{{ item.text }}</span>
       {%- endfor %}
-    </table>
+    </div>
     <div style="padding-top:8px;font-size:13px;line-height:19px;color:#475569;">{{ caption }}</div>
   </td></tr>
 
@@ -90,6 +103,18 @@
     {%- endif %}
   </td></tr>
 
+  {%- if freshness %}
+
+  <!-- Vigencia de las fuentes -->
+  <tr><td style="padding:12px 20px 4px 20px;font-family:Arial,Helvetica,sans-serif;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f8fafc" style="width:100%;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">
+      <tr><td style="padding:12px 14px;font-family:Arial,Helvetica,sans-serif;">
+        <div style="font-size:14px;line-height:20px;font-weight:bold;color:#0f172a;">{{ freshness_label }}</div>
+        <div style="padding-top:2px;font-size:13px;line-height:19px;color:#475569;">{{ freshness }}</div>
+      </td></tr>
+    </table>
+  </td></tr>
+  {%- endif %}
   {%- if button_url %}
 
   <!-- Button -->
@@ -103,7 +128,7 @@
   {%- endif %}
 
   <!-- Footer -->
-  <tr><td style="padding:20px 20px 24px 20px;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#475569;">{{ footer }}</td></tr>
+  <tr><td bgcolor="#f1f5f9" style="background-color:#f1f5f9;padding:20px 20px 24px 20px;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#475569;">{{ footer }}</td></tr>
 
 </table>
 

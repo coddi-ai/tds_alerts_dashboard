@@ -224,7 +224,7 @@ def _empty_scores() -> pd.DataFrame:
     return pd.DataFrame(columns=['equipo', 'alert_count', 'component_count', 'criticality_score', 'status'])
 
 
-def calculate_alert_criticality_score(df_alerts: pd.DataFrame, days: int = ALERTS_WINDOW_DAYS) -> pd.DataFrame:
+def calculate_alert_criticality_score(df_alerts: pd.DataFrame, days: int = ALERTS_WINDOW_DAYS, now: datetime | None = None) -> pd.DataFrame:
     """Equipment criticality score of the units that had alerts in the last `days` days.
 
     More alerts for the same equipment/component = higher criticality. This is Alerts' only per-unit
@@ -237,6 +237,9 @@ def calculate_alert_criticality_score(df_alerts: pd.DataFrame, days: int = ALERT
     Args:
         df_alerts: DataFrame with alert data (UnitId, componente, Timestamp)
         days: Number of days to consider recent alerts
+        now: The instant the window ends at, in the same naive clock as `Timestamp`. Default: the current time, which is
+            what the General tab uses. The follow-up data pipeline (`alert_followup_pipeline`) passes the instant it
+            replays, so it applies THIS formula to a past day instead of keeping a second copy of it.
 
     Returns:
         DataFrame with equipo, alert_count, component_count, criticality_score, status
@@ -248,7 +251,7 @@ def calculate_alert_criticality_score(df_alerts: pd.DataFrame, days: int = ALERT
         logger.warning(f"Column 'Timestamp' not found. Available: {df_alerts.columns.tolist()}")
         return _empty_scores()
 
-    cutoff_date = datetime.now() - timedelta(days=days)
+    cutoff_date = (now if now is not None else datetime.now()) - timedelta(days=days)
 
     df_alerts = df_alerts.copy()
     df_alerts['Timestamp'] = pd.to_datetime(df_alerts['Timestamp'])

@@ -32,7 +32,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from src.data import hourmeter_config as cfg
-from src.mailing import config as env_config
+from src.utils import environment as env_config
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)

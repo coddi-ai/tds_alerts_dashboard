@@ -88,7 +88,7 @@ class S3Target:
 
 def s3_target() -> S3Target:
     """Bucket and prefix of the follow-up events; raises when no bucket is configured."""
-    from src.mailing import config as env_config
+    from src.utils import environment as env_config
 
     bucket = env_config.get_env("ALERT_FOLLOWUP_S3_BUCKET") or env_config.get_env("BUCKET_NAME")
     if not bucket:

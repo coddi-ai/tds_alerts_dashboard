@@ -29,7 +29,6 @@ from src.i18n import t
 SOURCES = ("alerts", "events", "oil", "maintenance", "hourmeter")
 # A source whose classification is missing from the loaded cut cannot add points, even when it has records.
 SOURCE_LIMITATION = {"maintenance": "maintenance_classification"}
-OLD_SOURCE_DAYS = 14
 SCOPE = "emin-historical"
 UNIT_BANNER_ID = "emin-history-unit-banner"
 
@@ -222,6 +221,22 @@ def banded_gauge(value: Optional[float], scale_max: float, boundaries: Sequence[
                     className="eh-gauge", role="img", **{"aria-label": description})
 
 
+def neutral_scale_gauge(value: Optional[float], scale_max: float, boundaries: Sequence[float],
+                        tick_labels: Sequence[str], *, description: str) -> html.Div:
+    """The same 0-``scale_max`` scale and tick labels as :func:`banded_gauge`, in one neutral colour: for a value on
+    the same scale that is not itself a level (the weekly cumulative average). The marker sits at
+    min(value, scale_max) / scale_max."""
+    edges = [0, *boundaries, scale_max]
+    marker = (html.Div(className="eh-gauge__marker",
+                       style={"left": f"{min(max(value, 0), scale_max) / scale_max * 100:.2f}%"})
+              if value is not None else None)
+    ticks = html.Div([html.Span(label, style={"left": f"{position / scale_max * 100:.2f}%"})
+                      for label, position in zip(tick_labels, edges)],
+                     className="eh-gauge__ticks", **{"aria-hidden": "true"})
+    return html.Div([html.Div([marker], className="eh-gauge__track eh-gauge__track--plain"), ticks],
+                    className="eh-gauge", role="img", **{"aria-label": description})
+
+
 def plain_gauge(value: Optional[float], scale_max: float, *, description: str) -> html.Div:
     """A single neutral-blue bar for a number that is not a severity (tiered=False)."""
     width = min(max(value or 0, 0), scale_max) / scale_max * 100
@@ -261,47 +276,110 @@ def status_banner(unit: str, level: Optional[str], first_record: Optional[str], 
 
 
 # ── Fuentes de Datos pill and data notice ────────────────────────────────────────────────────────
-def data_source_rows(source_dates: Optional[dict], limitations: Sequence[str], cutoff: date) -> list[DataSource]:
-    """One row per source: available when it has a usable record in the cut; the last record is shown as
-    its date. A source whose classification is missing is unavailable even with records."""
-    rows = []
-    if source_dates is None:  # the package publishes no last-record date per source in this cut
+def freshness_of(report: Optional[dict]) -> Optional[dict]:
+    """``condition_model.source_freshness.sources`` as published (``{source: {last_record, age_days, old}}``), or
+    None when the delivery does not carry it. Nothing here computes an age or an "old" flag."""
+    model = (report or {}).get("condition_model") or {}
+    sources = (model.get("source_freshness") or {}).get("sources")
+    return sources if isinstance(sources, dict) else None
+
+
+def data_source_rows(freshness: Optional[dict], limitations: Sequence[str],
+                     source_dates: Optional[dict] = None) -> list[DataSource]:
+    """One row per source from the published freshness: last record, age in days and, when the producer says the
+    source is old, the "Antigua" chip. The flag is informative: it does not change the status or any score.
+
+    Available when the source has a last record; a source with no record (all three values null) reads "Sin
+    registro", and a source whose classification is missing is unavailable even with records. A delivery without
+    ``source_freshness`` falls back to the plain per-source dates (``source_dates``), with no age and no flag; one
+    with neither says the package does not publish it."""
+    if freshness is None and source_dates is None:
         return [DataSource(source, t(f"emin_view.source_{source}"), UNAVAILABLE, reason=t("emin_view.source_not_published"),
                            last_record=t("emin_view.not_available")) for source in SOURCES]
+    rows = []
     for source in SOURCES:
-        raw = source_dates.get(source)
-        day = date.fromisoformat(raw) if raw else None
+        entry = (freshness or {}).get(source) or {}
+        raw = entry.get("last_record") if freshness is not None else (source_dates or {}).get(source)
+        age, old = entry.get("age_days"), bool(entry.get("old"))
         limited = SOURCE_LIMITATION.get(source) in limitations
-        age = (cutoff - day).days if day else None
         if limited:
             status, reason = UNAVAILABLE, t("emin_view.source_limited")
-        elif day is None:
-            status, reason = UNAVAILABLE, t("emin_view.source_missing")
+        elif not raw:
+            status, reason = UNAVAILABLE, t("emin_view.source_no_record")
         else:
-            status = AVAILABLE
-            reason = t("emin_view.source_old", days=age) if age >= OLD_SOURCE_DAYS else None
+            status, reason = AVAILABLE, (t("emin_view.source_old", days=age) if old and age is not None else None)
         rows.append(DataSource(source, t(f"emin_view.source_{source}"), status, reason=reason,
                                days_since_update=age,
-                               last_record=day_label(raw) if raw else t("emin_view.source_no_record")))
+                               last_record=day_label(raw) if raw else t("emin_view.source_no_record"),
+                               flag=t("emin_view.source_old_flag") if old else None))
     return rows
 
 
+# Source names of the "Vigencia y cobertura" line and the coverage items of ``online.unconfigured``.
+VIGENCIA_ORDER = ("alerts", "maintenance", "events", "hourmeter", "oil")
+UNCONFIGURED_NAMES = {"alert_coverage": "cobertura de alertas", "corrective": "correctivas", "downtime": "detenciones"}
+
+
+def coverage_items(report: Optional[dict]) -> list[str]:
+    """The Spanish names of ``online.unconfigured`` (an unknown key is shown as published)."""
+    return [UNCONFIGURED_NAMES.get(key, str(key)) for key in ((report or {}).get("_online") or {}).get("unconfigured", [])]
+
+
+def vigencia_block(report: dict) -> Optional[html.Div]:
+    """"Vigencia y cobertura": each source with its last record, "· antigua" when the producer flags it, and the
+    coverage limits (``online.unconfigured``). Shown next to the level and the "Semana parcial" chip. The data
+    comes from the package; the dates are not recomputed."""
+    freshness = freshness_of(report)
+    items = coverage_items(report)
+    complete = (report.get("cutoff") or {}).get("complete")
+    parts = []
+    if freshness is not None:
+        entries = []
+        for source in VIGENCIA_ORDER:
+            entry = freshness.get(source) or {}
+            text = (t("emin_view.vigencia_item", source=t(f"emin_view.vigencia_{source}"), day=day_label(entry["last_record"]))
+                    if entry.get("last_record") else t("emin_view.vigencia_item_none", source=t(f"emin_view.vigencia_{source}")))
+            entries.append(html.Span([text, t("emin_view.vigencia_old") if entry.get("old") else None],
+                                     className="eh-vigencia__item" + (" eh-vigencia__item--old" if entry.get("old") else ""),
+                                     **{"data-source": source}))
+        parts.append(html.Div([html.Strong(t("emin_view.vigencia_label")), *entries], className="eh-vigencia__sources"))
+    if items:
+        parts.append(html.P(t("emin_view.coverage_limited", items=", ".join(items)), className="eh-vigencia__coverage"))
+    if complete is False:
+        parts.insert(0, partial_week_chip())
+    if not parts:
+        return None
+    return html.Div(parts, className="eh-vigencia", role="note",
+                    **{"aria-label": t("emin_view.vigencia_title")})
+
+
 def package_details(bundle, report: Optional[dict]) -> html.Dl:
-    """Run, contract, cut date and publication time of the delivery actually opened ("Fuentes de Datos")."""
+    """Run, contract, cut date, publication time, provenance version and history basis of the delivery actually
+    opened ("Fuentes de Datos")."""
     cutoff = (report or {}).get("cutoff") or {}
     cut = day_label(cutoff.get("cutoff")) if cutoff.get("cutoff") else t("emin_view.not_available")
     evidence = (bundle.manifest.get("online") or {}).get("evidence_as_of")
+    model = (report or {}).get("condition_model") or {}
+    provenance = model.get("provenance") or {}
+    version = model.get("provenance_version", provenance.get("provenance_version"))
+    basis = provenance.get("history_basis")
+    basis_text = (t("emin_view.history_basis_retrospective_occurrence_date")
+                  if basis == "retrospective_occurrence_date" else (basis or t("emin_view.not_available")))
     rows = [
         ("package_run", bundle.run), ("package_contract", bundle.contract or t("emin_view.not_available")),
         ("package_cutoff", cut), ("package_published", instant_label(bundle.published_at)),
         ("package_evidence", instant_label(evidence)),
+        ("package_provenance", str(version) if version is not None else t("emin_view.not_available")),
+        ("package_history_basis", basis_text),
     ]
     return html.Dl([html.Div([html.Dt(t(f"emin_view.{key}")), html.Dd(value)], className="eh-package__row")
                     for key, value in rows], className="eh-package")
 
 
-def sources_pill(source_dates: Optional[dict], limitations: Sequence[str], cutoff_iso: str, package=None):
-    return render_data_sources(data_source_rows(source_dates, limitations, date.fromisoformat(cutoff_iso)),
+def sources_pill(report: Optional[dict], source_dates: Optional[dict], limitations: Sequence[str], package=None):
+    """The "Fuentes de Datos" pill: the published source freshness of the delivery (``source_dates`` only when
+    the delivery carries no freshness)."""
+    return render_data_sources(data_source_rows(freshness_of(report), limitations, source_dates),
                                scope=SCOPE, footer=package)
 
 

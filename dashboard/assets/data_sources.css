@@ -204,6 +204,26 @@
     color: var(--red-text);
 }
 
+/* Optional second chip ("Antigua"): informative, never a status. */
+.ds-source__chips {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.ds-flag {
+    padding: 0.1rem 0.55rem;
+    border: 1px solid color-mix(in srgb, var(--amber-text) 35%, transparent);
+    border-radius: 999px;
+    background: var(--amber-light);
+    color: var(--amber-text);
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+}
+
 /* Header placement: the button sits to the right of the page title block. */
 .ds-header-slot {
     display: flex;

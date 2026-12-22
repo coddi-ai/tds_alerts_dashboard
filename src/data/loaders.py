@@ -8,9 +8,11 @@ Load data from different layers:
 """
 
 import pandas as pd
+import contextvars
 import json
 import os
 import warnings
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -557,10 +559,36 @@ def _enrich_emin_alerts(df: pd.DataFrame) -> pd.DataFrame:
 # returns into the normalized alerts frame.
 # ----------------------------------------
 
+# Set by `v1_alerts_only()`: the readers below ignore the V2 switch and read today's (V1) partitions. A context
+# variable, so it holds for the code inside the `with` block only, in that thread, and never leaks to a page.
+_FORCE_V1_ALERTS = contextvars.ContextVar("force_v1_alerts", default=False)
+
+
+@contextmanager
+def v1_alerts_only():
+    """Inside this block every alert reader of this module reads the V1 partitions, whatever ``config/alerts_v2.yaml``
+    says. The alert e-mails use it (``src/mailing/alerts_v1.py``): until the decision D-14 is taken they keep the
+    V1 data they were validated on (mailing Spec 1, change 4)."""
+    token = _FORCE_V1_ALERTS.set(True)
+    try:
+        yield
+    finally:
+        _FORCE_V1_ALERTS.reset(token)
+
+
+def alerts_v2_switch_on(client: str) -> bool:
+    """Would ``client`` read the V2 alerts outside a `v1_alerts_only()` block? (For the warning the e-mails log.)"""
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    return alerts_v2_config.active(client)
+
+
 def _alerts_v2_active(client: str) -> bool:
     """Does ``client`` read the V2 alerts? One question, answered by ``config/alerts_v2.yaml`` (the page
     is released and the client has an alert set). While it is not released every reader below keeps
-    reading today's partitions, byte for byte."""
+    reading today's partitions, byte for byte. Inside `v1_alerts_only()` the answer is always no."""
+    if _FORCE_V1_ALERTS.get():
+        return False
     from src.data.alerts_v2 import config as alerts_v2_config
 
     return alerts_v2_config.active(client)

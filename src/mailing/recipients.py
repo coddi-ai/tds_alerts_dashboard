@@ -15,6 +15,11 @@ uncheck it for a manual send. It is still selected by default and always in the 
 
 Scheduled recipients are identical in every environment. A client listed in
 `config.SCHEDULED_TECHNICAL_ONLY_CLIENTS` (Emin, while it is in test) gets only Técnico.
+
+Config store (mailing Spec 2, change 2; ``MAILING_CONFIG_SOURCE=store``): each mailing has its own list
+(``weekly_summary/{client}``, ``per_alert/{client}``, ``fleet_critical/{client}``, ``fleet_evolution/{client}``). The
+scheduled send goes to the list's ``enabled`` contacts; the manual send may pick any contact of the client's weekly list
+(Técnico contacts marked ``locked`` stay locked), and its default selection is the ``enabled`` contacts.
 """
 
 from dataclasses import asdict, dataclass
@@ -29,6 +34,16 @@ GROUP_LABELS = {
 }
 
 LOCKED_REASON = "Siempre incluido"
+
+SERVICE_WEEKLY = "weekly_summary"
+SERVICE_PER_ALERT = "per_alert"
+SERVICE_FLEET_CRITICAL = "fleet_critical"
+SERVICE_FLEET_EVOLUTION = "fleet_evolution"
+
+
+def fleet_list(kind: str) -> str:
+    """The recipient list of a fleet mail kind (``fleet_critical`` / ``fleet_evolution``, or ``critical`` / ``evolution``)."""
+    return SERVICE_FLEET_EVOLUTION if "evolution" in kind else SERVICE_FLEET_CRITICAL
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,18 @@ def _from_registry(entries: Iterable[dict], group: str, production: bool) -> Lis
     return result
 
 
+def _from_store(contact: dict) -> Recipient:
+    group = contact.get("group")
+    enabled = bool(contact.get("enabled"))
+    if group == config.GROUP_TECHNICAL:
+        locked = bool(contact.get("locked", not contact.get("optional", False)))
+        return Recipient(name=contact["name"], email=contact["email"], group=group, send_email=enabled,
+                         selected_by_default=enabled, locked=locked, disabled=locked,
+                         disabled_reason=LOCKED_REASON if locked else None)
+    return Recipient(name=contact["name"], email=contact["email"], group=group, send_email=enabled,
+                     selected_by_default=enabled)
+
+
 def list_recipients(client: str, production: Optional[bool] = None) -> List[Recipient]:
     """Every registry contact for the client, grouped Cliente / Técnico / Gerencia.
 
@@ -81,6 +108,11 @@ def list_recipients(client: str, production: Optional[bool] = None) -> List[Reci
     """
     production = config.is_production() if production is None else production
     client = config.normalize_client(client)
+    from . import config_store
+
+    stored = config_store.contacts(f"{SERVICE_WEEKLY}/{client}")
+    if stored is not None:
+        return [_from_store(contact) for contact in stored]
     result: List[Recipient] = []
     result += _from_registry(config.MAILING_RECIPIENTS.get(client, []), config.GROUP_CLIENT, production)
     result += _from_registry(config.CODDI_RECIPIENTS.get("technical", []), config.GROUP_TECHNICAL, production)
@@ -102,13 +134,18 @@ def allowed_emails(client: str, production: Optional[bool] = None) -> List[str]:
     return [r.email for r in list_recipients(client, production)]
 
 
-def scheduled_emails(client: str) -> List[str]:
+def scheduled_emails(client: str, service: str = SERVICE_WEEKLY) -> List[str]:
     """Emails of a scheduled send, identical in every environment: all Técnico plus the
     client and Gerencia contacts flagged `send_email`.
 
     A client in `config.SCHEDULED_TECHNICAL_ONLY_CLIENTS` (Emin, while it is in test) gets only
-    the Técnico contacts.
+    the Técnico contacts. With the config store, the ``enabled`` contacts of the list ``{service}/{client}``.
     """
+    from . import config_store
+
+    stored = config_store.enabled_emails(f"{service}/{config.normalize_client(client)}")
+    if stored is not None:
+        return dedupe(stored)
     technical_only = config.normalize_client(client) in config.SCHEDULED_TECHNICAL_ONLY_CLIENTS
     emails: List[str] = []
     for r in list_recipients(client):

@@ -129,8 +129,11 @@ HIGH_SEVERITY_SUPPORT_EMAIL = "tds@coddi.ai"
 
 
 def high_severity_enabled(client: Optional[str]) -> bool:
-    """Is the one-e-mail-per-high-severity-alert feature on for this client?"""
-    return normalize_client(client) in HIGH_SEVERITY_ALERT_CLIENTS
+    """Is the one-e-mail-per-high-severity-alert feature on for this client? (From the config store when
+    ``MAILING_CONFIG_SOURCE=store``; else the constant above.)"""
+    from . import config_store
+
+    return normalize_client(client) in config_store.per_alert_clients()
 
 
 # ---------------------------------------------------------------------------
@@ -143,8 +146,11 @@ def high_severity_enabled(client: Optional[str]) -> bool:
 FLEET_HISTORY_CLIENTS: frozenset = frozenset({"emin"})
 
 # Fixed in code on purpose, like MAILING_SCHEDULES (America/Santiago): a test in tests/test_fleet_history_mail.py guards
-# these exact values. "critical" = Problemas críticos (Monday), "evolution" = Evolución (Thursday).
+# these exact values. "critical" = Problemas críticos (Monday), "evolution" = Evolución (Thursday), "probe" = the Monday
+# availability probe (sends nothing: records whether the run whose cut is Sunday is published). The footer of each e-mail
+# prints its hour from here.
 FLEET_HISTORY_SCHEDULES: Dict[str, dict] = {
+    "probe": {"weekday": "monday", "time": "08:00"},
     "critical": {"weekday": "monday", "time": "16:30"},
     "evolution": {"weekday": "thursday", "time": "18:00"},
 }
@@ -154,8 +160,10 @@ FLEET_HISTORY_SUPPORT_EMAIL = "tds@coddi.ai"
 
 
 def fleet_history_enabled(client: Optional[str]) -> bool:
-    """Are the two fleet-history e-mails on for this client?"""
-    return normalize_client(client) in FLEET_HISTORY_CLIENTS
+    """Are the two fleet-history e-mails on for this client? (Config store when ``MAILING_CONFIG_SOURCE=store``.)"""
+    from . import config_store
+
+    return normalize_client(client) in config_store.fleet_clients()
 
 
 def fleet_history_button_url() -> Optional[str]:
@@ -214,13 +222,12 @@ _DOTENV_LOADED = False
 
 
 def get_env(name: str, default: Optional[str] = None) -> Optional[str]:
-    """Read a setting, tolerating stray whitespace and quotes around the value."""
+    """Read a setting, tolerating stray whitespace and quotes around the value (``src/utils/environment.py`` does the
+    reading; this module keeps its own ``.env`` flag so its callers and tests are unchanged)."""
     _load_dotenv_once()
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    value = raw.strip().strip('"').strip("'").strip()
-    return value if value else default
+    from src.utils.environment import read_env
+
+    return read_env(name, default)
 
 
 def env_flag(name: str, default: bool = False) -> bool:
@@ -255,7 +262,37 @@ def scheduler_disabled_reason() -> Optional[str]:
         return "the environment is not production"
     if not env_flag("MAILING_SCHEDULER_ENABLED", True):
         return "MAILING_SCHEDULER_ENABLED=false"
+    if scheduler_host() != process_role():
+        return f"the mail schedulers run in the {scheduler_host()} process (MAILING_SCHEDULER_HOST)"
     return None
+
+
+PROCESS_DASHBOARD, PROCESS_MAILING = "dashboard", "mailing"
+
+
+def process_role() -> str:
+    """Which process this is: ``dashboard`` (default) or ``mailing`` (the mailing container sets
+    ``MAILING_PROCESS_ROLE=mailing``). Mailing Spec 3, change 3."""
+    value = (get_env("MAILING_PROCESS_ROLE", PROCESS_DASHBOARD) or PROCESS_DASHBOARD).lower()
+    return PROCESS_MAILING if value == PROCESS_MAILING else PROCESS_DASHBOARD
+
+
+def scheduler_host() -> str:
+    """Where the mail schedulers run: ``dashboard`` (default, today) or ``mailing`` (after the cut-over).
+    ``MAILING_SCHEDULER_HOST``; set to the same value in both services. Back to ``dashboard`` is the rollback."""
+    value = (get_env("MAILING_SCHEDULER_HOST", PROCESS_DASHBOARD) or PROCESS_DASHBOARD).lower()
+    return PROCESS_MAILING if value == PROCESS_MAILING else PROCESS_DASHBOARD
+
+
+def dry_run_transport() -> bool:
+    """``MAILING_TRANSPORT=dry-run``: the transport invokes the Lambda in ``DryRun`` mode (permissions and parameters
+    are checked, nothing is sent) and reports the send as rejected, so nothing is ever recorded as sent."""
+    return (get_env("MAILING_TRANSPORT", "lambda") or "lambda").lower() == "dry-run"
+
+
+def frontend_url() -> Optional[str]:
+    """Public URL of the mailing management frontend (``MAILING_FRONTEND_URL``); ``/admin/mailing`` redirects to it."""
+    return get_env("MAILING_FRONTEND_URL")
 
 
 def scheduler_enabled() -> bool:
@@ -312,7 +349,7 @@ def get_scheduler_grace_minutes() -> int:
         return DEFAULT_SCHEDULER_GRACE_MINUTES
 
 
-CLIENT_DISPLAY_NAMES = {"emin": "Emin", "capstone": "Capstone"}
+CLIENT_DISPLAY_NAMES = {"emin": "EMIN", "capstone": "Capstone", "cda": "CDA"}  # Spec 1, change 1.3
 
 
 def client_display_name(client: Optional[str]) -> str:
@@ -327,4 +364,8 @@ def normalize_client(client: Optional[str]) -> str:
 
 
 def get_schedule(client: str) -> Optional[dict]:
-    return MAILING_SCHEDULES.get(normalize_client(client))
+    """The weekly schedule of a client, enabled or not (the period of a manual send needs it either way). From the
+    config store when ``MAILING_CONFIG_SOURCE=store``; else ``MAILING_SCHEDULES``."""
+    from . import config_store
+
+    return config_store.weekly_schedule(client, include_disabled=True)

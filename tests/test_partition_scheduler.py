@@ -393,6 +393,47 @@ def test_a_run_of_another_day_does_not_count():
     assert "did not run" in ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME)
 
 
+# --------------------------------------------------------------------------- Spec 1, change 2: the gate is per client
+
+
+def test_a_run_failed_by_another_client_does_not_block_a_complete_client():
+    clients = {"capstone": {"status": "complete", "s3": "ok"}, "emin": {"status": "incomplete", "s3": "skipped"}}
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(1, clients=clients))
+    assert ps.read(SLOT, WEDNESDAY)["status"] == ps.STATUS_FAILED  # the run as a whole still fails
+    assert ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME) is None
+    problem = ps.partition_run_problem("emin", WEDNESDAY, day_time(8, 31))
+    assert "emin was not complete" in problem and "2026" in problem and "08:00" in problem
+
+
+def test_an_exit_zero_run_with_another_client_incomplete_does_not_block_a_complete_client():
+    clients = {"capstone": {"status": "complete", "s3": "ok"}, "emin": {"status": "complete", "s3": "failed"}}
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(0, clients=clients))
+    assert ps.read(SLOT, WEDNESDAY)["status"] == ps.STATUS_FAILED
+    assert ps.partition_run_problem("capstone", WEDNESDAY, CAPSTONE_TIME) is None
+    assert "emin was not complete" in ps.partition_run_problem("emin", WEDNESDAY, day_time(8, 31))
+
+
+def test_a_failed_run_with_no_per_client_result_blocks_every_client():
+    assert ps.claim(SLOT, WEDNESDAY)
+    ps.finish(SLOT, WEDNESDAY, ps.STATUS_FAILED, detail="OSError")  # crashed before any result
+    for client in ("capstone", "emin"):
+        problem = ps.partition_run_problem(client, WEDNESDAY, CAPSTONE_TIME)
+        assert "no per-client result" in problem and client in problem and "08:00" in problem
+
+
+def test_a_running_run_blocks_every_client_and_names_it():
+    assert ps.claim(SLOT, WEDNESDAY)
+    for client in ("capstone", "emin"):
+        problem = ps.partition_run_problem(client, WEDNESDAY, CAPSTONE_TIME)
+        assert "not finished" in problem and client in problem and "08:00" in problem
+
+
+def test_a_failed_run_in_which_every_client_is_complete_still_blocks_every_client():
+    ps.run_job(SLOT, WEDNESDAY, runner=fake_runner(2))  # e.g. an S3 verification or telemetry error
+    for client in ("capstone", "emin"):
+        assert "every client is complete" in ps.partition_run_problem(client, WEDNESDAY, CAPSTONE_TIME)
+
+
 def test_a_send_time_before_the_first_run_has_no_run_to_wait_for():
     assert "no partitioner run is scheduled" in ps.partition_run_problem("capstone", WEDNESDAY, day_time(7, 0))
 
@@ -456,7 +497,7 @@ def test_the_email_goes_out_after_a_successful_run_and_is_the_regular_email(mail
 def test_emin_waits_for_the_1200_run_and_not_for_the_0800_one(mail):
     ps.run_job("partition_0800", WEDNESDAY, runner=fake_runner(0))  # capstone's run is not EMIN's
     assert run_scheduled("emin", WEDNESDAY) == "failed" and mail["sent"] == []
-    other_day = WEDNESDAY + timedelta(days=1)
+    other_day = WEDNESDAY + timedelta(days=7)  # next week: one claim per ISO week of the period (Spec 2, change 5)
     ps.run_job("partition_1200", other_day, runner=fake_runner(0))
     assert run_scheduled("emin", other_day) == "sent"
 

@@ -144,7 +144,7 @@ def register_emin_historical_callbacks(app):
         # Without the condition model the package publishes no last record per source.
         dates = row["source_dates"] if row else (model.get("source_dates") if model else None)
         limits = limitations_of(report)
-        return (sources_pill(dates, limits, report["cutoff"]["cutoff"], package=package_details(bundle, report)),
+        return (sources_pill(report, dates, limits, package=package_details(bundle, report)),
                 data_notice("unit" if tab == "unit" else "fleet", limits))
 
     @callback(

@@ -16,6 +16,14 @@ resource-based policy must allow the caller's role (cross-account).
 Never retried at the SDK level: an invoke that timed out may still have sent the email, and a
 retry would send it twice. Retries are the service layer's decision.
 
+Every attempt ends in one of three outcomes (mailing Spec 1, change 3):
+
+``accepted``  the Lambda confirmed the send: the mail is ``sent``.
+``rejected``  the Lambda (or the AWS API in front of it) answered with an error, the request could not leave this
+              machine, or there was nothing to send: the attempt ``failed`` and the caller's rules may retry it.
+``unknown``   the request left and the answer never came back (read timeout, connection closed): the mail may have
+              gone out. The caller records ``unknown`` and NEVER retries it automatically.
+
 Security: the function ARN is read from the environment per call and never logged or placed
 in an error. SDK exceptions can embed it, so they are reduced to a short generic reason here
 and never propagate.
@@ -25,9 +33,11 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional, Sequence
+from typing import Iterable, Iterator, Optional, Sequence
 
 import boto3
 from botocore.config import Config
@@ -48,10 +58,40 @@ LAMBDA_FIELD_NAME = "CDA-alert"
 GENERIC_FAILURE = "No se pudo contactar el servicio de correo."
 
 
+OUTCOME_ACCEPTED = "accepted"
+OUTCOME_REJECTED = "rejected"
+OUTCOME_UNKNOWN = "unknown"
+
+# Errors raised AFTER the request left this machine: the Lambda may have run and sent the mail.
+_UNKNOWN_ERRORS = ("ReadTimeoutError", "ConnectionClosedError")
+
+
 @dataclass(frozen=True)
 class DeliveryResult:
     ok: bool
     reason: Optional[str] = None  # short, safe-to-show reason when not ok
+    # accepted | rejected | unknown. Left out by callers that build a result themselves: derived from `ok`.
+    outcome: Optional[str] = None
+
+    def __post_init__(self):
+        if self.outcome is None:
+            object.__setattr__(self, "outcome", OUTCOME_ACCEPTED if self.ok else OUTCOME_REJECTED)
+        if self.outcome not in (OUTCOME_ACCEPTED, OUTCOME_REJECTED, OUTCOME_UNKNOWN):
+            raise ValueError(f"unknown delivery outcome {self.outcome!r}")
+        if self.ok != (self.outcome == OUTCOME_ACCEPTED):
+            raise ValueError("a delivery is ok exactly when its outcome is accepted")
+
+    @property
+    def unknown(self) -> bool:
+        """The request may have reached the mail service: never retry it automatically."""
+        return self.outcome == OUTCOME_UNKNOWN
+
+
+UNKNOWN_FAILURE = "El servicio de correo no respondió a tiempo; el correo pudo haber salido."
+
+
+def unknown_result(reason: str = UNKNOWN_FAILURE) -> DeliveryResult:
+    return DeliveryResult(False, reason, OUTCOME_UNKNOWN)
 
 
 def build_payload(subject: str, html: str, recipients: Sequence[str]) -> str:
@@ -111,6 +151,48 @@ def _lambda_confirms_success(response: dict) -> bool:
     return True
 
 
+DRY_RUN_REASON = "Modo de prueba: el correo no se envió (MAILING_TRANSPORT=dry-run)."
+
+# Rehearsal guard (src/mailing/rehearsal.py): while set, the transport refuses any message with a recipient outside the
+# set, whatever built the list. It is the LAST check before the Lambda, so no bug upstream can reach a client.
+_ALLOWED_RECIPIENTS: ContextVar[Optional[frozenset]] = ContextVar("mailing_allowed_recipients", default=None)
+RESTRICTED_REASON = "Ensayo: un destinatario no está en la lista permitida; el correo no se envió."
+
+
+@contextmanager
+def restricted_to(emails: Iterable[str]) -> Iterator[frozenset]:
+    """Inside this block, :func:`send_email` sends only when every recipient is in ``emails`` (case ignored)."""
+    allowed = frozenset(str(e).strip().lower() for e in emails if str(e).strip())
+    if not allowed:
+        raise ValueError("a restricted send needs at least one allowed recipient")
+    token = _ALLOWED_RECIPIENTS.set(allowed)
+    try:
+        yield allowed
+    finally:
+        _ALLOWED_RECIPIENTS.reset(token)
+
+
+def _outside_allowed(recipients: Sequence[str]) -> int:
+    allowed = _ALLOWED_RECIPIENTS.get()
+    if allowed is None:
+        return 0
+    return sum(1 for r in recipients if str(r).strip().lower() not in allowed)
+
+
+def _dry_run(function: str, event: dict, recipients: int) -> DeliveryResult:
+    """Cut-over check (Spec 3, change 3): the Lambda is invoked with ``InvocationType=DryRun`` (it verifies the
+    permission and the parameters, sends nothing). Always ``rejected``, so no record ever says ``sent``."""
+    try:
+        response = _client(_region_from_arn(function)).invoke(FunctionName=function, InvocationType="DryRun",
+                                                              Payload=json.dumps(event).encode("utf-8"))
+        reachable = response.get("StatusCode") == 204
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mailing: DRY RUN, the Lambda is NOT reachable (%s)", type(exc).__name__)
+        return DeliveryResult(False, DRY_RUN_REASON, OUTCOME_REJECTED)
+    logger.warning("mailing: DRY RUN, nothing sent (recipients=%d, lambda reachable=%s)", recipients, reachable)
+    return DeliveryResult(False, DRY_RUN_REASON, OUTCOME_REJECTED)
+
+
 def send_email(subject: str, html: str, recipients: Sequence[str]) -> DeliveryResult:
     """Send one message to all `recipients` through the Lambda. Never raises."""
     function = config.get_lambda_function_name()
@@ -119,8 +201,14 @@ def send_email(subject: str, html: str, recipients: Sequence[str]) -> DeliveryRe
         return DeliveryResult(False, "El servicio de correo no está configurado.")
     if not recipients:
         return DeliveryResult(False, "No hay destinatarios.")
+    outside = _outside_allowed(recipients)
+    if outside:
+        logger.error("mailing: send REFUSED by the rehearsal guard (%d recipient(s) outside the allowed list)", outside)
+        return DeliveryResult(False, RESTRICTED_REASON, OUTCOME_REJECTED)
 
     event = {"body": build_payload(subject, html, recipients)}
+    if config.dry_run_transport():
+        return _dry_run(function, event, len(recipients))
     try:
         response = _client(_region_from_arn(function)).invoke(
             FunctionName=function,
@@ -135,6 +223,11 @@ def send_email(subject: str, html: str, recipients: Sequence[str]) -> DeliveryRe
         return DeliveryResult(False, GENERIC_FAILURE)
     except BotoCoreError as exc:
         name = type(exc).__name__  # e.g. ReadTimeoutError, EndpointConnectionError, NoCredentialsError
+        if name in _UNKNOWN_ERRORS:
+            # The invoke left this machine and no answer came back: the Lambda may have sent the mail.
+            logger.error("mailing: Lambda invoke outcome UNKNOWN (%s): the mail may have been sent; never retried", name)
+            return unknown_result()
+        # ConnectTimeoutError, EndpointConnectionError, NoCredentialsError ...: the request never reached the Lambda.
         logger.warning("mailing: Lambda invoke failed (%s)", name)
         if "Timeout" in name:
             return DeliveryResult(False, "El servicio de correo no respondió a tiempo.")

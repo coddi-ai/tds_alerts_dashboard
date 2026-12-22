@@ -244,6 +244,77 @@ def select_emin_historical(
     raise failures[0]
 
 
+def read_week_pointer(week: str, data_root: str | Path | None = None) -> Optional[dict]:
+    """The ``latest.json`` of one ISO week as published, read from disk right now; ``None`` when the week has none or it
+    cannot be read. Nothing is validated here (``load_week_package`` does)."""
+    if not isinstance(week, str) or not _WEEK_PATTERN.fullmatch(week):
+        return None
+    path = dashboard_data_root(data_root) / "fleet_history" / "golden" / "emin" / week / "latest.json"
+    try:
+        pointer = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return pointer if isinstance(pointer, dict) else None
+
+
+def load_week_package(week: str, data_root: str | Path | None = None) -> EminHistoricalBundle:
+    """The delivery that ``<ISO week>/latest.json`` points to, read straight from disk and NOT cached: the e-mails use
+    it at send time, when a file can have been synced a minute ago. The pointer, its run and contract, the four files
+    of the run and the Beta block are checked as in :func:`select_emin_historical`.
+
+    Raises ``FileNotFoundError`` when the week has no pointer and :class:`InvalidHistoricalBundle` when the delivery is
+    not usable. ``bundle.beta_error`` is set (not raised) when only the Beta block is unusable."""
+    if not isinstance(week, str) or not _WEEK_PATTERN.fullmatch(week):
+        raise InvalidHistoricalBundle("La semana del paquete EMIN no es válida")
+    folder = dashboard_data_root(data_root) / "fleet_history" / "golden" / "emin" / week
+    pointer = read_week_pointer(week, data_root)
+    if pointer is None:
+        if not (folder / "latest.json").is_file():
+            raise FileNotFoundError(f"No hay un paquete histórico EMIN publicado para {week}")
+        raise InvalidHistoricalBundle("El puntero del paquete EMIN no se puede leer", file="latest.json")
+    if pointer.get("week_year_iso") != week:
+        raise InvalidHistoricalBundle("El puntero del paquete EMIN no corresponde a su semana", file="latest.json")
+    try:
+        instant = parse_instant(pointer.get("published_at"))
+    except ValueError:
+        instant = None
+    candidate = _Candidate(folder, week, pointer, instant, None)
+    run, files = _check_pointer(candidate)
+    signatures = []
+    for name in files:
+        path = folder / name
+        if not path.is_file():
+            raise InvalidHistoricalBundle("El paquete EMIN no tiene todos sus archivos", file=name,
+                                          contract=_text(pointer.get("contract")))
+        signatures.append(path.stat().st_mtime_ns)
+    return replace(_load_run.__wrapped__(str(folder), run, files, tuple(signatures)), pointer=pointer)
+
+
+@dataclass(frozen=True)
+class PublishedRun:
+    """One weekly delivery as its ``latest.json`` pointer declares it (nothing of the package has been read)."""
+
+    week: str
+    run: str
+    published_at: datetime
+
+
+def list_published_runs(data_root: str | Path | None = None) -> list[PublishedRun]:
+    """The weekly deliveries below ``data/fleet_history/golden/emin`` whose pointer names a run and a publication
+    instant, OLDEST published first. Used to replay the past: "the newest delivery published at or before ``T``" is
+    the last entry with ``published_at <= T``; open it with ``select_emin_historical(data_root, run)``. A folder whose
+    pointer cannot be read is left out here (``select_emin_historical`` is what reports and skips broken ones)."""
+    root = dashboard_data_root(data_root)
+    published = (root / "fleet_history" / "golden" / "emin").resolve()
+    try:
+        candidates = _read_candidates(published)
+    except FileNotFoundError:
+        raise FileNotFoundError("No se encontró un paquete histórico EMIN sincronizado") from None
+    runs = [PublishedRun(item.week, str((item.pointer or {}).get("run")), item.published) for item in candidates
+            if item.pointer and item.published is not None and isinstance((item.pointer or {}).get("run"), str)]
+    return sorted(runs, key=lambda run: (run.published_at, run.week))
+
+
 def load_emin_historical_bundle(
     data_root: str | Path | None = None,
     run_name: str | None = None,
@@ -354,6 +425,10 @@ def _load_run(run_path: str, run_name: str, files: tuple[str, ...], signatures: 
                 selected["trend"] = resolve(daily, trend_ids, unit, "trend_ids")
     if beta_error is None:
         dashboard["beta_report"]["_run"] = run_name
+        # What the manifest says about the online inputs, for the "Vigencia y cobertura" element (read as published).
+        online = manifest.get("online") if isinstance(manifest.get("online"), dict) else {}
+        dashboard["beta_report"]["_online"] = {"unconfigured": list(online.get("unconfigured") or []),
+                                               "evidence_as_of": online.get("evidence_as_of")}
 
     return EminHistoricalBundle(
         run=run_name,
@@ -383,6 +458,7 @@ def _check_beta(dashboard: dict, manifest: dict, run_name: str) -> Optional[str]
     try:
         if condition_model is not None:
             _validate_condition_model(condition_model, manifest.get("condition_model"), report)
+            _check_provenance_version(condition_model, run_name)
         elif manifest.get("condition_model") is not None:
             raise InvalidHistoricalBundle("El manifiesto declara un modelo de condición que no está en las vistas")
     except InvalidHistoricalBundle as exc:
@@ -491,6 +567,27 @@ def _validate_beta_report(report, metadata):
 _OPTIONAL_PROVENANCE_DIGESTS = frozenset({"source_columns_sha256", "base_package_manifest_sha256"})
 
 
+PROVENANCE_VERSION = 2
+
+
+def _check_provenance_version(model: dict, run_name: str) -> None:
+    """``provenance_version`` is 2 in the current delivery. Absent (an older run) is accepted; any other value loads
+    the model as it is and logs a warning."""
+    version = model.get("provenance_version", (model.get("provenance") or {}).get("provenance_version"))
+    if version is not None and version != PROVENANCE_VERSION:
+        logger.warning("EMIN condition model provenance_version=%r, expected %d: loaded as is; run=%s",
+                       version, PROVENANCE_VERSION, run_name)
+
+
+class _ProvenanceMismatch(InvalidHistoricalBundle):
+    """A required provenance field disagrees with the manifest or the package cut; the message says which one."""
+
+    def __init__(self, field: str, expected, found):
+        super().__init__(f"El modelo de condición EMIN no coincide con su contrato: provenance.{field} "
+                         f"esperado {expected!r}, encontrado {found!r}")
+        self.field = field
+
+
 def _validate_condition_model(model, manifest_model, report):
     error = "El modelo de condición EMIN no coincide con su contrato"
     try:
@@ -503,15 +600,19 @@ def _validate_condition_model(model, manifest_model, report):
                 or not isinstance(manifest_model, dict)):
             raise ValueError
         provenance = model["provenance"]
-        # run_id / sha256 / manifest_sha256 / cutoff must agree with the manifest. The base-package fields
-        # (base_package_run, base_package_manifest_sha256, base_package_files_sha256), source_columns_sha256 and
-        # preview were published by earlier runs and are not in the current one: when present they are checked,
-        # when absent they are not required.
+        # Required: run_id / sha256 / manifest_sha256 must agree with the alert-input entry of the manifest and the
+        # cutoff with the package cut. The log names the field, the expected value and the one found. Optional (checked
+        # only when present, never a reason to drop the model): the base_package_* fields (a materialised base package
+        # that the direct capture does not produce), preview, source_columns_sha256, provenance_version,
+        # detail_version, history_basis, manifest_version.
         for field in ("run_id", "sha256", "manifest_sha256", "cutoff"):
             if provenance.get(field) != manifest_model.get(field):
-                raise ValueError
-        if provenance.get("base_package_run") != manifest_model.get("base_package_run"):
-            raise ValueError
+                raise _ProvenanceMismatch(field, manifest_model.get(field), provenance.get(field))
+        if provenance.get("cutoff") != report["cutoff"]["cutoff"]:
+            raise _ProvenanceMismatch("cutoff", report["cutoff"]["cutoff"], provenance.get("cutoff"))
+        if "base_package_run" in provenance and provenance["base_package_run"] != manifest_model.get("base_package_run"):
+            raise _ProvenanceMismatch("base_package_run", manifest_model.get("base_package_run"),
+                                      provenance["base_package_run"])
         for field in ("sha256", "manifest_sha256", "source_columns_sha256", "base_package_manifest_sha256"):
             digest = provenance.get(field)
             if digest is None and field in _OPTIONAL_PROVENANCE_DIGESTS:
@@ -570,5 +671,7 @@ def _validate_condition_model(model, manifest_model, report):
                     or any(type(value) is not int or value < 0
                            for value in classification["alerts_by_domain_group"].values())):
                 raise ValueError
+    except _ProvenanceMismatch:
+        raise  # names the field, the expected value and the one found
     except (KeyError, ValueError, TypeError, OverflowError):
         raise InvalidHistoricalBundle(error) from None

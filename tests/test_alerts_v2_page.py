@@ -2,13 +2,14 @@
 
 Vista General: totals reconcile across the KPIs, the treemap, the weekly bars and the unit bars; the filters work.
 Vista Detallada: header, technique badges, analysis boxes, both evidence sections, sub-tabs, "No disponible".
-Consumers: Resumen > Unidad, Hot Sheet, Menace Control, the e-mail, fleet status and Campbell AI read V2 for the
-released clients. With the switch off nothing changes.
+Consumers: Resumen > Unidad, Hot Sheet, Menace Control, fleet status and Campbell AI read V2 for the released
+clients; the alert e-mail keeps reading V1 (mailing Spec 1, change 4). With the switch off nothing changes.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -391,8 +392,9 @@ def test_oil_triggered_alert_with_corroboration_puts_the_corroborating_signal_fi
 
 def test_a_client_without_minute_data_has_an_empty_trend_and_event_counts(world):
     shown = detail("emin", "al_emin_evt")
-    assert "Este cliente no tiene datos de telemetría por minuto, por eso no hay tendencia que mostrar." in shown
-    assert "Línea de tiempo de eventos" not in shown and "Momento de la alerta | Largo plazo" not in shown
+    assert "Este cliente no tiene datos de telemetría por minuto: en lugar de la tendencia se muestran los eventos de la unidad." in shown
+    # Spec 4 (B-4): without minute data the "Tendencia" is the unit's event timeline, not an empty box.
+    assert "Línea de tiempo de eventos" in shown and "Momento de la alerta | Largo plazo" not in shown
     assert "Análisis de criticidad · por día" in shown and "Eventos del equipo por día y severidad, últimos 30 días" in shown
     from dashboard.components import alerts_v2_evidence as evw
 
@@ -450,13 +452,16 @@ def test_fleet_status_reads_the_v2_alerts(world):
     assert set(fleet_status._alerts_source_units("cda").values()) == {"T_18", "T_20"}
 
 
-def test_the_alert_e_mail_reads_the_v2_alerts(world):
+def test_the_alert_e_mail_keeps_reading_v1_while_v2_is_on(world, caplog):
+    """Mailing Spec 1, change 4: the mails read V1 until decision D-14. This world has V2 alerts only, so the mail
+    finds no V1 partitions and stops as "data unavailable" instead of mailing the V2 alerts."""
     from src.mailing import alert_summary
+    from src.mailing.alerts_v1 import V2_WARNING
+    from src.mailing.errors import MailingError
 
-    records = alert_summary.load_period_records("cda", pd.Timestamp("2026-11-01").date(), pd.Timestamp("2026-11-30").date())
-    assert sorted(record.unit for record in records) == ["T_18", "T_18", "T_18", "T_20", "T_20", "T_20"]
-    systems = {record.system for record in records}
-    assert "Tren de fuerza" in systems and "Motor" in systems
+    with caplog.at_level(logging.WARNING), pytest.raises(MailingError):
+        alert_summary.load_period_records("cda", pd.Timestamp("2026-11-01").date(), pd.Timestamp("2026-11-30").date())
+    assert any(V2_WARNING in record.getMessage() for record in caplog.records)
 
 
 def test_campbell_ai_reads_the_v2_alerts(world):

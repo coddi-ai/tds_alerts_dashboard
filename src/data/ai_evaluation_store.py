@@ -118,7 +118,7 @@ def iso(moment: datetime) -> str:
 
 def storage_mode() -> str:
     """``"s3"`` when saves go to S3 first, ``"local"`` when this machine writes to its own disk only."""
-    from src.mailing import config as env_config
+    from src.utils import environment as env_config
 
     flag = env_config.get_env("AI_EVALUATION_SYNC_S3")
     if flag is not None:
@@ -139,7 +139,7 @@ class S3Target:
 
 def s3_target() -> S3Target:
     """Bucket and prefix of the evaluations; raises ``StoreError("s3")`` when no bucket is configured."""
-    from src.mailing import config as env_config
+    from src.utils import environment as env_config
 
     bucket = env_config.get_env("AI_EVALUATION_S3_BUCKET") or env_config.get_env("BUCKET_NAME")
     if not bucket:

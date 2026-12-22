@@ -77,6 +77,9 @@ import dashboard.callbacks.hot_sheet_callbacks
 # Import Conexión ERP callbacks (uses @callback decorator, auto-registered on import)
 import dashboard.callbacks.integration_avisos_callbacks
 
+# Import Seguimiento de alertas callbacks (uses @callback decorator, auto-registered on import)
+import dashboard.callbacks.alert_followup_callbacks
+
 # Import Evaluación IA callbacks (uses @callback decorator, auto-registered on import)
 import dashboard.callbacks.ai_evaluation_callbacks
 
@@ -190,6 +193,7 @@ import dashboard.pages.overview_general
 import dashboard.pages.overview_emin_historical
 import dashboard.pages.overview_unit_summary
 import dashboard.pages.monitoring_alerts
+import dashboard.pages.monitoring_alert_followup
 import dashboard.pages.monitoring_telemetry
 import dashboard.pages.monitoring_oil
 import dashboard.pages.monitoring_mantenciones

@@ -42,7 +42,9 @@ class DataSource:
     `days_since_update` is shown as "Última actualización" and never changes the status;
     ``None`` (not known) shows "—".
     `last_record` is the date of the source's last record, already formatted; when set it is shown
-    on its own line ("Último registro: ...") for pages that publish record dates."""
+    on its own line ("Último registro: ...") for pages that publish record dates.
+    `flag` is an extra word shown as a second chip next to the status (e.g. "Antigua"); it never changes the
+    status or the count."""
 
     key: str
     label: str
@@ -51,6 +53,7 @@ class DataSource:
     detail: Optional[str] = None
     days_since_update: Optional[int] = None
     last_record: Optional[str] = None
+    flag: Optional[str] = None
 
 
 def _status_of(source: DataSource) -> str:
@@ -90,7 +93,10 @@ def _entry(source: DataSource) -> html.Li:
     return html.Li(
         [
             html.Div(
-                [html.Span(source.label, className="ds-source__name"), _chip(status)],
+                [html.Span(source.label, className="ds-source__name"),
+                 html.Span([_chip(status),
+                            html.Span(source.flag, className="ds-flag") if source.flag else None],
+                           className="ds-source__chips")],
                 className="ds-source__head",
             ),
             html.Div(

@@ -33,6 +33,9 @@ class AlertRecord:
     is_multi: bool            # Multitécnica
     diagnosis: str
     system_key: str = ""      # the stored `sistema` value; the colour of a system comes from it
+    alert_id: str = ""        # FusionID / alert_id: lets the follow-up log say which alerts an e-mail carried
+    severity: str = ""        # the published `severity` (EMIN only: high / medium / low); "" when the client has none
+    event: str = ""           # the trigger as the Alertas page shows it (`signal_display`); "" when there is none
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,15 @@ def unit_counts(records: Sequence[AlertRecord]) -> Dict[str, int]:
     for record in records:
         counts[record.unit] += 1
     return dict(counts)
+
+
+def unit_systems(records: Sequence[AlertRecord], unit: str) -> List[str]:
+    """The systems of one unit's alerts, most alerts first (ties alphabetical); "" stands for an alert without a system."""
+    counts: Dict[str, int] = defaultdict(int)
+    for record in records:
+        if record.unit == unit:
+            counts[record.system] += 1
+    return sorted(counts, key=lambda name: (-counts[name], name.casefold()))
 
 
 def ranked_units(records: Sequence[AlertRecord]) -> List[Tuple[str, int]]:

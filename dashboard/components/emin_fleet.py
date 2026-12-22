@@ -20,7 +20,7 @@ from dash import dcc, html
 from dashboard.components.emin_refs import resolve_record
 from dashboard.components.emin_ui import (
     band_text, card, day_label, disclosure, empty_note, expander, kpi_tile, level_bands, level_chip, level_label, long_day,
-    meta_note, number, plural, proportion_bar, unit_link,
+    meta_note, number, plural, proportion_bar, unit_link, vigencia_block,
 )
 from shared.risk_thresholds import GREEN, RED, YELLOW, count_zones, from_condition_model
 from shared.severity import CONDITION_LEVELS, classify_condition_level, condition_level_tone
@@ -193,11 +193,15 @@ def _band_legend(model: dict) -> html.Div:
 
 def _how_it_works(model: dict) -> html.Details:
     classified = model.get("classification", {})
+    provenance = model.get("provenance") or {}
     return disclosure(t("emin_view.how_title"), html.Div([
         html.Div([
             html.H4(t("emin_view.how_points_title")),
             html.P(t("emin_view.how_points_1")), html.P(t("emin_view.how_points_2")),
             html.P(t("emin_view.how_points_3")),
+            html.P(t("emin_view.how_stale_alerts")),
+            (html.P(t("emin_view.how_retrospective"))
+             if provenance.get("history_basis") == "retrospective_occurrence_date" else None),
             html.P(t("emin_view.how_counts", scored=classified.get("alerts_scored", "—"),
                      unscored=classified.get("alerts_not_scored", "—"),
                      other=classified.get("other_source_signals", "—")), className="eh-note"),
@@ -205,6 +209,7 @@ def _how_it_works(model: dict) -> html.Details:
         html.Div([
             html.H4(t("emin_view.how_average_title")),
             html.P(t("emin_view.how_average_1")), html.P(t("emin_view.how_average_2")),
+            html.P(t("emin_view.how_average_daily"), className="eh-note"),
         ]),
     ], className="eh-two-columns"), class_name="eh-how")
 
@@ -290,11 +295,13 @@ def fleet_summary(report: dict):
     if not model:
         # Levels, the weekly findings and the level legend come from the model; what the package publishes
         # without it (weekly change, review order, scoring coverage, methodology) is still shown.
-        return card([model_unavailable(), _movement_tiles(report), _coverage_line(report), weekly_review(report),
+        return card([model_unavailable(), vigencia_block(report), _movement_tiles(report), _coverage_line(report),
+                     weekly_review(report),
                      methodology_block(report)], **common)
     rows = model["rows"]
     by_unit = {row["unit"]: row for row in rows}
     return card([
+        vigencia_block(report),
         _weekly_status(model, rows, by_unit),
         _level_tiles(model, rows),
         _band_legend(model),
@@ -433,7 +440,8 @@ def position_figure(model: dict, rows: list[dict], counts: dict) -> go.Figure:
             marker_symbol=["diamond" if row.get("x_week") else "circle" for row in selected],
             hovertemplate=("<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
                            + t("emin_view.hover_points_derived" if derived else "emin_view.hover_points") + ": %{x:.1f}<br>"
-                           + t("emin_view.hover_average") + ": %{y:.1f}<extra></extra>")))
+                           + t("emin_view.hover_average_derived" if derived else "emin_view.hover_average")
+                           + ": %{y:.1f}<extra></extra>")))
         labels += [{"unit": row["unit"], "x": row["current"]["points"], "y": row["previous_average"],
                     "level": level, "color": "#0f172a",
                     "top": isinstance(row.get("rank"), int) and row["rank"] <= TOP_RANKS} for row in selected]
@@ -445,7 +453,8 @@ def position_figure(model: dict, rows: list[dict], counts: dict) -> go.Figure:
                          hoverlabel={"bgcolor": "white", "font": {"color": "#1f2937"}})
     figure.update_xaxes(range=[0, x_limit], title={"text": t("emin_view.axis_x_derived" if derived else "emin_view.axis_x"), "font": {"size": 12}},
                         nticks=7, automargin=True, fixedrange=True, gridcolor="rgba(255,255,255,.85)")
-    figure.update_yaxes(range=[0, y_limit], title={"text": t("emin_view.axis_y"), "font": {"size": 12}},
+    figure.update_yaxes(range=[0, y_limit],
+                        title={"text": t("emin_view.axis_y_derived" if derived else "emin_view.axis_y"), "font": {"size": 12}},
                         nticks=5, automargin=True, fixedrange=True, gridcolor="rgba(255,255,255,.85)")
     return figure
 
@@ -570,9 +579,15 @@ def _expand_labels(level, count: int) -> tuple[str, str]:
     return plural(count, f"emin_view.{prefix}_one", f"emin_view.{prefix}_many", phrase=phrase), t("emin_view.collapse_rows")
 
 
+# Columns whose header carries the scale of the number below it (a tooltip says how it is built).
+_COLUMN_HINTS = {"rank": "emin_view.col_rank_hint", "average": "emin_view.col_average_hint"}
+
+
 def _ranking_head() -> html.Thead:
-    return html.Thead(html.Tr([html.Th(t(f"emin_view.col_{name}"), scope="col") for name in (
-        "rank", "unit", "level", "points", "change", "main", "average", "rate")]))
+    return html.Thead(html.Tr([
+        html.Th(t(f"emin_view.col_{name}"), scope="col",
+                title=t(_COLUMN_HINTS[name]) if name in _COLUMN_HINTS else None)
+        for name in ("rank", "unit", "level", "points", "change", "main", "average", "rate")]))
 
 
 def _groups_tooltip(row: dict) -> str:
@@ -613,7 +628,7 @@ def _published_ranking(report: dict, eligible: set[str]):
                   key=lambda row: (row.get("rank") is None, row.get("rank") or 0))
     if not rows:
         return dbc.Alert(t("emin_beta.empty_filter"), color="light", class_name="mb-0")
-    columns = ("rank", "unit", "average", "priority", "obs_weeks", "obs_days", "domains", "change")
+    columns = ("rank", "unit", "average_daily", "priority", "obs_weeks", "obs_days", "domains", "change")
     body = [html.Tr([
         html.Td(f"#{row['rank']}" if row.get("rank") is not None else t("emin_view.not_available")),
         html.Th([unit_link(row["unit"]),
@@ -630,7 +645,9 @@ def _published_ranking(report: dict, eligible: set[str]):
     return html.Div([
         model_unavailable(),
         html.Div(html.Table([
-            html.Thead(html.Tr([html.Th(t(f"emin_view.col_{name}"), scope="col") for name in columns])),
+            html.Thead(html.Tr([html.Th(t(f"emin_view.col_{name}"), scope="col",
+                                        title=t("emin_view.col_average_daily_hint") if name == "average_daily" else None)
+                                for name in columns])),
             html.Tbody(body),
         ], className="eh-table"), className="eh-table-wrap", role="region", tabIndex=0,
             **{"aria-label": t("emin_beta.fleet_table")}),

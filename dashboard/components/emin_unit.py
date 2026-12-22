@@ -25,8 +25,8 @@ from dashboard.components.emin_fleet import is_new_or_worse, model_unavailable, 
 from dashboard.components.emin_refs import resolve_record, resolve_records
 from dashboard.components.emin_ui import (
     UNIT_BANNER_ID, banded_gauge, card, day_label, disclosure, empty_note, expander, kpi_tile, level_bands,
-    level_chip, level_label, long_day, meta_note, number, plain_gauge, previous_week, status_banner, week_monday,
-    week_range,
+    level_chip, level_label, long_day, meta_note, neutral_scale_gauge, number, plain_gauge, previous_week,
+    status_banner, vigencia_block, week_monday, week_range,
 )
 from shared.risk_thresholds import from_condition_model
 from shared.severity import NEUTRAL_TIER, SEVERITY_TIERS
@@ -172,10 +172,11 @@ def _condition_tiles(report: dict, view: dict, row: dict) -> html.Div:
                                                   scale=POINTS_GAUGE_MAX, level=level_label(level))),
                  caption=t("emin_view.tile_points_caption", threshold=from_condition_model(model).red_min)),
         kpi_tile(t("emin_view.tile_average"), number(average),
-                 gauge=plain_gauge(average, AVERAGE_GAUGE_MAX,
-                                   description=t("emin_view.gauge_average", value=number(average),
-                                                 scale=AVERAGE_GAUGE_MAX)),
-                 caption=t("emin_view.tile_average_caption", scale=AVERAGE_GAUGE_MAX)),
+                 gauge=neutral_scale_gauge(average, POINTS_GAUGE_MAX, gauge_edges,
+                                           ["0", str(gauge_edges[0]), str(gauge_edges[1]), f"{POINTS_GAUGE_MAX}+"],
+                                           description=t("emin_view.gauge_average", value=number(average),
+                                                         scale=POINTS_GAUGE_MAX)),
+                 caption=t("emin_view.tile_average_caption", scale=POINTS_GAUGE_MAX)),
         kpi_tile(t("emin_view.tile_change"), html.Span([html.Span(className="eh-dot eh-dot--large", style={
             "background": "#64748b"}), movement_text(movement)], className="eh-kpi__phrase"),
                  chip=_change_chip(movement),
@@ -218,9 +219,10 @@ def _highlight_rows(report: dict, view: dict, row: Optional[dict], beta: Optiona
         items.append(html.Li(ungrouped.children, className="eh-highlight eh-highlight--ungrouped"))
     unit = beta["unit"] if beta else None
     current = (row or {}).get("current") or {}
+    # The total is the sum of the contributions above: the unit's Promedio histórico diario (daily scale), no level.
     open_sum = (html.Div([html.Span(t("emin_view.open_sum")), html.Span(t("emin_view.open_sum_value",
-                          points=number(current.get("points")), level=level_label(row_level(row, model))))],
-                         className="eh-highlight__sum") if row is not None else None)
+                          points=number(beta.get("points"))))], className="eh-highlight__sum")
+                if beta is not None and beta.get("points") is not None else None)
     return html.Div([
         html.Ul(items, className="eh-highlights") if items else empty_note(t("emin_view.no_recurring")),
         (html.P(t("emin_view.points_group_note"), className="eh-note") if has_group_points(view)
@@ -250,11 +252,11 @@ def _published_tiles(report: dict, view: dict, row: dict) -> html.Div:
     top = drivers[0] if drivers else None
     average = row.get("points")
     return html.Div([
-        kpi_tile(t("emin_view.tile_average"), number(average),
+        kpi_tile(t("emin_view.tile_average_daily"), number(average),
                  gauge=plain_gauge(average, AVERAGE_GAUGE_MAX,
-                                   description=t("emin_view.gauge_average", value=number(average),
+                                   description=t("emin_view.gauge_average_daily", value=number(average),
                                                  scale=AVERAGE_GAUGE_MAX)),
-                 caption=t("emin_view.tile_average_caption", scale=AVERAGE_GAUGE_MAX)),
+                 caption=t("emin_view.tile_average_daily_caption", scale=AVERAGE_GAUGE_MAX)),
         kpi_tile(t("emin_view.tile_change"), html.Span([html.Span(className="eh-dot eh-dot--large", style={
             "background": "#64748b"}), movement_text(status)], className="eh-kpi__phrase"),
                  chip=_change_chip(status),
@@ -320,7 +322,7 @@ def unit_summary(report: dict, unit: str):
         # not depend on the model and stays.
         beta = _beta_row(report, unit)
         return html.Div([
-            card([model_unavailable(), _published_tiles(report, view, beta) if beta else None],
+            card([model_unavailable(), vigencia_block(report), _published_tiles(report, view, beta) if beta else None],
                  title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
                  subtitle=t("emin_view.unit_summary_subtitle", unit=unit), card_id="emin-unit-summary"),
             card(_highlight_rows(report, view, None, beta), title=t("emin_view.highlights_title"),
@@ -328,7 +330,8 @@ def unit_summary(report: dict, unit: str):
                  card_id="emin-unit-highlights"),
         ], className="eh-pair")
     return html.Div([
-        card(_condition_tiles(report, view, row), title=t("emin_view.summary_title"), icon="fas fa-tachometer-alt",
+        card([vigencia_block(report), _condition_tiles(report, view, row)], title=t("emin_view.summary_title"),
+             icon="fas fa-tachometer-alt",
              subtitle=t("emin_view.unit_summary_subtitle", unit=unit),
              aside=meta_note(t("emin_view.last_evidence"), long_day(_last_evidence(row, report))),
              card_id="emin-unit-summary"),
@@ -420,7 +423,6 @@ def _ghost_bars() -> html.Div:
                for parts in GHOST_BAR_PARTS]
     return html.Div([
         html.Span(t("emin_view.ghost_bars_axis"), className="eh-ghost__axis"),
-        html.Div(className="eh-ghost__threshold"),
         html.Div(columns, className="eh-ghost__bars"),
     ], className="eh-ghost eh-ghost--bars")
 

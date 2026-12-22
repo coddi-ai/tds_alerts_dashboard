@@ -19,7 +19,9 @@ from typing import List, Optional
 import jinja2
 import pandas as pd
 
-from src.i18n import forced_language
+from markupsafe import Markup, escape
+
+from src.i18n import forced_language, t
 from src.utils.date_utils import to_utc_naive
 from src.utils.logger import get_logger
 
@@ -57,7 +59,7 @@ def system_colors(names: List[str], stored: Optional[dict] = None) -> dict:
     stored `sistema` value, as `AlertRecord.system_key` carries it), ignoring case and accents. A
     label without a stored value is looked up as written, which covers the Spanish labels this
     e-mail always uses. A system the table does not list is light grey, as on the page."""
-    from dashboard.components.alerts_charts import system_color
+    from src.alerts_display.systems import system_color
 
     stored = stored or {}
     # An alert without a system is drawn under the "—" row: light grey, nothing to log.
@@ -127,12 +129,12 @@ def load_period_data(client: str, start: date, end: date) -> PeriodLoad:
     source that was never built) raises `MailingError(code="data_unavailable")`, so no e-mail is built.
     """
     # Imported here: the dashboard components are heavy and only the builder needs them.
-    from dashboard.components.alerts_report import filter_prepared_rows, prepare_alert_rows
-    from src.data.loaders import client_has_alert_partitions, load_alerts_for_scope
+    from src.alerts_display.rows import filter_prepared_rows, prepare_alert_rows
+    from .alerts_v1 import client_has_alert_partitions, load_alerts_for_scope  # V1 always (Spec 1, change 4)
 
     try:
         with forced_language("es"):
-            alerts = load_alerts_for_scope(client, start_date=start, end_date=end)
+            alerts = load_alerts_for_scope(client, purpose="weekly summary", start_date=start, end_date=end)
             loaded = 0 if alerts is None else len(alerts)
             if alerts is None or alerts.empty:
                 # An empty frame is also what a client without partitions returns: tell them apart.
@@ -168,6 +170,9 @@ def load_period_data(client: str, start: date, end: date) -> PeriodLoad:
             is_multi=str(row.get("Trigger_type", "")).strip() == "Mixto",
             diagnosis=_text(row.get("diagnosis_display")),
             system_key=_text(row.get("sistema")),
+            alert_id=_text(row.get("FusionID")) or _text(row.get("alert_id")),
+            severity=_text(row.get("severity")).lower(),
+            event=_event_text(row.get("signal_display"), row.get("Trigger_Var")),
         ))
     return PeriodLoad(records, loaded, in_window)
 
@@ -175,6 +180,14 @@ def load_period_data(client: str, start: date, end: date) -> PeriodLoad:
 def load_period_records(client: str, start: date, end: date) -> List[stats.AlertRecord]:
     """The records of `load_period_data` (see it for what raises)."""
     return load_period_data(client, start, end).records
+
+
+def _event_text(label, raw) -> str:
+    """The event as the Alertas page writes it (``signal_display``), or "" when the alert has no trigger variable (the page's
+    own "no signal" text is not an event, so it is not shown as one)."""
+    if not _text(raw) or _text(raw) in {"[]", "nan"}:
+        return ""
+    return _text(label)
 
 
 def _text(value) -> str:
@@ -215,34 +228,6 @@ def client_display_name(client: str) -> str:
     return config.client_display_name(client)
 
 
-def _period_texts(period: periods.Period, frequency: str, schedule: dict):
-    start, end = periods.format_date(period.start), periods.format_date(period.end)
-    if period.days == 1:
-        subtitle_period, footer_period = f"Período {start}", f"el {start}"
-    else:
-        subtitle_period, footer_period = f"Período {start} – {end}", f"entre el {start} y el {end}"
-    if frequency == periods.WEEKLY:
-        day = periods.WEEKDAY_ES[schedule["weekday"].lower()]
-        cadence = f"cada {day}"
-    else:
-        cadence = "todos los días"
-    when = periods.parse_time(schedule["time"]).strftime("%H:%M")
-    footer = (
-        f"Este resumen se genera automáticamente {cadence} a las {when} (hora de Chile) "
-        f"y cubre las alertas registradas {footer_period}."
-    )
-    return subtitle_period, footer
-
-
-def _period_caption(period: periods.Period, frequency: str) -> str:
-    """The small caption under the total: matches the period, whatever its length."""
-    if period.days == 1:
-        return "último día" if frequency == periods.DAILY else "1 día"
-    if period.days == 7 and period.start.weekday() == 0:
-        return "lunes a domingo"
-    return f"{period.days} días"
-
-
 # One-time notice of a correction send (`erratum=True`), approved text. Regular e-mails never carry it.
 ERRATUM_NOTICE_TITLE = "FE DE ERRATA:"
 ERRATUM_NOTICE_TEXT = (
@@ -251,6 +236,79 @@ ERRATUM_NOTICE_TEXT = (
     "corregida contemplando la flota completa y reemplaza al anterior. Considerar que estas alertas "
     "también serán afectadas por la decisión de disminuir el tamaño de la flota."
 )
+
+
+SEVERITY_CHIP = "#d62839"     # Alta and Media: the Alertas page's chip colour, white text (4.9:1)
+SEVERITY_LOW_CHIP = "#475569"  # Baja: neutral slate, white text (7.6:1). The spec names only Alta and Media (open point)
+NO_SYSTEM_DOT = "#d0d5db"      # no system, or a system without a fixed colour: the page's light grey
+SUPPORT_EMAIL = "tds@coddi.ai"
+_SUPPORT_TOKEN = "SUPPORTADDRESSTOKEN"
+
+
+def _date(day: date) -> str:
+    return day.strftime("%d-%m-%Y")
+
+
+def _plural(count: int, base: str) -> str:
+    return t(f"weekly_mail.{base}_one" if count == 1 else f"weekly_mail.{base}_many", count=count)
+
+
+def headline_text(total: int, units: int) -> str:
+    """``42 alertas en 17 equipos`` · ``1 alerta en 1 equipo`` · ``Sin alertas esta semana``."""
+    if not total:
+        return t("weekly_mail.headline_empty")
+    return t("weekly_mail.headline", alerts=_plural(total, "alerts"), units=_plural(units, "units"))
+
+
+def _is_week(period: periods.Period) -> bool:
+    return period.days == 7 and period.start.weekday() == 0
+
+
+def build_subject(client: str, period: periods.Period, erratum: bool = False) -> str:
+    """Spec 1, change 5 (proposal): ``{cliente} · Resumen semanal de alertas · {dd-mm-aaaa} al {dd-mm-aaaa}``."""
+    with forced_language("es"):
+        subject = t("weekly_mail.subject", client=client_display_name(client), start=_date(period.start),
+                    end=_date(period.end))
+    return periods.ERRATUM_SUBJECT_PREFIX + subject if erratum else subject
+
+
+def footer_html(client: str, schedule: dict) -> Markup:
+    """The footer, with the weekday and hour of the client's setting (never a constant) and the support address as a link."""
+    weekday = (schedule.get("weekday") or "").lower()
+    days = t(f"weekly_mail.days_{weekday}") if weekday in config.WEEKDAYS else ""
+    hour = periods.parse_time(schedule["time"]).strftime("%H:%M")
+    text = str(escape(t("weekly_mail.footer", client=client_display_name(client), days=days, hour=hour, support=_SUPPORT_TOKEN)))
+    link = f'<a href="mailto:{SUPPORT_EMAIL}" style="color:#1d4ed8;text-decoration:underline;">{SUPPORT_EMAIL}</a>'
+    return Markup(text.replace(_SUPPORT_TOKEN, link))
+
+
+def severity_chip(severity: str) -> Optional[dict]:
+    """The chip of an EMIN severity, or None when the alert has none (CDA and Capstone publish no severity)."""
+    key = (severity or "").strip().lower()
+    if key in ("high", "medium"):
+        return {"text": t(f"weekly_mail.severity_{key}"), "bg": SEVERITY_CHIP}
+    if key == "low":
+        return {"text": t("weekly_mail.severity_low"), "bg": SEVERITY_LOW_CHIP}
+    return None
+
+
+def _system_palette(records: List[stats.AlertRecord]) -> dict:
+    """Display label -> fixed colour. An unmapped system is light grey and logged; "" (no system) is grey, not logged."""
+    from src.alerts_display.systems import system_color
+
+    stored = {r.system: r.system_key for r in records if r.system and r.system_key}
+    palette = {"": NO_SYSTEM_DOT}
+    for name in {r.system for r in records if r.system}:
+        color = system_color(stored.get(name) or name)
+        if not color or color.lower() == NO_SYSTEM_DOT:
+            logger.warning("mailing: system %r has no fixed colour; drawn light grey", stored.get(name) or name)
+            color = NO_SYSTEM_DOT
+        palette[name] = color
+    return palette
+
+
+def _system_label(name: str) -> str:
+    return name or t("weekly_mail.no_system")
 
 
 def render_alert_summary(
@@ -263,80 +321,80 @@ def render_alert_summary(
     subject: Optional[str] = None,
     erratum: bool = False,
 ) -> ReportContent:
-    """Pure rendering: records in, `ReportContent` out (no I/O).
+    """Pure rendering (Spec 1, change 4): records in, `ReportContent` out (no I/O).
 
-    `erratum` adds the FE DE ERRATA notice at the top and the `[FE DE ERRATA]` subject prefix; with
-    it off (the default) the output is exactly the regular e-mail.
+    `erratum` adds the FE DE ERRATA notice at the top and the `[FE DE ERRATA]` subject prefix; with it off (the default)
+    the output is exactly the regular e-mail. `send_date` is kept for the callers' signature; the subject names the period.
     """
-    frequency = schedule["frequency"]
-    subject = subject or periods.build_subject(send_date, erratum=erratum)
-    subtitle_period, footer = _period_texts(period, frequency, schedule)
-    total = len(records)
-    units = len(stats.unit_counts(records))
-
-    context = {
-        "subject": subject,
-        "title": periods.report_title(frequency),
-        "subtitle": f"Flota {client_display_name(client)} · {subtitle_period}",
-        "headline": stats.headline(total, units),
-        "empty": total == 0,
-        "sentence": stats.summary_sentence(records) if total else "",
-        "total": total,
-        "button_url": button_url,
-        "footer": footer,
-        "erratum_title": ERRATUM_NOTICE_TITLE if erratum else "",
-        "erratum_text": ERRATUM_NOTICE_TEXT if erratum else "",
-        "kpis": [], "unit_rows": [], "unit_note": False, "system_rows": [], "featured": [],
-    }
-
-    meta = {"report": ALERT_SUMMARY, "variant": frequency, "total_alerts": total, "affected_units": units}
-    if erratum:
-        meta["erratum"] = True
-    if total:
-        systems = [
-            {"name": r.name, "count": r.count, "bar_pct": r.bar_pct, "pct": r.pct, "color": ""}
-            for r in stats.system_rows(records)
-        ]
-        palette = system_colors(
-            [row["name"] for row in systems],
-            {record.system: record.system_key for record in records if record.system and record.system_key},
-        )
-        for row in systems:
-            row["color"] = palette[row["name"]]
-        main = systems[0]
-        unit_rows = stats.unit_rows(records)
-        context.update(
-            kpis=[
-                {"label": "Total de Alertas", "value": total, "size": 26,
-                 "caption": _period_caption(period, frequency),
-                 "bg": "#fee2e2", "fg": "#b91c1c"},
-                {"label": "Unidades Afectadas", "value": units, "size": 26,
-                 "caption": "con al menos 1 alerta", "bg": "#dbeafe", "fg": "#1d4ed8"},
-                {"label": "Sistema Principal", "value": main["name"], "size": 16,
-                 "caption": f"{main['count']} alertas · {main['pct']}%" if main["count"] != 1
-                 else f"1 alerta · {main['pct']}%", "bg": "#f1f5f9", "fg": "#1e3a5f"},
-            ],
-            unit_rows=[r.__dict__ for r in unit_rows],
-            unit_note=stats.has_compressed_rows(unit_rows),
-            system_rows=systems,
-            featured=[_featured_row(r) for r in stats.featured_alerts(records)],
-        )
+    with forced_language("es"):
+        subject = subject or build_subject(client, period, erratum=erratum)
+        total = len(records)
+        units = len(stats.unit_counts(records))
+        start, end = _date(period.start), _date(period.end)
+        week = _is_week(period)
+        if week:
+            subtitle = t("weekly_mail.subtitle_week", start=start, end=end)
+        elif period.days == 1:
+            subtitle = t("weekly_mail.subtitle_day", start=start)
+        else:
+            subtitle = t("weekly_mail.subtitle_period", start=start, end=end)
+        headline = headline_text(total, units)
+        context = {
+            "subject": subject,
+            "preview": (t("weekly_mail.preview", headline=headline) if total
+                        else t("weekly_mail.preview_empty", start=start, end=end)),
+            "header_label": t("weekly_mail.header_label", client=client_display_name(client)).upper(),
+            "headline": headline,
+            "subtitle": subtitle,
+            "intro": (t("weekly_mail.intro") if total else
+                      t("weekly_mail.intro_empty" if week else "weekly_mail.intro_empty_period", start=start, end=end)),
+            "empty": total == 0,
+            "button_url": button_url,
+            "button_label": t("weekly_mail.button"),
+            "footer": footer_html(client, schedule),
+            "erratum_title": ERRATUM_NOTICE_TITLE if erratum else "",
+            "erratum_text": ERRATUM_NOTICE_TEXT if erratum else "",
+            "tiles": [], "systems": [], "systems_title": t("weekly_mail.section_systems"),
+            "units_title": t("weekly_mail.section_units"), "featured_title": t("weekly_mail.section_featured"),
+            "columns": [t("weekly_mail.col_unit"), t("weekly_mail.col_alerts"), t("weekly_mail.col_systems")],
+            "unit_rows": [], "unit_note": "", "featured": [],
+        }
+        meta = {"report": ALERT_SUMMARY, "variant": schedule.get("frequency", periods.WEEKLY), "total_alerts": total,
+                "affected_units": units}
+        if erratum:
+            meta["erratum"] = True
+        if total:
+            palette = _system_palette(records)
+            systems = []
+            for row in stats.system_rows(records):
+                name = "" if row.name == stats.MISSING else row.name
+                systems.append({"name": _system_label(name), "count": row.count, "bar_pct": row.bar_pct,
+                                "color": palette.get(name, NO_SYSTEM_DOT)})
+            top = systems[0]
+            context["tiles"] = [
+                {"value": total, "label": t("weekly_mail.tile_alerts" if week else "weekly_mail.tile_alerts_period"), "dot": None},
+                {"value": units, "label": t("weekly_mail.tile_units"), "dot": None},
+                {"value": top["name"], "label": t("weekly_mail.tile_system", count=top["count"]), "dot": top["color"]},
+            ]
+            context["systems"] = systems
+            ranked = stats.ranked_units(records)
+            shown = ranked[: stats.MAX_UNIT_ROWS]
+            context["unit_rows"] = [
+                {"unit": unit, "count": count,
+                 "systems": [{"name": _system_label(name), "color": palette.get(name, NO_SYSTEM_DOT)}
+                             for name in stats.unit_systems(records, unit)]}
+                for unit, count in shown
+            ]
+            if len(ranked) > len(shown):
+                context["unit_note"] = t("weekly_mail.units_note", count=len(shown))
+            context["featured"] = [
+                {"unit": r.unit, "chip": severity_chip(r.severity), "system": _system_label(r.system),
+                 "dot": palette.get(r.system, NO_SYSTEM_DOT), "event": r.event or t("weekly_mail.no_event"),
+                 "observed": t("weekly_mail.observed", when=r.when.strftime("%d-%m-%Y %H:%M"))}
+                for r in stats.featured_alerts(records)
+            ]
     html = _env.get_template("alert_summary.html").render(**context)
     return ReportContent(subject=subject, html=html, meta=meta)
-
-
-def _featured_row(record: stats.AlertRecord) -> dict:
-    chip_bg, chip_fg = SOURCE_CHIPS.get(record.source, DEFAULT_CHIP)
-    return {
-        "date": record.when.strftime("%d/%m"),
-        "unit": record.unit,
-        "source": record.source or stats.MISSING,
-        "chip_bg": chip_bg,
-        "chip_fg": chip_fg,
-        "system": record.system or stats.MISSING,
-        "component": record.component or stats.MISSING,
-        "diagnosis": stats.truncate_diagnosis(record.diagnosis),
-    }
 
 
 # --------------------------------------------------------------------------- builder
@@ -376,6 +434,8 @@ def build_alert_summary(request: ReportRequest) -> ReportContent:
         "alerts_loaded": loaded.loaded,
         "alerts_in_window": loaded.in_window,
         "alerts_after_filters": len(records),
+        # Which units and alerts the e-mail carried: the follow-up log (alert_followup_store.record_delivery).
+        "followup_items": followup_items(records),
     }
     content = replace(content, meta=meta)
     logger.info("mailing: alert summary built (client=%s meta=%s)", request.client, meta)
@@ -390,10 +450,20 @@ def build_alert_summary(request: ReportRequest) -> ReportContent:
     return content
 
 
+def followup_items(records: List[stats.AlertRecord]) -> List[dict]:
+    """``[{"unit": "CA-81", "alert_ids": ["F-1", ...]}]``: the units and alert ids an e-mail carried (ids only, no addresses)."""
+    by_unit: dict = {}
+    for record in records:
+        ids = by_unit.setdefault(record.unit, [])
+        if record.alert_id and record.alert_id not in ids:
+            ids.append(record.alert_id)
+    return [{"unit": unit, "alert_ids": ids} for unit, ids in by_unit.items()]
+
+
 def _newest_alert(client: str) -> str:
     """When the newest alert of the client is (UTC), to tell "quiet" from "the data stops before the period"."""
     try:
-        from src.data.loaders import latest_alert_timestamp
+        from .alerts_v1 import latest_alert_timestamp  # V1, like the read it explains
 
         newest = latest_alert_timestamp(client)
     except Exception:  # noqa: BLE001 - a diagnostic aid, never a reason to fail the build

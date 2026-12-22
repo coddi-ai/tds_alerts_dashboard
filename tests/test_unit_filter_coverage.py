@@ -66,6 +66,8 @@ DIRECT_READERS = {
     "src/data/telemetry_partition_builder.py": "pipeline (partitioner): never filtered",
     "src/data/telemetry_partitions.py": "partition reader, used through src/data/loaders.py",
     "src/informe_falla/curva.py": "report of ONE unit, which service.iniciar / validar_disponibilidad check",
+    "src/mailing/per_alert_mail.py": "the per-alert engine already checks the alert's unit with unit_visible_for_mail (criterion 3) before the mail is rendered; the oil evidence is read for that same unit and compartment only, and the analyte catalog holds no unit data",
+    "src/mailing/per_alert_engine.py": "per-alert mail engine (Spec 4): reads the V1 index and partitions directly (never the V2 delegation); every alert passes the fixed unit_visible_for_mail criterion (unit_filter.is_unit_visible, for_mail=True) before it can be mailed",
     "src/informe_falla/fuentes.py": "report of ONE unit, which service.iniciar / validar_disponibilidad check",
     "src/utils/file_utils.py": "generic reader",
 }
@@ -133,6 +135,8 @@ def test_the_caches_of_derived_data_are_the_known_ones():
         "dashboard/callbacks/alerts_callbacks.py",
         "dashboard/components/fleet_overview.py",
         "dashboard/tabs/tab_predictive_overview.py",
+        "src/data/alert_followup_model.py",
+        "src/data/alert_followup_unit_status.py",
         "src/data/fleet_status.py",
         "src/data/maintenance_repository.py",
         "src/data/predictive_v2.py",

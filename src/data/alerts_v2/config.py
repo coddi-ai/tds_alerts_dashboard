@@ -25,6 +25,11 @@ _TRUE = {"1", "true", "yes", "on", "si", "sí"}
 _FALSE = {"0", "false", "no", "off"}
 
 
+# The operating states the pipelines write and the name key of the page's text for each (``alerts_v2.ev_state_*``);
+# ``evidence.state_names`` in the file adds or replaces entries.
+DEFAULT_STATE_NAMES = {"OPERATIONAL": "operation", "POTENCIA": "power", "IDLE": "idle", "RALENTI": "idle", "TRANSICION": "transition"}
+
+
 class AlertsV2ConfigError(Exception):
     """``config/alerts_v2.yaml`` is missing or is not a valid definition."""
 
@@ -176,8 +181,9 @@ def minute_state(client: Any) -> Tuple[str, Dict[str, str]]:
 
 
 def evidence_settings() -> Dict[str, Any]:
-    """The ``evidence`` section with its defaults: the "Ventana" options, the smoothing options and the ordered
-    ``fixed_states`` (OPERATING_STATE_PRIORITY) as ``[(name, (state values...))]``."""
+    """The ``evidence`` section with its defaults: the "Ventana" options, the smoothing options, the ordered
+    ``fixed_states`` (OPERATING_STATE_PRIORITY) as ``[(name, (state values...))]`` and the ``state_names`` the page
+    uses for the state a trigger fired in."""
     section = settings().get("evidence") or {}
     windows = [int(item) for item in (section.get("windows") or [14, 30, 60, 90])]
     smoothing = [int(item) for item in (section.get("smoothing_hours") or [6, 12])]
@@ -188,10 +194,13 @@ def evidence_settings() -> Dict[str, Any]:
     ]
     default_window = int(section.get("default_window") or 30)
     default_smoothing = int(section.get("default_smoothing_hours") or smoothing[0])
+    # state value -> name key of the text the page shows ("operation", "power", ...); the fixed states name themselves
+    state_names = {**DEFAULT_STATE_NAMES, **{value: name for name, values in fixed for value in values}}
+    state_names.update({str(state).upper(): str(name) for state, name in (section.get("state_names") or {}).items()})
     return {
         "windows": windows, "default_window": default_window if default_window in windows else windows[0],
         "smoothing_hours": smoothing, "default_smoothing_hours": default_smoothing if default_smoothing in smoothing else smoothing[0],
-        "fixed_states": fixed,
+        "fixed_states": fixed, "state_names": state_names,
     }
 
 

@@ -211,6 +211,15 @@
 .eh-chip--points { background: #eef4fb; border-color: #bcd3ec; color: #0f4c81; font-weight: 700; }
 .eh-highlight--ungrouped .eh-highlight__name { font-style: italic; font-weight: 600; }
 
+/* Vigencia y cobertura: the published source dates, the coverage limits and the partial-week chip, next to the level. */
+.eh-vigencia { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .9rem; margin: 0 0 .9rem; padding: .55rem .8rem;
+    border: 1px solid var(--eh-line); border-radius: 8px; background: var(--surface-2); font-size: .8rem; color: var(--eh-muted); }
+.eh-vigencia .eh-chip { margin-left: 0; }
+.eh-vigencia__sources { display: flex; flex-wrap: wrap; gap: .2rem .85rem; align-items: baseline; }
+.eh-vigencia__sources strong { color: var(--eh-ink); font-size: .78rem; }
+.eh-vigencia__item--old { color: #92400e; font-weight: 600; }
+.eh-vigencia__coverage { flex: 1 0 100%; margin: 0; }
+
 /* Sections in development: a grey preview of the final visual next to a short explanation. */
 .eh-pending { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(0, 2fr); gap: 1.25rem; align-items: center; margin: .5rem 0 1rem;
     padding: 1rem 1.25rem; border: 1px dashed #94a3b8; border-radius: 10px; background: var(--surface-2); color: var(--eh-muted); font-size: .88rem; }

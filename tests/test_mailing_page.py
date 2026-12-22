@@ -257,15 +257,15 @@ def test_render_in_production_prechecks_client_and_management(flask_app, product
     state, _ = render(flask_app)
     assert state["main_style"] == {} and state["unavailable"] == ""
     assert state["title"] == "Resumen Semanal de Alertas"
-    assert state["subtitle"] == "Emin · se envía automáticamente los miércoles a las 12:30 (hora de Chile)."
+    assert state["subtitle"] == "EMIN · se envía automáticamente los miércoles a las 12:30 (hora de Chile)."
     assert state["subject"].startswith("[CODDI] Monitoreo de Alertas ")
     assert state["rendered_for"] == "emin"
-    assert state["t_client"] == "Cliente · Emin" and state["t_tech"] == "Coddi · Técnico" and state["t_mgmt"] == "Coddi · Gerencia"
+    assert state["t_client"] == "Cliente · EMIN" and state["t_tech"] == "Coddi · Técnico" and state["t_mgmt"] == "Coddi · Gerencia"
     client_opts, client_value = checklist_state(state["s_client"])
     assert client_value == EMIN_CLIENT and [o["value"] for o in client_opts] == EMIN_CLIENT
     assert checklist_state(state["s_mgmt"])[1] == GERENCIA
     chips = text_of_chips = " ".join(c.children for c in state["chips"])
-    assert "Cliente: Emin" in chips and "Entorno: Producción" in chips
+    assert "Cliente: EMIN" in chips and "Entorno: Producción" in chips
 
 
 def test_technical_is_checked_everywhere_and_only_the_locked_contact_is_disabled(flask_app, monkeypatch):
@@ -326,11 +326,11 @@ def test_capstone_is_weekly(flask_app, production):
 
 
 def test_unconfigured_client_hides_the_card_and_says_so(flask_app):
-    state, _ = render(flask_app, "CDA")
+    state, _ = render(flask_app, "ENEX")
     assert state["main_style"] == {"display": "none"}
     assert state["unavailable"] == "Este cliente no tiene envío de resúmenes configurado."
     assert state["rendered_for"] is None
-    assert "Cliente: CDA" in " ".join(c.children for c in state["chips"])
+    assert "Cliente: ENEX" in " ".join(c.children for c in state["chips"])
     for key in ("s_client", "s_tech", "s_mgmt"):
         assert checklist_state(state[key]) == ([], [])
 
@@ -388,9 +388,9 @@ def test_group_button_ignores_locked_rows_and_hides_when_nothing_is_selectable()
 def test_counters_return_the_buttons_of_the_three_groups():
     opts = options_of(["a", "b"])
     tech = options_of(["t", "w"], disabled=["t"])  # t locked, w optional (Warren)
-    out = cb.update_counters(opts, ["a"], tech, ["t", "w"], opts, ["a", "b"], "Cliente · Emin", "Coddi · Técnico", "Coddi · Gerencia")
+    out = cb.update_counters(opts, ["a"], tech, ["t", "w"], opts, ["a", "b"], "Cliente · EMIN", "Coddi · Técnico", "Coddi · Gerencia")
     assert len(out) == 17
-    assert out[8:11] == ("Seleccionar todos", "Seleccionar todos los contactos de Cliente · Emin", {})
+    assert out[8:11] == ("Seleccionar todos", "Seleccionar todos los contactos de Cliente · EMIN", {})
     assert out[11:14] == ("Quitar todos", "Quitar todos los contactos de Coddi · Técnico", {})  # w is checked: nothing left to add
     assert out[14:17] == ("Quitar todos", "Quitar todos los contactos de Coddi · Gerencia", {})
 
@@ -590,7 +590,7 @@ def test_development_with_client_contacts_asks_for_confirmation_and_sends_nothin
     is_open, counts, label, trigger = ask(monkeypatch, client_value=EMIN_CLIENT[:2], mgmt_value=GERENCIA)
     assert is_open is True and trigger is dash.no_update and sent["calls"] == []
     rows = [text(row) for row in counts]
-    assert rows == ["Cliente · Emin 2 contactos", "Coddi · Técnico 1 contacto", "Coddi · Gerencia 2 contactos"]
+    assert rows == ["Cliente · EMIN 2 contactos", "Coddi · Técnico 1 contacto", "Coddi · Gerencia 2 contactos"]
     assert label == f"Enviar a {2 + 1 + 2} Destinatarios"
 
 
@@ -661,7 +661,7 @@ def test_preview_ignores_the_initial_call(flask_app, builder):
 
 def test_preview_error_is_readable_and_keeps_the_modal_closed(flask_app):
     user_data = as_user(flask_app, ADMIN)
-    is_open, html_doc, _subject, feedback = cb.open_preview(1, "CDA", user_data)
+    is_open, html_doc, _subject, feedback = cb.open_preview(1, "ENEX", user_data)
     assert is_open is False and html_doc == "" and feedback["kind"] == "error"
     assert feedback["message"] == "No se pudo generar la vista previa."
 

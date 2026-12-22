@@ -237,3 +237,161 @@ def stuck(client: str, now: Optional[datetime] = None) -> List[str]:
         if since is None or now - since > STUCK_AFTER:
             found.append(fusion_id)
     return sorted(found)
+
+
+# ---------------------------------------------------------------------------
+# State store (mailing Spec 2, change 1): one ledger object per alert
+# ---------------------------------------------------------------------------
+#
+# ``ledger/high_severity/{client}/v1/{FusionID}.json`` with the same statuses, plus ``failed`` (a rejected send: pending
+# again, never deleted) and ``unknown`` (the transport did not answer: never re-sent). The activation is the claim
+# ``claims/high_severity_activation/{client}/activated.json``. The switches of ``state_store`` decide which side owns
+# the decision; the functions above are the file side and keep their names for callers and tests.
+
+from . import state_store as _state_store  # noqa: E402
+
+LEDGER_SERVICE = "high_severity"
+ACTIVATION_SERVICE = "high_severity_activation"
+STATUS_FAILED = "failed"
+STATUS_UNKNOWN = "unknown"
+_PENDING_STATUSES = (STATUS_FAILED,)  # in the store: a rejected send stays as data, and is pending again
+
+_file_is_activated, _file_handled_ids, _file_entries = is_activated, handled_ids, entries
+_file_activate, _file_begin_send, _file_mark_sent, _file_release, _file_stuck = activate, begin_send, mark_sent, release, stuck
+
+
+def _store_call(what: str, fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except (_state_store.StoreUnavailable, ValueError) as exc:
+        raise StoreError(f"state store unreachable ({what}): {exc}") from exc
+
+
+def _dual(what: str, fn, *args, **kwargs) -> None:
+    if not _state_store.dual_write() or _state_store.store_decides():
+        return
+    try:
+        fn(*args, **kwargs)
+    except (_state_store.StoreUnavailable, ValueError) as exc:
+        logger.warning("high-severity list dual-write: %s not written to the state store: %s", what, exc)
+
+
+def is_activated(client: str) -> bool:  # noqa: F811
+    if _state_store.store_decides():
+        return _store_call("activation", _state_store.read, ACTIVATION_SERVICE, client, "activated") is not None
+    return _file_is_activated(client)
+
+
+def entries(client: str) -> Dict[str, dict]:  # noqa: F811
+    if _state_store.store_decides():
+        return _store_call("entries", _state_store.ledger_entries, LEDGER_SERVICE, client)
+    return _file_entries(client)
+
+
+def handled_ids(client: str) -> frozenset:  # noqa: F811
+    """Every FusionID that is handled (never mailed again). In the store a ``failed`` entry is pending, not handled."""
+    if _state_store.store_decides():
+        return frozenset(fid for fid, entry in entries(client).items() if entry.get("status") not in _PENDING_STATUSES)
+    return _file_handled_ids(client)
+
+
+def _store_activate(client: str, baseline_ids) -> int:
+    if not _state_store.claim(ACTIVATION_SERVICE, client, "activated", {"baseline": len(baseline_ids)}):
+        return 0
+    for fid in baseline_ids:
+        _state_store.ledger_create(LEDGER_SERVICE, client, str(fid), STATUS_BASELINE)
+    _state_store.finish(ACTIVATION_SERVICE, client, "activated", "activated", baseline=len(baseline_ids))
+    return len(baseline_ids)
+
+
+def activate(client: str, baseline_ids: Iterable[str]) -> int:  # noqa: F811
+    ids = [str(fid) for fid in baseline_ids]
+    if _state_store.store_decides():
+        count = _store_call("activate", _store_activate, client, ids)
+        try:
+            _file_activate(client, ids)
+        except StoreError as exc:
+            logger.warning("high-severity list: file copy of the activation not written: %s", exc)
+        return count
+    count = _file_activate(client, ids)
+    if count:
+        _dual("activation", _store_activate, client, ids)
+    return count
+
+
+def _store_begin(client: str, fusion_id: str) -> bool:
+    if _state_store.ledger_create(LEDGER_SERVICE, client, fusion_id, STATUS_SENDING):
+        return True
+    return _state_store.ledger_transition(LEDGER_SERVICE, client, fusion_id, _PENDING_STATUSES, STATUS_SENDING)
+
+
+def begin_send(client: str, fusion_id: str) -> bool:  # noqa: F811
+    """Claim the alert for sending. True for exactly one caller. The store decides under ``MAILING_STATE_READ=store``
+    (unreachable -> :class:`StoreError`: the check stops and sends nothing)."""
+    if _state_store.store_decides():
+        won = _store_call("begin_send", _store_begin, client, fusion_id)
+        if won:
+            try:
+                if fusion_id not in _file_entries(client):
+                    _file_begin_send(client, fusion_id)
+            except StoreError as exc:
+                logger.warning("high-severity list: file copy of the claim not written: %s", exc)
+        return won
+    won = _file_begin_send(client, fusion_id)
+    if won:
+        _dual("claim", _store_begin, client, fusion_id)
+    return won
+
+
+def mark_sent(client: str, fusion_id: str) -> None:  # noqa: F811
+    if _state_store.store_decides():
+        _store_call("mark_sent", _state_store.ledger_transition, LEDGER_SERVICE, client, fusion_id, (STATUS_SENDING,), STATUS_SENT)
+        try:
+            _file_mark_sent(client, fusion_id)
+        except StoreError as exc:
+            logger.warning("high-severity list: file copy of 'sent' not written: %s", exc)
+        return
+    _file_mark_sent(client, fusion_id)
+    _dual("sent", _state_store.ledger_transition, LEDGER_SERVICE, client, fusion_id, (STATUS_SENDING,), STATUS_SENT)
+
+
+def release(client: str, fusion_id: str) -> None:  # noqa: F811
+    """The message was NOT accepted (rejected): pending again. In the store the entry becomes ``failed`` (kept)."""
+    if _state_store.store_decides():
+        _store_call("release", _state_store.ledger_transition, LEDGER_SERVICE, client, fusion_id, (STATUS_SENDING,), STATUS_FAILED)
+        try:
+            _file_release(client, fusion_id)
+        except StoreError as exc:
+            logger.warning("high-severity list: file copy of the release not written: %s", exc)
+        return
+    _file_release(client, fusion_id)
+    _dual("failed", _state_store.ledger_transition, LEDGER_SERVICE, client, fusion_id, (STATUS_SENDING,), STATUS_FAILED)
+
+
+def mark_unknown(client: str, fusion_id: str) -> None:
+    """The transport did not answer: the alert is never re-sent. The file keeps ``sending`` (which already blocks a
+    re-send); the store records ``unknown``. Never raises."""
+    if not _state_store.store_written():
+        return
+    try:
+        _state_store.ledger_transition(LEDGER_SERVICE, client, fusion_id, (STATUS_SENDING,), STATUS_UNKNOWN)
+    except (_state_store.StoreUnavailable, ValueError) as exc:
+        logger.error("high-severity list: 'unknown' not recorded in the state store (client=%s FusionID=%s): %s",
+                     client, fusion_id, exc)
+
+
+def stuck(client: str, now: Optional[datetime] = None) -> List[str]:  # noqa: F811
+    if not _state_store.store_decides():
+        return _file_stuck(client, now)
+    now = now or datetime.now(timezone.utc)
+    found = []
+    for fusion_id, entry in entries(client).items():
+        if entry.get("status") != STATUS_SENDING:
+            continue
+        try:
+            since = datetime.fromisoformat(entry["at"])
+        except (KeyError, ValueError):
+            since = None
+        if since is None or now - since > STUCK_AFTER:
+            found.append(fusion_id)
+    return sorted(found)

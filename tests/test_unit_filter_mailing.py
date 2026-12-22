@@ -102,7 +102,7 @@ def test_the_email_has_only_the_approved_units_and_their_totals(alerts, unit_fil
     unit_filter_config(CAPSTONE_CONFIG)
     content = alert_summary.build_alert_summary(request_for_week())
     assert content.meta["total_alerts"] == 6 and content.meta["affected_units"] == 3
-    assert "6 alertas en 3 unidades" in content.html
+    assert "6 alertas en 3 equipos" in content.html
     assert all(mentions(content.html, unit) for unit in APPROVED)
     assert not any(mentions(content.html, unit) for unit in HIDDEN)
     # nothing derived from the hidden units survives either: the sentence names approved units only
@@ -176,7 +176,7 @@ def test_a_manual_send_gives_client_and_internal_recipients_the_identical_filter
     call = sent["calls"][0]
     assert set(client_contacts + internal) <= set(call["emails"])
     assert any(email in call["emails"] for email in recipients.technical_emails("capstone"))
-    assert "6 alertas en 3 unidades" in call["html"]
+    assert "6 alertas en 3 equipos" in call["html"]
     assert not any(mentions(call["html"], unit) for unit in HIDDEN)
 
 
@@ -189,7 +189,7 @@ def test_the_admin_preview_is_the_same_filtered_email_the_recipients_get(alerts,
         user = {"username": ADMIN, "role": "admin", "clients": []}
         preview = service.build_preview("capstone", user, now=datetime(2026, 7, 15, 12, tzinfo=SANTIAGO))
     # ...but the preview of the e-mail is the e-mail: no hidden unit in it either
-    assert "6 alertas en 3 unidades" in preview["html"]
+    assert "6 alertas en 3 equipos" in preview["html"]
     assert not any(mentions(preview["html"], unit) for unit in HIDDEN)
 
 
@@ -205,7 +205,7 @@ def test_the_scheduled_send_reaches_client_and_internal_recipients_with_the_same
         r["email"] for r in config.CODDI_RECIPIENTS["management"] if r["send_email"]
     }
     assert client_emails <= set(call["emails"]) and internal_emails <= set(call["emails"])
-    assert "6 alertas en 3 unidades" in call["html"]
+    assert "6 alertas en 3 equipos" in call["html"]
     assert not any(mentions(call["html"], unit) for unit in HIDDEN)
 
 
@@ -213,7 +213,7 @@ def test_removing_the_filter_restores_the_full_email_for_everyone(alerts, sent, 
     unit_filter_config(CAPSTONE_CONFIG)
     unit_filter_config(None)
     assert service.run_scheduled("capstone", date(2026, 7, 15), sleep=lambda _: None) == "sent"
-    assert "14 alertas en 6 unidades" in sent["calls"][0]["html"]
+    assert "14 alertas en 6 equipos" in sent["calls"][0]["html"]
     assert all(mentions(sent["calls"][0]["html"], unit) for unit in HIDDEN)
 
 
