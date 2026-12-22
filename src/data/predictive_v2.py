@@ -216,6 +216,16 @@ def load_risk_scores(client: str, component: str) -> pd.DataFrame:
     return read_last_n_weeks(risk_scores_base_path(client, component))
 
 
+def iter_unit_status_snapshots(client: str, component: str):
+    """The weekly ``unit_status_summary`` snapshots of a component, NEWEST first, as ``(year, week, frame)``.
+
+    For replaying the past (the follow-up data pipeline asks "which snapshot was the newest one at that day?"), so it
+    reads one partition at a time and the caller stops when it has what it needs. Not narrowed by the unit filter: it is
+    for pipelines, which are never viewers (``load_unit_status_summary`` is the viewer's reader)."""
+    for year, week, path in reversed(_list_week_partitions(unit_status_summary_base_path(client, component))):
+        yield year, week, _read_partition(path)
+
+
 @unit_filter.scoped("Unit")
 def load_unit_status_summary(client: str, component: str) -> pd.DataFrame:
     return read_latest_partition(unit_status_summary_base_path(client, component))

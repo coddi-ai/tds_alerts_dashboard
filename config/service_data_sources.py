@@ -59,6 +59,7 @@ SERVICE_DATA_SOURCES: dict[str, tuple[str, ...]] = {
     ),
     "integration-validacion-avisos": ("erp_warnings", "erp_sap_config"),
     "integration-seguimiento-avisos": ("erp_warnings",),
+    "monitoring-operation-performance": ("op_pe_gold", "op_pe_quality"),
     "admin-user-registry": ("auth_events_store",),
     "admin-mailing": ("alerts_consolidated",),
 }
@@ -119,6 +120,9 @@ SOURCE_DATE_FIELDS: dict[str, DateField] = {
     "telemetry_health_snapshot": DateField("date", glob="units/part-0.parquet"),
     "telemetry_signal_daily": DateField("date", glob="month=*/part-0.parquet"),
     "maintenance_contract": DateField("reference_date", glob="query_10_equipment_status.parquet"),
+    # Operación y rendimiento: one folder per week; the day of the newest row of every week.
+    "op_pe_gold": DateField("dia", glob="*/camion_dia.parquet"),
+    "op_pe_quality": DateField("dia", glob="*/calidad.parquet"),
 }
 
 

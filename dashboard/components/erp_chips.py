@@ -140,10 +140,10 @@ def kpi_icon_badge(kpi: str, icon: str) -> html.Span:
     )
 
 
-def nav_badge_children(count: int) -> list:
-    """Content of the pending-count badge on the Validación de Avisos sidebar link: the number
-    for sighted users, the full phrase for screen readers."""
+def nav_badge_children(count: int, label_key: str = "nav.erp_pending_badge_label") -> list:
+    """Content of a pending-count badge on a sidebar link (Validación de Avisos by default, Seguimiento de
+    alertas with its own label): the number for sighted users, the full phrase for screen readers."""
     return [
         html.Span(str(count), className="nav-link-badge__count", **{"aria-hidden": "true"}),
-        html.Span(t("nav.erp_pending_badge_label", count=count), className="visually-hidden"),
+        html.Span(t(label_key, count=count), className="visually-hidden"),
     ]

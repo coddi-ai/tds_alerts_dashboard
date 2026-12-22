@@ -290,6 +290,31 @@ def load_week_package(week: str, data_root: str | Path | None = None) -> EminHis
     return replace(_load_run.__wrapped__(str(folder), run, files, tuple(signatures)), pointer=pointer)
 
 
+@dataclass(frozen=True)
+class PublishedRun:
+    """One weekly delivery as its ``latest.json`` pointer declares it (nothing of the package has been read)."""
+
+    week: str
+    run: str
+    published_at: datetime
+
+
+def list_published_runs(data_root: str | Path | None = None) -> list[PublishedRun]:
+    """The weekly deliveries below ``data/fleet_history/golden/emin`` whose pointer names a run and a publication
+    instant, OLDEST published first. Used to replay the past: "the newest delivery published at or before ``T``" is
+    the last entry with ``published_at <= T``; open it with ``select_emin_historical(data_root, run)``. A folder whose
+    pointer cannot be read is left out here (``select_emin_historical`` is what reports and skips broken ones)."""
+    root = dashboard_data_root(data_root)
+    published = (root / "fleet_history" / "golden" / "emin").resolve()
+    try:
+        candidates = _read_candidates(published)
+    except FileNotFoundError:
+        raise FileNotFoundError("No se encontró un paquete histórico EMIN sincronizado") from None
+    runs = [PublishedRun(item.week, str((item.pointer or {}).get("run")), item.published) for item in candidates
+            if item.pointer and item.published is not None and isinstance((item.pointer or {}).get("run"), str)]
+    return sorted(runs, key=lambda run: (run.published_at, run.week))
+
+
 def load_emin_historical_bundle(
     data_root: str | Path | None = None,
     run_name: str | None = None,
