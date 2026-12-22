@@ -340,3 +340,14 @@
 .opp-rec__swatch { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .opp-stats--three { grid-template-columns: repeat(3, 1fr); }
 .opp-gps__table .oil-col-right { text-align: right; font-variant-numeric: tabular-nums; }
+/* Consumo de combustible */
+.opp-fuel__leaders { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 10px; }
+.opp-fuel__leader { border-left: 6px solid #cbd2d9; border-radius: 8px; padding: 12px 14px; }
+.opp-fuel__leader--count { background: #f4f5f7; color: #334155; }
+.opp-fuel__place { font-weight: 700; margin-right: 8px; opacity: 0.75; }
+.opp-fuel__unit { font-size: 1.05rem; font-weight: 700; margin-right: 8px; }
+.opp-fuel__model { font-size: 0.8rem; }
+.opp-fuel__rel { font-size: 1.6rem; font-weight: 700; line-height: 1.25; }
+.opp-fuel__value, .opp-fuel__extra { font-size: 0.85rem; }
+.opp-fuel__extra { font-weight: 600; }
+.opp-fuel__badge { display: inline-block; min-width: 26px; padding: 1px 6px; border-radius: 10px; font-size: 0.75rem; font-weight: 700; }

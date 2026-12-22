@@ -264,6 +264,36 @@ def fuel_table(gps: Optional[GpsData], models: Optional[Sequence[str]] = None) -
     return fuel.assign(_o=fuel["unidad"].map(order)).sort_values("_o").drop(columns="_o").reset_index(drop=True)
 
 
+# How far a truck is from the median of its model, as a ratio rounded to 1 % (the figure shown and its color agree).
+FUEL_CLASSES = ((-np.inf, 0.955, "low2"), (0.955, 0.985, "low1"), (0.985, 1.015, "mid"), (1.015, 1.045, "high1"),
+                (1.045, 1.075, "high2"), (1.075, np.inf, "high3"))
+HIGH_FUEL = ("high2", "high3")                  # from +5 %
+EXTRA_LITRES = ("l_h", "l_km")                  # per cycle or tonne the difference is mostly the length of its routes
+
+
+def fuel_figures(fuel: pd.DataFrame) -> List[str]:
+    """The figures the client has: L/t only with onboard weighing."""
+    return [f for f in FUEL_FIGURES if f in fuel and fuel[f].notna().any()]
+
+
+def fuel_class(ratio) -> Optional[str]:
+    if ratio is None or pd.isna(ratio):
+        return None
+    return classify(pd.Series([round(float(ratio), 2)]), FUEL_CLASSES).iloc[0]
+
+
+def fuel_ranking(fuel: pd.DataFrame, figure: str) -> pd.DataFrame:
+    """The trucks from the one furthest above the median of its model to the one furthest below, with `valor`,
+    `ratio`, `clase` and `litros_extra`: what it burned over that median, at the same hours or km (None for the
+    other figures). Trucks without the figure go last."""
+    if fuel.empty or figure not in fuel:
+        return pd.DataFrame()
+    out = fuel.assign(valor=fuel[figure], ratio=fuel[f"{figure}_rel"])
+    out["clase"] = pd.Series([fuel_class(r) for r in out["ratio"]], index=out.index, dtype=object)
+    out["litros_extra"] = out["litros"] * (1 - 1 / out["ratio"]) if figure in EXTRA_LITRES and "litros" in out else np.nan
+    return out.sort_values("ratio", ascending=False, kind="stable", na_position="last").reset_index(drop=True)
+
+
 # ------------------------------------------------------------------------------------------------
 # Slip and brakes: each day against the fleet
 # ------------------------------------------------------------------------------------------------

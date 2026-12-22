@@ -135,7 +135,7 @@ def load_view(client: str, models: Optional[list] = None) -> list:
         children.append(parts.notice(" ".join(t(f"opp.{name}.absent") for name in absent)))
     if not trips.empty:
         children.append(_load_card(gps, trips))
-    children.append(_fuel_card(gps, gd.fuel_table(gps, models)))
+    children.append(_fuel_card(gps, gd.fuel_table(gps, models), models))
     if has_trends:
         children.append(_trend_card(gps))
     if unpublished:
@@ -159,12 +159,22 @@ def _load_card(gps: gd.GpsData, trips: pd.DataFrame) -> dbc.Card:
                             icon="fa-weight-hanging", panel_id="opp-load-card")
 
 
-def _fuel_card(gps: gd.GpsData, fuel: pd.DataFrame):
+def _fuel_card(gps: gd.GpsData, fuel: pd.DataFrame, models: Optional[list] = None):
     if fuel.empty:
         return views.empty_state(t("opp.gps.not_published_title"), t("opp.fuel.empty"), icon="fa-gas-pump")
     hint = t("opp.fuel.hint", km=parts.fmt(gps.vistas.get("dia_operativo_km", 20), 0), cycles=", ".join(fuel["fuente_ciclos"].dropna().unique()))
-    return views.panel_card(t("opp.panel.fuel.title"), t("opp.panel.fuel.question"),
-                            html.Div([html.P(hint, className="opp-hint mb-2"), load.fuel_table(fuel)]), caption=parts.source_badge(gps),
+    figures = gd.fuel_figures(fuel)
+    controls = [_radio("opp-fuel-figure", figures, "opp.fuel.by", t("opp.fuel.by"), "l_km" if "l_km" in figures else None),
+                html.P(hint, className="opp-hint")]
+    body = html.Div([
+        dcc.Store(id="opp-fuel-models", data=models), html.Div(id="opp-fuel-leaders"), load.fuel_legend(),
+        dbc.Row([
+            # Its height is set here too: a responsive graph inside a scroll shrinks to 0 when the bar appears.
+            dbc.Col(html.Div(dcc.Graph(id="opp-fuel-ranking", config={**views.GRAPH_CONFIG, "displayModeBar": False}, responsive=False,
+                                       style={"height": f"{load.fuel_figure_height(len(fuel))}px"}),
+                             className="opp-scroll-y", style={"maxHeight": f"{load.FUEL_HEIGHT}px"}), xs=12, xl=5),
+            dbc.Col(html.Div(id="opp-fuel-table"), xs=12, xl=7)], className="g-3")])
+    return views.panel_card(t("opp.panel.fuel.title"), t("opp.panel.fuel.question"), body, controls=controls, caption=parts.source_badge(gps),
                             how_to_read=t("opp.panel.fuel.how"), icon="fa-gas-pump", panel_id="opp-fuel-card")
 
 

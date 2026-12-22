@@ -120,32 +120,110 @@ def load_table(rules: Dict[str, dict], fuel: pd.DataFrame, selected: Optional[st
 # ------------------------------------------------------------------------------------------------
 
 FUEL_DECIMALS = {"l_h": 0, "l_km": 2, "l_ciclo": 0, "l_t": 3}
+# (bar, cell background, cell text) of each class: from well under the median of the model to well over it.
+FUEL_COLOR = {"low2": ("#1f5f8b", "#c5dcea", "#123a56"), "low1": ("#8fb8d0", "#e6f0f6", "#1f4e6e"), "mid": ("#cbd2d9", "#f4f5f7", "#334155"),
+              "high1": ("#f0c566", "#fdf0cd", "#6b4a00"), "high2": ("#e07b39", "#f9cfae", "#7a3300"), "high3": ("#b3261e", "#e79a90", "#5c0f0a")}
+FUEL_TOP = 3
+FUEL_HEIGHT = 560
 
 
-def _fuel_cell(row, figure: str) -> html.Td:
-    """The figure and, next to it, how far it is from the median of its model."""
+def _relative(ratio) -> str:
+    return f"{signed(100 * (ratio - 1), 0)} %"
+
+
+def _fuel_value(row, figure: str) -> str:
+    return f"{fmt(row['valor'], FUEL_DECIMALS[figure])} {t(f'opp.fuel.col.{figure}')}"
+
+
+def fuel_leaders(ranking: pd.DataFrame, figure: str) -> html.Div:
+    """The trucks that burn the most, each in its color, and how many are 5 % or more over their model."""
+    known = ranking.dropna(subset=["ratio"]) if not ranking.empty else ranking
+    if known.empty:
+        return html.Div()
+    over = known[known["clase"].isin(gd.HIGH_FUEL)]
+    cards = []
+    for place, (_, r) in enumerate(known[known["ratio"].round(2) > 1].head(FUEL_TOP).iterrows(), start=1):
+        bar, background, ink = FUEL_COLOR[r["clase"]]
+        extra = None if missing(r["litros_extra"]) else html.Div(
+            t(f"opp.fuel.extra.{figure}", litres=fmt(r["litros_extra"], 0)), className="opp-fuel__extra")
+        cards.append(html.Div([
+            html.Div([html.Span(f"#{place}", className="opp-fuel__place"),
+                      html.Span(r["unidad"], className="opp-fuel__unit"), html.Span(r["modelo"], className="opp-fuel__model")]),
+            html.Div(_relative(r["ratio"]), className="opp-fuel__rel"),
+            html.Div(t("opp.fuel.leader", value=_fuel_value(r, figure), median=fmt(r["valor"] / r["ratio"], FUEL_DECIMALS[figure])), className="opp-fuel__value"), extra,
+        ], className="opp-fuel__leader", style={"background": background, "borderColor": bar, "color": ink}))
+    cards.append(html.Div([
+        html.Div(t("opp.fuel.over_title"), className="opp-stat__label"),
+        html.Div(t("opp.fuel.over_count", n=len(over), total=len(known)), className="opp-fuel__rel"),
+        html.Div(", ".join(over["unidad"]) or t("opp.fuel.over_none"), className="opp-fuel__value"),
+    ], className="opp-fuel__leader opp-fuel__leader--count"))
+    return html.Div(cards, className="opp-fuel__leaders")
+
+
+def fuel_figure_height(trucks: int) -> int:
+    return max(300, 24 * trucks + 70)
+
+
+def fuel_figure(ranking: pd.DataFrame, figure: str) -> go.Figure:
+    """One bar per truck from the median of its model (the 0 line): to the right it burns more. Worst on top."""
+    known = ranking.dropna(subset=["ratio"]) if not ranking.empty else ranking
+    if known.empty:
+        return empty_figure(t("opp.fuel.empty"))
+    known = known.assign(pct=100 * (known["ratio"] - 1))
+    # A bar per truck in one trace: the order of the axis is the ranking's, whatever the colors.
+    hover = [t("opp.fuel.hover", unit=r["unidad"], model=r["modelo"], value=_fuel_value(r, figure), diff=_relative(r["ratio"]))
+             for _, r in known.iterrows()]
+    fig = go.Figure(go.Bar(
+        x=known["pct"], y=known["unidad"], orientation="h", marker={"color": [FUEL_COLOR[c][0] for c in known["clase"]]},
+        text=[f"<b>{_relative(r)}</b>" if c in gd.HIGH_FUEL else _relative(r) for r, c in zip(known["ratio"], known["clase"])],
+        textposition="outside", cliponaxis=False, hovertext=hover, hoverinfo="text"))
+    span = max(3.0, float(known["pct"].abs().max())) * 1.25
+    low = min(-0.35 * span, float(known["pct"].min()) - 0.22 * span)
+    _style(fig, height=fuel_figure_height(len(known)), x=t("opp.fuel.axis", figure=t(f"opp.fuel.col.{figure}")), legend=False,
+           xaxis={"range": [low, span], "ticksuffix": " %", "zeroline": True, "zerolinecolor": "#1f2933", "zerolinewidth": 1.5},
+           yaxis={"type": "category", "categoryorder": "array", "categoryarray": known["unidad"].tolist()[::-1], "showgrid": False,
+                  "ticksuffix": " "})
+    fig.update_layout(bargap=0.22, margin={"l": 64, "r": 16, "t": 8, "b": 48})
+    return fig
+
+
+def fuel_legend() -> html.Div:
+    return legend_row([(FUEL_COLOR[key][0], t(f"opp.fuel.class.{key}")) for _low, _high, key in reversed(gd.FUEL_CLASSES)])
+
+
+def _fuel_cell(row, figure: str, chosen: bool) -> html.Td:
+    """The figure and how far it is from the median of its model, on the color of that distance."""
     value, ratio = row.get(figure), row.get(f"{figure}_rel")
     if missing(value):
         return cell("—")
-    if missing(ratio):
-        return cell(fmt(value, FUEL_DECIMALS[figure]))
-    color = RED if ratio >= 1.1 else "#b45309" if ratio >= 1.05 else BLUE if ratio <= 0.95 else None
-    style = {"color": color, "fontWeight": 700} if color else None
-    return cell([fmt(value, FUEL_DECIMALS[figure]), " ", html.Small(f"{signed(100 * (ratio - 1), 0)} %", style=style, className="opp-load__rel")])
+    key = gd.fuel_class(ratio)
+    text = fmt(value, FUEL_DECIMALS[figure])
+    if key is None:
+        return cell(text)
+    bar, background, ink = FUEL_COLOR[key]
+    style = {"background": background, "color": ink, "fontWeight": 700 if key in gd.HIGH_FUEL else 400}
+    if chosen:
+        style["boxShadow"] = f"inset 4px 0 0 {bar}"
+    return cell([text, " ", html.Small(_relative(ratio))], style=style)
 
 
-def fuel_table(fuel: pd.DataFrame) -> html.Div:
-    figures = [f for f in gd.FUEL_FIGURES if f in fuel and (f != "l_t" or fuel[f].notna().any())]
+def fuel_table(ranking: pd.DataFrame, figure: str) -> html.Div:
+    """Every truck in the order of the ranking, each figure on the color of its distance from the model."""
+    figures = gd.fuel_figures(ranking)
     rows = []
-    for _, r in fuel.iterrows():
+    for place, (_, r) in enumerate(ranking.iterrows(), start=1):
         out = "" if missing(r["dias_excluidos"]) or r["dias_excluidos"] <= 5 else " " + t("opp.fuel.days_out", n=fmt(r["dias_excluidos"], 0))
+        key = r["clase"]
+        badge = {"background": FUEL_COLOR[key][0], "color": FUEL_COLOR["mid"][2] if key in ("mid", "low1", "high1") else "#ffffff"} if key else None
         rows.append(html.Tr([
+            cell(html.Span(place, className="opp-fuel__badge", style=badge), "center"),
             html.Th(r["unidad"], scope="row", className="oil-col-left"), cell(r["modelo"], "left"),
-            cell(f"{fmt(r['dias_operativos'], 0)}{out}"), cell(fmt(r["ciclos"], 0)), *[_fuel_cell(r, f) for f in figures],
-            cell(pct(r["cobertura_combustible"]))]))
-    return table([(t("opp.gps.col.unit"), "left"), (t("opp.fuel.col.model"), "left"), (t("opp.fuel.col.days"), "right"),
-                  (t("opp.fuel.col.cycles"), "right"), *[(t(f"opp.fuel.col.{f}"), "right") for f in figures],
-                  (t("opp.fuel.col.coverage"), "right")], rows, label=t("opp.panel.fuel.title"), max_height=560)
+            *[_fuel_cell(r, f, f == figure) for f in figures],
+            cell(f"{fmt(r['dias_operativos'], 0)}{out}"), cell(fmt(r["ciclos"], 0)), cell(pct(r["cobertura_combustible"]))]))
+    return table([("#", "center"), (t("opp.gps.col.unit"), "left"), (t("opp.fuel.col.model"), "left"),
+                  *[(t(f"opp.fuel.col.{f}") + (" ▼" if f == figure else ""), "right") for f in figures],
+                  (t("opp.fuel.col.days"), "right"), (t("opp.fuel.col.cycles"), "right"), (t("opp.fuel.col.coverage"), "right")],
+                 rows, label=t("opp.panel.fuel.title"), max_height=FUEL_HEIGHT)
 
 
 # ------------------------------------------------------------------------------------------------

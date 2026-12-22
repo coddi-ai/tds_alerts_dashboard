@@ -222,6 +222,25 @@ def update_load(target, unit, client):
 
 
 @callback(
+    Output("opp-fuel-leaders", "children"),
+    Output("opp-fuel-ranking", "figure"),
+    Output("opp-fuel-table", "children"),
+    Input("opp-fuel-figure", "value"),
+    State("opp-fuel-models", "data"),
+    State("client-selector", "value"),
+)
+def update_fuel(figure, models, client):
+    """The leaders, the ranking and the table follow the figure chosen."""
+    fuel = gd.fuel_table(_gps(client), models)
+    figures = gd.fuel_figures(fuel)
+    if not figures:
+        raise PreventUpdate
+    figure = figure if figure in figures else figures[0]
+    ranking = gd.fuel_ranking(fuel, figure)
+    return load.fuel_leaders(ranking, figure), load.fuel_figure(ranking, figure), load.fuel_table(ranking, figure)
+
+
+@callback(
     Output("opp-trend-unit", "data"),
     Input({"type": load.TREND_BUTTON, "unit": ALL}, "n_clicks"),
     Input("opp-trend-days", "clickData"),

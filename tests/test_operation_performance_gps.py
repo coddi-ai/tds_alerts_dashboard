@@ -158,6 +158,22 @@ def test_load_uses_valid_weighings_and_the_target_given(folder):
     assert gd.load_rule(trips["toneladas"], None) is None and gd.load_rule(trips["toneladas"], 0) is None
 
 
+def test_fuel_ranks_the_trucks_that_burn_the_most_first(folder):
+    fuel = pd.DataFrame({"unidad": ["1", "2", "3", "4"], "litros": 1000.0, "l_km": [10.0, 12.5, 9.0, np.nan], "l_km_rel": [1.0, 1.25, 0.9, np.nan],
+                         "l_ciclo": 5.0, "l_ciclo_rel": 1.1, "l_t": np.nan})
+    ranking = gd.fuel_ranking(fuel, "l_km")
+    assert ranking["unidad"].tolist() == ["2", "1", "3", "4"]
+    assert ranking["clase"].tolist() == ["high3", "mid", "low2", None]
+    assert ranking["litros_extra"].iloc[0] == pytest.approx(200)               # 1000 L, 800 at the median's rate
+    assert gd.fuel_ranking(fuel, "l_ciclo")["litros_extra"].isna().all()
+    assert gd.fuel_figures(fuel) == ["l_km", "l_ciclo"]                        # no L/t without weighing
+
+
+@pytest.mark.parametrize("ratio, expected", [(1.046, "high2"), (1.044, "high1"), (1.076, "high3"), (1.0, "mid"), (0.953, "low2"), (0.97, "low1"), (None, None)])
+def test_the_fuel_color_follows_the_percentage_shown(ratio, expected):
+    assert gd.fuel_class(ratio) == expected
+
+
 def test_trends_compare_each_day_with_the_fleet(folder):
     days = gd.trend_days(gd.load_gps(CLIENT), "slip_trn")
     assert days.loc[days["unidad"] == "9", "clase"].tolist() == ["r4", "r2"]
@@ -258,6 +274,23 @@ def test_the_load_is_worked_out_again_with_another_target(folder):
     assert "150" in caption and t("opp.load.ok") not in _text(table)
     for bad in (None, "", 0, "x"):
         assert cb.update_load(bad, gd.ALL_UNITS, CLIENT)[3] == ""
+
+
+def test_the_fuel_card_follows_the_figure_chosen(folder):
+    from dashboard.callbacks import operation_performance_gps_callbacks as cb
+
+    fuel = _tables()["consumo_camion"].assign(litros=1000.0, l_km_rel=[1.2, 0.8], l_h_rel=[0.9, 1.1])
+    fuel.to_parquet(folder / "consumo_camion.parquet")
+    leaders, figure, table = cb.update_fuel("l_km", None, CLIENT)
+    assert list(figure.layout.yaxis.categoryarray)[-1] == "10" and "+20 %" in _text(leaders)      # the worst on top
+    assert _text(table).index("10") < _text(table).index("+20 %")
+    leaders, figure, _table = cb.update_fuel("l_h", None, CLIENT)
+    assert list(figure.layout.yaxis.categoryarray)[-1] == "9" and "+10 %" in _text(leaders)
+    assert cb.update_fuel("unknown", ["789C"], CLIENT)[1].data
+    fuel.assign(l_km=[12.0, np.nan], l_km_rel=[1.0, np.nan]).to_parquet(folder / "consumo_camion.parquet")
+    assert "—" in _text(cb.update_fuel("l_km", None, CLIENT)[2])               # a truck without the figure keeps its row
+    with pytest.raises(PreventUpdate):
+        cb.update_fuel("l_km", ["other model"], CLIENT)
 
 
 def test_trend_and_unit_callbacks(folder):

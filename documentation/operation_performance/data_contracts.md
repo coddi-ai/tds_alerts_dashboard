@@ -236,6 +236,10 @@ publica `scripts/publicar_s3.py --tablas todo` de GPS-Analytics.
   supera el 120 %. El objetivo parte en la carga nominal de la ficha (177 t en CDA), se edita en pantalla y todo se recalcula.
 - **Celdas visibles**: pendiente dentro del rango elegido (−15 a 15 %) y al menos 3 secciones de 100 m. Una celda sin
   pendiente válida se ve solo al colorear por velocidad o giro. Las velocidades por clase son medianas ponderadas por secciones.
+- **Consumo**: tarjetas con los 3 camiones que más gastan, ranking y tabla en el mismo orden, según la medida elegida (L/h,
+  L/km, L/ciclo o L/t). Se compara con la mediana del modelo (`*_rel`, redondeado a 1 %): rojo desde +8 %, naranjo desde +5 %,
+  amarillo desde +2 %, celeste desde −2 % y azul desde −5 % (cortes provisionales). Los litros de más son
+  `litros × (1 − 1 / rel)`, solo para L/h y L/km: por ciclo o tonelada la diferencia depende del largo de las rutas.
 - **Desvío diario**: en patinaje, veces la flota; en temperatura de frenos, °C sobre la flota; en asimetría, los °C entre
   izquierda y derecha. `alto` y `tope` ya vienen calculados.
 - **L/km puede diferir** del scatter de Flota: `combustible/` es semanal y descarta más días dudosos. La página lo dice.
