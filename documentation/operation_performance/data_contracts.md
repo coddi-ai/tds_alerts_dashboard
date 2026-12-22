@@ -51,7 +51,9 @@ la data llega a:
 data/operation-performance/<cliente>/gold/WeekNNYearYYYY/*.parquet        paneles
 data/operation-performance/<cliente>/silver/WeekNNYearYYYY/tramos.parquet   posición GPS cada 100 m (mapa)
 data/operation-performance/<cliente>/silver/WeekNNYearYYYY/calidad.parquet  calidad de datos (fuera de la página)
-data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/modos_unidad.parquet  causas operacionales (GPS Analytics)
+data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_unidad.parquet  causas operacionales (GPS Analytics)
+data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_rampa.parquet   su detalle por rampa
+data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/modos_unidad.parquet   minutos detenidos (respaldo)
 ```
 
 - `<cliente>` en minúsculas (`cda`, `capstone`). La raíz respeta `DASHBOARD_DATA_ROOT`.
@@ -154,53 +156,51 @@ Consistencia:
   - suma de `cuenta` = `n_fuera_limite` en 2.578 de 2.578.
 - En el dashboard, `test_real_evidence_matches_the_verdict_and_draws` repite la primera comprobación con la data local y arma la vista de cada causa.
 
-### Causas operacionales (`gps_analytics/modos_unidad`)
+### Causas operacionales (`gps_analytics/causas_unidad`)
 
 En **Evidencia por unidad > Posibles causas** hay dos tablas:
 
 1. **Causas mecánicas (OP-PE):** la de `verificacion`, sin cambios.
-2. **Causas operacionales (GPS Analytics):** una fila por modo operacional de la unidad en la semana.
+2. **Causas operacionales (GPS Analytics):** las cinco causas del checklist operacional (`GPS-Analytics/docs/checklist_performance_operacional.md`, paso 2), una fila cada una, en este orden:
 
-La segunda tabla aparece solo si GPS Analytics publicó la semana. Sin `gps_analytics/`, la tarjeta queda igual que antes, solo con la tabla mecánica y sin títulos.
+| # | Causa | Criterio de GPS Analytics | Siguiente paso (Sí o Revisar) | Cómo se confirma |
+|---|---|---|---|---|
+| 1 | Le tocan los tramos más difíciles | `tramos_dificiles` | Revisar la asignación de ruta | Comparando las rutas asignadas |
+| 2 | El camino está malo en un sector | `sector_lento` | Inspeccionar el sector | Inspección en terreno o bitácora de caminos |
+| 3 | Pierde tiempo detenido | `detenciones` | Revisar despacho y colas | Eventos de despacho |
+| 4 | Va sobrecargado | `carga` | Revisar el carguío | Payload por ciclo |
+| 5 | Forma de manejar | `conduccion` | Conversar con Operaciones | Operador y turno |
 
-**Origen.** GPS Analytics la publica en S3, en `MultiTechnique Alerts/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/`. Cada carpeta lleva su `manifest.json`, que se sube al final. Está disponible desde Capstone S43–S49 y CDA S25–S29. El método está en `GPS-Analytics/docs/causas_operacionales.md`, sección 7.2.
+La segunda tabla aparece solo si GPS Analytics publicó las causas de la semana, y eso pasa solo en las semanas comparables (Capstone S44–S48, CDA S25–S28). Si no las publicó, la tarjeta queda como antes, solo con la tabla mecánica y sin títulos.
 
-**Qué es cada fila:**
-- el tiempo de la unidad en el modo;
-- los minutos que pierde en él frente a los camiones de su modelo, por hora observada.
+**Origen.** Las tablas están en S3, en `MultiTechnique Alerts/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/`, con el `manifest.json` de cada carpeta. Las publica `scripts/publicar_s3.py --tablas operacional` de GPS-Analytics. Se leen tres:
+- `causas_unidad.parquet`: unidad × criterio. Columnas `estado`, `rampas_evaluadas`, `rampas_si`, `subidas_evaluadas`, `subidas_si`, `fraccion_si` y `rampas_si_ids`.
+- `causas_rampa.parquet`: unidad × rampa × criterio. Columnas `estado`, `iv_p50`, `iv_pares_p50` y `pasadas`; en las rampas donde la unidad es caso de IV bajo, además `metrica`, `valor`, `valor_pares` y `detalle`.
+- `modos_unidad.parquet`: solo para respaldar las detenciones, con los minutos en espera y en otras detenciones y los minutos sobre la flota.
 
-En el movimiento, la pérdida es ir más lento que los otros camiones en los mismos 100 m, con el mismo estado de carga y sentido. En la carga y la descarga, es el servicio por encima de la mediana de la zona. La espera y las otras detenciones cuentan completas.
+**Veredicto** (`op.operational_verdict`): sale del estado del criterio en GPS Analytics, que pondera las rampas comparables de la unidad por subidas.
 
-Columnas que usa la vista: `unidad`, `modo`, `agrega`, `minutos`, `minutos_perdidos`, `n_eventos`, `horas_observadas`, `perdidos_por_hora`, `perdidos_por_hora_flota_p50`, `perdidos_por_hora_flota_p80`, `unidades_flota`, `minutos_exceso` y `rango_flota`. Se listan los 7 modos sin `agrega`:
-- `movimiento_cargado`, `movimiento_vacio` y `movimiento_sin_estado`;
-- `carga`, `descarga`, `espera` y `otras_detenciones`.
-
-Las filas con `agrega` (`movimiento_lento`, `subida_cargada_oppe`) se solapan con el movimiento y no se muestran.
-
-**Veredicto** (`op.operational_verdict`): responde si la baja de rendimiento se puede atribuir a ese modo. Hay dos criterios:
-- *peor 20 %*: `perdidos_por_hora` ≥ p80 de su modelo (y sobre la mediana);
-- *minutos*: `minutos_exceso` ≥ 30 en la semana.
-
-| Veredicto | Cuándo |
+| Estado en GPS Analytics | Veredicto |
 |---|---|
-| **Sí** | Cumple los dos criterios. |
-| **Revisar en terreno** | Cumple solo uno. También si cumple los dos en `espera` o en `movimiento_sin_estado`: con GPS solo no se le pueden atribuir al camión (la espera puede ser una cola del despacho y el movimiento sin estado no se distingue de un reposicionamiento). |
-| **No** | No cumple ninguno. |
-| **Sin datos** | Tiene menos de 5 h observadas o hay menos de 3 camiones de su modelo para comparar. |
+| Sí: rampas con ≥ 50 % de sus subidas | **Sí** |
+| Parcial: en menos rampas | **Revisar en terreno** |
+| No descartable: la carga sin pesaje, en Capstone | **Revisar en terreno** |
+| No | **No** |
+| Sin datos, o sin fila | **Sin datos** |
 
-El orden es Sí, Revisar en terreno, No y Sin datos. Dentro de cada veredicto, primero el modo con más minutos sobre la flota.
+«Sí» quiere decir que hay que ir a mirar, como en el checklist: la causa se confirma en terreno o con despacho.
 
 **Columnas de respaldo:** reemplazan a Telemetría y Aceite.
 
 | Columna | Qué muestra |
 |---|---|
-| Causa | El modo, qué mide y **a qué afecta**. El movimiento cargado afecta a la velocidad en subida (IV) y a los ciclos. Las detenciones y el movimiento vacío afectan solo a los ciclos y los viajes: una detención corta la pasada, así que no baja el IV. |
-| Tiempo en el modo | Horas, % de su tiempo observado y número de tramos de 100 m o detenciones. |
-| Tiempo perdido frente a la flota | Minutos perdidos y min/h de la unidad. La tasa de la flota (mediana) y desde dónde empieza el 20 % peor. Los minutos sobre la flota en la semana. |
-| Puesto en su modelo | k.º de n camiones, donde 1.º es el que más pierde (`rango_flota`). |
-| Desde | Para Sí y Revisar: la primera semana de la racha seguida de semanas con Sí o Revisar (`op.operational_since`). |
+| Causa | Número, nombre y la pregunta simple del checklist. |
+| Dónde se cumple | En cuántas de sus rampas comparables se cumple, qué % de sus subidas suman esas rampas y cuáles son. |
+| La unidad frente a sus pares | Hasta 2 rampas. Primero las rampas con caso de IV bajo, donde va la métrica de la causa con el valor de la unidad frente al de sus pares y el detalle. Después, si faltan, las rampas donde la causa se cumple, con el IV de la unidad frente al de sus pares. En «Pierde tiempo detenido» se agregan los minutos de espera y de otras detenciones de la semana. |
+| Siguiente paso | Con Sí o Revisar: la acción del checklist (paso 3) y qué dato la confirma. Si no, «Nada por ahora». |
+| Desde | Con Sí o Revisar: la primera semana de la racha seguida de semanas con Sí o Revisar (`op.operational_since`). |
 
-Las filas operacionales no giran la tarjeta, porque no tienen evidencia de telemetría.
+Las filas operacionales no giran la tarjeta.
 
 ## Reglas que aplica el dashboard
 
