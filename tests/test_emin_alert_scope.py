@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from src.data.alert_scope import scope_alerts
+from src.data import alert_partitions as alert_store
 from src.data.loaders import load_alerts_for_scope
 from src.campbell_ai.data import DashboardDataRepository
 from tests.alert_partition_support import build_partitions, write_consolidated_csv
@@ -21,6 +22,9 @@ def test_alert_loaders_scope_before_aggregation(tmp_path, monkeypatch, client, e
     })
     write_consolidated_csv(tmp_path, client, frame)
     build_partitions(tmp_path, client)
+    directory = alert_store.client_dir(client, tmp_path)
+    assert alert_store.read_alert_index(directory)['tipo_alerta'].iloc[0] == 'Mecánica'
+    assert 'tipo_alerta' in alert_store.read_scope(directory, alert_store.list_weeks(directory)).columns
     monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
     monkeypatch.setenv("ALERTS_V2_ENABLED", "0")
     dashboard = load_alerts_for_scope(client)

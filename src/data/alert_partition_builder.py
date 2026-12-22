@@ -250,7 +250,7 @@ def _index_frame(frame: pd.DataFrame, weeks: pd.Series) -> pd.DataFrame:
     def column(name: str):
         return frame[name] if name in frame.columns else pd.Series([None] * len(frame), dtype="object")
 
-    return pd.DataFrame({
+    index = pd.DataFrame({
         "FusionID": column("FusionID"),
         "UnitId": column("UnitId"),
         "sistema": column("sistema"),
@@ -258,6 +258,9 @@ def _index_frame(frame: pd.DataFrame, weeks: pd.Series) -> pd.DataFrame:
         "week": weeks.to_numpy(),
         "row_id": range(len(frame)),
     })
+    if "tipo_alerta" in frame.columns:
+        index["tipo_alerta"] = frame["tipo_alerta"].to_numpy()
+    return index
 
 
 def _remove_stale(directory: Path, expected: set[str]) -> list[str]:

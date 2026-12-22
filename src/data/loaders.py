@@ -790,9 +790,12 @@ def load_alert_index(client: str) -> pd.DataFrame:
         return _alerts_v2().alert_index(client)
     index = alert_store.read_alert_index(_alert_client_dir(client))
     if str(client).strip().lower() == 'emin' and not index.empty:
-        directory = _alert_client_dir(client)
-        rows = scope_alerts(alert_store.read_scope(directory, alert_store.list_weeks(directory)), client)
-        index = index[index['FusionID'].isin(rows['FusionID'])] if not rows.empty else index.iloc[0:0]
+        if 'tipo_alerta' in index.columns:
+            index = scope_alerts(index, client)
+        else:
+            directory = _alert_client_dir(client)
+            rows = scope_alerts(alert_store.read_scope(directory, alert_store.list_weeks(directory)), client)
+            index = index[index['FusionID'].isin(rows['FusionID'])] if not rows.empty else index.iloc[0:0]
     if not index.empty:
         index['sistema'] = index['sistema'].fillna('Desconocido')
     return index
