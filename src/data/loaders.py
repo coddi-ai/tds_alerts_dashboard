@@ -18,6 +18,7 @@ from typing import Dict, List, Optional
 from src.utils.logger import get_logger
 from src.utils.file_utils import list_excel_files, safe_read_excel, safe_read_parquet
 from src.utils.date_utils import to_utc_naive
+from src.data.alert_scope import scope_alerts
 from src.data.fast_io import (
     read_csv as fast_read_csv,
     read_csv_filtered as fast_read_csv_filtered,
@@ -502,7 +503,7 @@ def _load_alerts_data_cached(client: str, path: str, mtime_ns: int, size: int) -
         return pd.DataFrame()
     
     try:
-        df = fast_read_csv(file_path)
+        df = scope_alerts(fast_read_csv(file_path), client)
         
         # Normalize event timestamps to timezone-naive UTC (W34-06: the single
         # normalization point — every comparison, window and filter downstream

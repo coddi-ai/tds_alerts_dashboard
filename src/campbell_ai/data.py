@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from src.campbell_ai.errors import CampbellDataError
+from src.data.alert_scope import scope_alerts
 from src.campbell_ai.oil_limits import (
     FOUR_LIMIT_ESSAY_STATES,
     LIMIT_BASIS_AVERAGED,
@@ -826,7 +827,8 @@ class DashboardDataRepository:
         The one thing CoW cannot protect is mutation through the underlying numpy buffer
         (`frame.values[0, 0] = x` and friends). Nothing here does that, and nothing should.
         """
-        return self._read_frame(self.dataset_path(key, client))
+        frame = self._read_frame(self.dataset_path(key, client))
+        return scope_alerts(frame, client) if key == 'alerts' else frame
 
     @staticmethod
     def read_columns(path: Path) -> list[str]:
