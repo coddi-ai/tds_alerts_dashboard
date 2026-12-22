@@ -1427,6 +1427,120 @@ def test_unit_causes_callback_follows_the_unit(data_root):
 
 
 # ------------------------------------------------------------------------------------------------
+# Operational causes (GPS Analytics `gps_analytics/WeekNNYearYYYY/causas_unidad.parquet`)
+# ------------------------------------------------------------------------------------------------
+
+def _cause(unit, criterio, estado, *, ramps=3, yes=0, climbs=60, climbs_yes=0, ids=""):
+    return dict(cliente="testco", semana="", modelo="M1", unidad=unit, criterio=criterio, familia="operacion",
+                estado=estado, rampas_evaluadas=ramps, rampas_si=yes, subidas_evaluadas=climbs, subidas_si=climbs_yes,
+                fraccion_si=climbs_yes / climbs if climbs else None, rampas_si_ids=ids)
+
+
+def _causas(week):
+    """T3: Sí in the hard segments, Parcial on the road, No descartable in the load, No in the rest; T4 only
+    Parcial in the stops. `ruta_lenta` is not one of the five: never listed."""
+    return pd.DataFrame([
+        _cause("T3", "tramos_dificiles", "Sí", yes=2, climbs_yes=45, ids="R1,R2"),
+        _cause("T3", "sector_lento", "Parcial", yes=1, climbs_yes=10, ids="R3"),
+        _cause("T3", "detenciones", "No"),
+        _cause("T3", "carga", "No descartable", ramps=0, climbs=0),
+        _cause("T3", "conduccion", "No"),
+        _cause("T3", "ruta_lenta", "Sí", yes=3, climbs_yes=60),
+        _cause("T4", "detenciones", "Parcial", yes=1, climbs_yes=20, ids="R1"),
+    ]).assign(semana=op.Week.parse(week).iso)
+
+
+def _causas_rampa():
+    row = dict(cliente="testco", semana="", modelo="M1", iv_p50=0.9, iv_pares_p50=1.0, pares=3, caso=True,
+               familia="operacion", detalle=None)
+    return pd.DataFrame([
+        dict(row, unidad="T3", rampa_id="R1", criterio="tramos_dificiles", estado="Sí", pasadas=30,
+             metrica="% tiempo en tramos duros", valor=56.5, valor_pares=40.2, detalle="velocidad a igual tramo: 97%"),
+        dict(row, unidad="T3", rampa_id="R3", criterio="sector_lento", estado="Sí", pasadas=10,
+             metrica="% de la distancia en sectores lentos", valor=12.0, valor_pares=None),
+        dict(row, unidad="T3", rampa_id="R2", criterio="tramos_dificiles", estado="Sí", pasadas=15, metrica=None,
+             valor=None, valor_pares=None, caso=False),
+    ])
+
+
+@pytest.fixture
+def causes_root(data_root):
+    base = data_root / "operation-performance" / "testco" / op.GPS_ANALYTICS
+    for folder in ("Week46Year2026", "Week47Year2026"):
+        (base / folder).mkdir(parents=True)
+        _causas(folder).to_parquet(base / folder / "causas_unidad.parquet")
+        _causas_rampa().to_parquet(base / folder / "causas_rampa.parquet")
+        (base / folder / "manifest.json").write_text("{}", encoding="utf-8")
+    pd.DataFrame([dict(unidad="T4", modelo="M1", modo="espera", minutos=90.0, minutos_exceso=20.0),
+                  dict(unidad="T4", modelo="M1", modo="otras_detenciones", minutos=60.0, minutos_exceso=15.0)]
+                 ).to_parquet(base / "Week47Year2026" / "modos_unidad.parquet")
+    return data_root
+
+
+def test_operational_verdict_maps_the_diagnosis_state():
+    assert op.operational_verdict("Sí") == op.OP_SI
+    assert op.operational_verdict("Parcial") == op.OP_REVISAR
+    assert op.operational_verdict("No descartable") == op.OP_REVISAR     # load without weighing: look on site
+    assert op.operational_verdict("No") == op.OP_NO
+    assert op.operational_verdict("Sin datos") == op.OP_SIN_DATOS
+    assert op.operational_verdict(None) == op.OP_SIN_DATOS
+
+
+def test_load_week_reads_the_five_causes_in_the_checklist_order(causes_root):
+    week47 = op.load_week(CLIENT, op.Week(2026, 47))
+    causes = op.unit_operational_causes(week47.causas, "T3")
+    assert causes["criterio"].tolist() == list(op.OPERATIONAL_CAUSES)        # ruta_lenta left out
+    assert causes["veredicto"].tolist() == [op.OP_SI, op.OP_REVISAR, op.OP_NO, op.OP_REVISAR, op.OP_NO]
+    t4 = op.unit_operational_causes(week47.causas, "T4")
+    assert t4.set_index("criterio")["veredicto"].to_dict()["carga"] == op.OP_SIN_DATOS   # no row: Sin datos
+    assert op.unit_operational_causes(week47.causas, "T2").empty
+    assert set(op.filter_fleet(week47, "F2").causas["unidad"]) == {"T4"}
+    assert op.load_week(CLIENT, op.Week(2026, 48)).causas is None
+    ramps = op.operational_ramps(week47.causas_rampa, "T3", "tramos_dificiles")
+    assert ramps["rampa_id"].tolist() == ["R1", "R2"]                          # the measured one first
+
+
+def test_operational_since_follows_the_unbroken_run(causes_root):
+    since = op.operational_since(CLIENT, op.Week(2026, 47), "T3")
+    assert since == {"tramos_dificiles": op.Week(2026, 46), "sector_lento": op.Week(2026, 46),
+                     "carga": op.Week(2026, 46)}
+
+
+def test_possible_causes_card_has_a_mechanical_and_an_operational_table(causes_root):
+    from dashboard.components import operation_performance_views as views
+    from src.i18n import t
+
+    week47 = op.load_week(CLIENT, op.Week(2026, 47))
+    card = views.unit_causes(week47, "T3")
+    tables = [n for n in _walk(card) if type(n).__name__ == "Table"]
+    assert len(tables) == 2
+    mechanical, operational = tables
+    assert t("opp.causes.col.oil") in str(mechanical) and t("opp.causes.col.oil") not in str(operational)
+    rows = [n for n in _walk(operational) if type(n).__name__ == "Tr"]
+    assert len(rows) == 6                                                   # header + 5 causes
+    text = str(operational)
+    assert "1. " + t("opp.causes.operational.cause.tramos_dificiles") in text
+    assert t("opp.causes.operational.verdict.si") in text and t("opp.causes.operational.verdict.revisar") in text
+    assert t("opp.causes.operational.where.some", yes=2, n=3, pct="75") in text
+    assert t("opp.causes.operational.peers.vs", ramp="R1", metric="% tiempo en tramos duros", value="56,5",
+             peers="40,2") in text
+    assert t("opp.causes.operational.next.tramos_dificiles") in text
+    assert t("opp.causes.operational.peers.iv", ramp="R2", iv="0,90", peers="1,00", climbs=15) in text   # not measured
+    assert t("opp.causes.operational.since", n=46) in text
+    assert t("opp.causes.operational.title") in str(card) and t("opp.causes.mechanical.title") in str(card)
+    # The mechanical rows still open their evidence; the operational ones do not.
+    assert len([n for n in _walk(card) if isinstance(getattr(n, "id", None), dict)]) == 2
+    # The stops are backed by the minutes of the modes.
+    t4 = str(views.unit_causes(week47, "T4"))
+    assert t("opp.causes.operational.peers.stops", wait="90", other="60", excess="35") in t4
+    assert t("opp.causes.operational.unit_missing", unit="T1") in str(views.unit_causes(week47, "T1"))
+    week46 = op.load_week(CLIENT, op.Week(2026, 46))
+    card46 = views.unit_causes(week46, "T3")
+    assert t("opp.causes.not_verified") in str(card46)
+    assert len([n for n in _walk(card46) if type(n).__name__ == "Table"]) == 1
+
+
+# ------------------------------------------------------------------------------------------------
 # The evidence of a cause (back of the "Posibles causas" card), read from gold
 # ------------------------------------------------------------------------------------------------
 

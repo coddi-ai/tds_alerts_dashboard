@@ -51,6 +51,9 @@ la data llega a:
 data/operation-performance/<cliente>/gold/WeekNNYearYYYY/*.parquet        paneles
 data/operation-performance/<cliente>/silver/WeekNNYearYYYY/tramos.parquet   posición GPS cada 100 m (mapa)
 data/operation-performance/<cliente>/silver/WeekNNYearYYYY/calidad.parquet  calidad de datos (fuera de la página)
+data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_unidad.parquet  causas operacionales (GPS Analytics)
+data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_rampa.parquet   su detalle por rampa
+data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/modos_unidad.parquet   minutos detenidos (respaldo)
 ```
 
 - `<cliente>` en minúsculas (`cda`, `capstone`). La raíz respeta `DASHBOARD_DATA_ROOT`.
@@ -152,6 +155,52 @@ Consistencia:
   - mediana semanal de la evidencia = `valor_unidad` en 4.261 de 4.261 valores;
   - suma de `cuenta` = `n_fuera_limite` en 2.578 de 2.578.
 - En el dashboard, `test_real_evidence_matches_the_verdict_and_draws` repite la primera comprobación con la data local y arma la vista de cada causa.
+
+### Causas operacionales (`gps_analytics/causas_unidad`)
+
+En **Evidencia por unidad > Posibles causas** hay dos tablas:
+
+1. **Causas mecánicas (OP-PE):** la de `verificacion`, sin cambios.
+2. **Causas operacionales (GPS Analytics):** las cinco causas del checklist operacional (`GPS-Analytics/docs/checklist_performance_operacional.md`, paso 2), una fila cada una, en este orden:
+
+| # | Causa | Criterio de GPS Analytics | Siguiente paso (Sí o Revisar) | Cómo se confirma |
+|---|---|---|---|---|
+| 1 | Le tocan los tramos más difíciles | `tramos_dificiles` | Revisar la asignación de ruta | Comparando las rutas asignadas |
+| 2 | El camino está malo en un sector | `sector_lento` | Inspeccionar el sector | Inspección en terreno o bitácora de caminos |
+| 3 | Pierde tiempo detenido | `detenciones` | Revisar despacho y colas | Eventos de despacho |
+| 4 | Va sobrecargado | `carga` | Revisar el carguío | Payload por ciclo |
+| 5 | Forma de manejar | `conduccion` | Conversar con Operaciones | Operador y turno |
+
+La segunda tabla aparece solo si GPS Analytics publicó las causas de la semana, y eso pasa solo en las semanas comparables (Capstone S44–S48, CDA S25–S28). Si no las publicó, la tarjeta queda como antes, solo con la tabla mecánica y sin títulos.
+
+**Origen.** Las tablas están en S3, en `MultiTechnique Alerts/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/`, con el `manifest.json` de cada carpeta. Las publica `scripts/publicar_s3.py --tablas operacional` de GPS-Analytics. Se leen tres:
+- `causas_unidad.parquet`: unidad × criterio. Columnas `estado`, `rampas_evaluadas`, `rampas_si`, `subidas_evaluadas`, `subidas_si`, `fraccion_si` y `rampas_si_ids`.
+- `causas_rampa.parquet`: unidad × rampa × criterio. Columnas `estado`, `iv_p50`, `iv_pares_p50` y `pasadas`; en las rampas donde la unidad es caso de IV bajo, además `metrica`, `valor`, `valor_pares` y `detalle`.
+- `modos_unidad.parquet`: solo para respaldar las detenciones, con los minutos en espera y en otras detenciones y los minutos sobre la flota.
+
+**Veredicto** (`op.operational_verdict`): sale del estado del criterio en GPS Analytics, que pondera las rampas comparables de la unidad por subidas.
+
+| Estado en GPS Analytics | Veredicto |
+|---|---|
+| Sí: rampas con ≥ 50 % de sus subidas | **Sí** |
+| Parcial: en menos rampas | **Revisar en terreno** |
+| No descartable: la carga sin pesaje, en Capstone | **Revisar en terreno** |
+| No | **No** |
+| Sin datos, o sin fila | **Sin datos** |
+
+«Sí» quiere decir que hay que ir a mirar, como en el checklist: la causa se confirma en terreno o con despacho.
+
+**Columnas de respaldo:** reemplazan a Telemetría y Aceite.
+
+| Columna | Qué muestra |
+|---|---|
+| Causa | Número, nombre y la pregunta simple del checklist. |
+| Dónde se cumple | En cuántas de sus rampas comparables se cumple, qué % de sus subidas suman esas rampas y cuáles son. |
+| La unidad frente a sus pares | Hasta 2 rampas. Primero las rampas con caso de IV bajo, donde va la métrica de la causa con el valor de la unidad frente al de sus pares y el detalle. Después, si faltan, las rampas donde la causa se cumple, con el IV de la unidad frente al de sus pares. En «Pierde tiempo detenido» se agregan los minutos de espera y de otras detenciones de la semana. |
+| Siguiente paso | Con Sí o Revisar: la acción del checklist (paso 3) y qué dato la confirma. Si no, «Nada por ahora». |
+| Desde | Con Sí o Revisar: la primera semana de la racha seguida de semanas con Sí o Revisar (`op.operational_since`). |
+
+Las filas operacionales no giran la tarjeta.
 
 ## Reglas que aplica el dashboard
 

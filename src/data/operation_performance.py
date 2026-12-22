@@ -263,6 +263,9 @@ class WeekData:
     escape: Optional[pd.DataFrame] = None
     calidad: Optional[pd.DataFrame] = None
     verificacion: Optional[pd.DataFrame] = None
+    causas: Optional[pd.DataFrame] = None       # GPS Analytics `causas_unidad` (operational causes), if published
+    causas_rampa: Optional[pd.DataFrame] = None  # GPS Analytics `causas_rampa`: the same per ramp
+    modos: Optional[pd.DataFrame] = None        # GPS Analytics `modos_unidad`: minutes lost per mode
     # Weeks behind `camiones` and `pasadas` when they span more than the selected week (fleet_window).
     window: Tuple[Week, ...] = ()
 
@@ -298,6 +301,9 @@ def load_week(client: str, week: Week, root=None) -> WeekData:
     if (client_root(client, root) / SILVER / week.folder / MANIFEST).is_file():
         data.calidad = load_table(client, week, QUALITY_TABLE, SILVER, root=root)
     data.verificacion = load_table(client, week, VERIFICATION_TABLE, GOLD, root=root)
+    data.causas = load_table(client, week, CAUSES_TABLE, GPS_ANALYTICS, root=root)
+    data.causas_rampa = load_table(client, week, CAUSES_RAMP_TABLE, GPS_ANALYTICS, root=root)
+    data.modos = load_table(client, week, MODES_TABLE, GPS_ANALYTICS, root=root)
     return data
 
 
@@ -326,6 +332,7 @@ def filter_fleet(data: WeekData, fleet: Optional[str]) -> WeekData:
         camiones=by_fleet(data.camiones), pasadas=pasadas, camion_dia=by_fleet(data.camion_dia),
         curvas=curvas, frenos=by_fleet(data.frenos), potencia=by_fleet(data.potencia),
         escape=by_fleet(data.escape), calidad=by_fleet(data.calidad), verificacion=by_fleet(data.verificacion),
+        causas=by_fleet(data.causas), causas_rampa=by_fleet(data.causas_rampa), modos=by_fleet(data.modos),
     )
 
 
@@ -398,6 +405,78 @@ def unit_causes(verificacion: Optional[pd.DataFrame], unit: Optional[str]) -> pd
     rows = verificacion[(verificacion["unidad"] == unit) & verificacion["veredicto"].isin(POSSIBLE_VERDICTS)].copy()
     rows["_orden"] = rows["veredicto"].map({v: i for i, v in enumerate(VERDICTS)})
     return rows.sort_values(["_orden", "causa"], kind="stable").drop(columns="_orden").reset_index(drop=True)
+
+
+# --- Operational causes (GPS Analytics, `gps_analytics/WeekNNYearYYYY/`) ------------------------------------
+# The five operational causes of the checklist (GPS-Analytics docs/checklist_performance_operacional.md, step 2),
+# judged by GPS Analytics' weekly diagnosis for each unit against its peers on the same ramps and week:
+# `causas_unidad` (unit x criterion: state over its climbs) and `causas_rampa` (unit x ramp x criterion: the
+# unit's metric against its peers' on the ramps where it is a low-IV case). Only comparable weeks have them.
+# `modos_unidad` (minutes lost per operational mode against the fleet) backs up the stops.
+GPS_ANALYTICS = "gps_analytics"
+CAUSES_TABLE, CAUSES_RAMP_TABLE, MODES_TABLE = "causas_unidad", "causas_rampa", "modos_unidad"
+# Checklist order: (criterion of GPS Analytics, what to do on a Sí or a Revisar, what would confirm it).
+OPERATIONAL_CAUSES = ("tramos_dificiles", "sector_lento", "detenciones", "carga", "conduccion")
+OP_SI, OP_REVISAR, OP_NO, OP_SIN_DATOS = "Sí", "Revisar en terreno", "No", "Sin datos"
+OPERATIONAL_VERDICTS = (OP_SI, OP_REVISAR, OP_NO, OP_SIN_DATOS)
+# GPS Analytics' state of a criterion (over the unit's comparable ramps, weighted by climbs) -> the verdict:
+# Sí in ramps with >= 50 % of its climbs; Parcial in fewer; "No descartable" when it cannot be ruled out (load
+# without weighing, Capstone): both need a look on site.
+OPERATIONAL_STATE = {"Sí": OP_SI, "Parcial": OP_REVISAR, "No descartable": OP_REVISAR, "No": OP_NO,
+                     "Sin datos": OP_SIN_DATOS}
+
+
+def operational_verdict(state) -> str:
+    return OPERATIONAL_STATE.get(str(state).strip() if state is not None else "", OP_SIN_DATOS)
+
+
+def unit_operational_causes(causas: Optional[pd.DataFrame], unit: Optional[str]) -> pd.DataFrame:
+    """The unit's five operational causes, in the checklist's order, with their verdict (`veredicto`). A cause the
+    week has no row for is "Sin datos"."""
+    if causas is None or causas.empty or not unit:
+        return pd.DataFrame()
+    rows = causas[(causas["unidad"] == unit) & causas["criterio"].isin(OPERATIONAL_CAUSES)]
+    if rows.empty:
+        return pd.DataFrame()
+    rows = rows.drop_duplicates("criterio").set_index("criterio").reindex(list(OPERATIONAL_CAUSES))
+    rows["unidad"] = unit
+    rows["veredicto"] = [operational_verdict(x) if isinstance(x, str) else OP_SIN_DATOS for x in rows["estado"]]
+    return rows.rename_axis("criterio").reset_index()
+
+
+def operational_ramps(causas_rampa: Optional[pd.DataFrame], unit: Optional[str], criterion: str) -> pd.DataFrame:
+    """The ramps of the unit for one criterion: the ones where it holds first, then the ones with a measured value
+    against the peers (its low-IV cases); most climbs first."""
+    if causas_rampa is None or causas_rampa.empty or not unit:
+        return pd.DataFrame()
+    rows = causas_rampa[(causas_rampa["unidad"] == unit) & (causas_rampa["criterio"] == criterion)].copy()
+    if rows.empty:
+        return rows
+    rows["_si"] = rows["estado"].eq("Sí")
+    rows["_valor"] = rows["valor"].notna() if "valor" in rows else False
+    rows = rows.sort_values(["_si", "_valor", "pasadas"], ascending=False, kind="stable")
+    return rows.drop(columns=["_si", "_valor"]).reset_index(drop=True)
+
+
+def operational_since(client: str, week: Week, unit: Optional[str], root=None) -> Dict[str, Week]:
+    """For each cause with a Sí or Revisar en terreno this week, the first week of its unbroken run of Sí or
+    Revisar up to this one (consecutive weeks with GPS Analytics causes; a missing week ends the run)."""
+    def flagged(w: Week) -> set:
+        rows = unit_operational_causes(load_table(client, w, CAUSES_TABLE, GPS_ANALYTICS, root=root), unit)
+        return set(rows.loc[rows["veredicto"].isin((OP_SI, OP_REVISAR)), "criterio"]) if not rows.empty else set()
+
+    since = {cause: week for cause in flagged(week)}
+    open_causes = set(since)
+    for earlier in reversed([w for w in available_weeks(client, GPS_ANALYTICS, root) if w < week]):
+        if not open_causes:
+            break
+        found = flagged(earlier)
+        for cause in list(open_causes):
+            if cause in found and since[cause].monday - earlier.monday == timedelta(days=7):
+                since[cause] = earlier
+            else:
+                open_causes.discard(cause)
+    return since
 
 
 def unit_checked(verificacion: Optional[pd.DataFrame], unit: Optional[str]) -> Dict[str, int]:
