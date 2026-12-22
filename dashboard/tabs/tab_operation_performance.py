@@ -122,12 +122,12 @@ def _fleet_view(data: op.WeekData, unit: Optional[str], all_fleets: bool = True)
     return children
 
 
-# Two ways to read the fleet: load against IV (scatter, the main one) and who goes to the bottom of the
+# Two ways to read the fleet: fuel per km against IV (scatter, the main one) and who goes to the bottom of the
 # pit (table).
 FLEET_VIEWS = ("dispersion", "tabla")
-# Horizontal axis of the scatter, the first one by default: the engine load on loaded climbs (both
-# clients), the measured payload when the client weighs every cycle (CDA) and the distance on ramps.
-SCATTER_X = ("carga_motor_cargado", "carga_t", "km_rampa")
+# Horizontal axis of the scatter, the first one by default: the fuel per km (once GPS Analytics publishes
+# it for the week), the engine load on loaded climbs (both clients), the measured payload when the client weighs every cycle (CDA) and the distance on ramps.
+SCATTER_X = (op.FUEL_METRIC, "carga_motor_cargado", "carga_t", "km_rampa")
 # The scatter's vertical axis is the IV against the manufacturer curve: how the truck performs against
 # what it should. (The relative IV, against the fleet, decides in the table.)
 SCATTER_Y = "iv_p50"
@@ -136,7 +136,8 @@ SCATTER_Y = "iv_p50"
 def scatter_x_options(data: op.WeekData) -> list:
     columns = set(data.pasadas.columns) if data.pasadas is not None else set()
     return [x for x in SCATTER_X
-            if (x != "carga_t" or data.measured_payload)
+            if (x != op.FUEL_METRIC or op.fuel_per_km(data).notna().any())
+            and (x != "carga_t" or data.measured_payload)
             and (x != "carga_motor_cargado" or "carga_motor_pct_media" in columns)]
 
 

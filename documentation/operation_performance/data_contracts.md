@@ -9,9 +9,10 @@ fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **
 
 - **Flota** (la decisión): los **indicadores de la semana** (desempeño ligado a la operación, con su
   color contra las semanas anteriores); una tarjeta a todo el ancho con un selector de vista: el
-  **scatter carga de motor vs IV contra la curva** (vista principal; eje horizontal en un desplegable:
-  carga de motor cargado —por defecto—, payload medio (CDA) o distancia en rampa; eje vertical siempre
-  el IV contra la curva, con 1,00 marcado) o el
+  **scatter litros/km vs IV contra la curva, con el radio según las alertas** (vista principal; eje
+  horizontal en un desplegable: litros/km —por defecto, si GPS Analytics los publicó—, carga de motor
+  cargado, payload medio (CDA) o distancia en rampa; eje vertical siempre el IV contra la curva, con
+  1,00 marcado) o el
   **tabla ¿Quién va a fondo de mina?** (como "Estado por Componente y Máquina" del monitor de aceite:
   una fila por unidad, mejor IV relativo arriba, ordenable por cualquier columna; unidad, decisión,
   carga —payload medido; distancia en rampa sin payload— e IV relativo, que es el que decide, quedan
@@ -54,6 +55,7 @@ data/operation-performance/<cliente>/silver/WeekNNYearYYYY/calidad.parquet  cali
 data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_unidad.parquet  causas operacionales (GPS Analytics)
 data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/causas_rampa.parquet   su detalle por rampa
 data/operation-performance/<cliente>/gps_analytics/WeekNNYearYYYY/modos_unidad.parquet   minutos detenidos (respaldo)
+data/operation-performance/<cliente>/gps_analytics/combustible/WeekNNYearYYYY.parquet    litros y km por camión (scatter)
 ```
 
 - `<cliente>` en minúsculas (`cda`, `capstone`). La raíz respeta `DASHBOARD_DATA_ROOT`.
@@ -263,6 +265,16 @@ Las filas operacionales no giran la tarjeta.
   que la decisión de la tarjeta puede diferir de la de `camiones` de esa semana. CDA: 1 semana. "Desempeño según la carga"
   corta las subidas cargadas en 6 grupos de igual tamaño (cuantiles de la flota; una por valor si hay
   ≤ 6 valores distintos) y compara la mediana de la unidad (≥ 3 subidas en el grupo) con la de la flota.
+- **Combustible del scatter** (`fuel_per_km`): `litros` / `km_con_dato` de
+  `gps_analytics/combustible/WeekNNYearYYYY.parquet`, sumando las semanas de la tarjeta antes de dividir.
+  Es todo el recorrido (cargado y vacío), no el `combustible_l_km` de `unit_stress`, que es solo subida
+  cargada. Con menos de 2 días buenos (`MIN_FUEL_DAYS`) la unidad queda fuera y la nota la nombra. Lo
+  publica `scripts/publicar_s3.py --tablas combustible` de GPS-Analytics.
+- **Alertas del scatter** (`fleet_alert_counts`): alertas de la unidad en los 14 días que terminan el
+  domingo de la semana elegida (hora de Chile). `alert_state`: 0–1 normal, 2–5 algunas, más de 5 anormal;
+  radio 1×, 1,5× y 2×. El color sigue siendo el IV. Una unidad cuyas alertas el usuario no puede ver
+  (`config/unit_filter.yaml`) va sin relleno, nunca como 0 alertas; un cliente sin alertas, todas del mismo
+  tamaño y con aviso.
 - **Semanas anteriores**: `camion_dia` de cada semana completa hasta la elegida. Línea de la unidad =
   media móvil de 3 días calendario de su `iv_rel_p50` diario, cada día ponderado por sus `pasadas`;
   línea de la flota = media móvil de 3 días de la mediana diaria de su flota. Los ejes marcan cada

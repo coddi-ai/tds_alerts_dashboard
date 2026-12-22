@@ -16,8 +16,9 @@ Two things have to agree for that:
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import date, timedelta
-from typing import Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import pandas as pd
 
@@ -27,6 +28,13 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 CHILE_TZ = "America/Santiago"
+
+# State of a truck by the alerts it raised in the days up to the end of the selected week (fleet scatter):
+# 0-1 normal, 2-5 some, more than 5 abnormal.
+ALERT_WINDOW_DAYS = 14
+ALERTS_NORMAL, ALERTS_SOME, ALERTS_ABNORMAL = "normal", "algunas", "anormal"
+ALERT_STATES = (ALERTS_NORMAL, ALERTS_SOME, ALERTS_ABNORMAL)
+MAX_ALERTS_NORMAL, MAX_ALERTS_SOME = 1, 5
 _UNIT_RE = re.compile(r"^([A-Z]*)[\s\-_]*0*(\d+)$")
 
 
@@ -83,3 +91,42 @@ def unit_week_alerts(client: Optional[str], monday: date, sunday: date, unit: Op
             alerts = alerts[(stamps >= start) & (stamps < end)]
         alerts = alerts.sort_values("Timestamp", ascending=False)
     return alerts.reset_index(drop=True)
+
+
+def alert_state(count: int) -> str:
+    """0-1 alerts: normal; 2-5: some; more than 5: abnormal."""
+    if count <= MAX_ALERTS_NORMAL:
+        return ALERTS_NORMAL
+    return ALERTS_SOME if count <= MAX_ALERTS_SOME else ALERTS_ABNORMAL
+
+
+def alert_window(sunday: date, days: int = ALERT_WINDOW_DAYS) -> Tuple[date, date]:
+    """First and last day (Chile) of the `days` days that end with the selected week."""
+    return sunday - timedelta(days=days - 1), sunday
+
+
+def fleet_alert_counts(client: Optional[str], sunday: date, units: Iterable[str],
+                       days: int = ALERT_WINDOW_DAYS) -> Optional[Dict[str, int]]:
+    """Alerts each unit raised in the `days` days up to `sunday` (0 when it raised none). None when the client
+    has no alerts at all or they cannot be read: "no alerts" and "not known" must not look the same. For the
+    same reason a unit whose alerts this viewer may not see (src/data/unit_filter.py) is left out, not 0."""
+    if not client:
+        return None
+    from src.data import unit_filter
+    from src.data.loaders import client_has_alert_partitions, load_alerts_for_scope     # see unit_week_alerts
+
+    units = unit_filter.filter_units(units, client)
+    first, last = alert_window(sunday, days)
+    try:
+        if not client_has_alert_partitions(client):
+            return None
+        alerts = load_alerts_for_scope(client, start_date=first, end_date=last)
+    except Exception:
+        logger.exception("Operación y rendimiento: could not read the alerts of %s up to %s", client, sunday)
+        return None
+    if alerts is None or alerts.empty or not {"UnitId", "Timestamp"} <= set(alerts.columns):
+        return {unit: 0 for unit in units}
+    start, end = week_bounds_utc(first, last)
+    stamps = to_utc_naive(alerts["Timestamp"])
+    seen = Counter(alerts.loc[(stamps >= start) & (stamps < end), "UnitId"])
+    return {unit: sum(n for theirs, n in seen.items() if same_unit(unit, theirs)) for unit in units}

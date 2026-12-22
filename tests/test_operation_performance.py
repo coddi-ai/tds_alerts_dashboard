@@ -1860,6 +1860,117 @@ def test_unit_week_alerts_keeps_the_units_alerts_of_the_chile_week(alerts_scope)
     assert unit_week_alerts(CLIENT, week.monday, week.sunday, None).empty
 
 
+# ------------------------------------------------------------------------------------------------
+# Fleet scatter: fuel per km (GPS Analytics) and alerts of the last two weeks
+# ------------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def fuel_root(data_root):
+    folder = data_root / "operation-performance" / "testco" / op.GPS_ANALYTICS / op.FUEL_FOLDER
+    folder.mkdir(parents=True)
+    pd.DataFrame({"unidad": ["T1", "T2", "T3"], "litros": [1000.0, 500.0, 900.0], "km_con_dato": [100.0, 50.0, 0.0],
+                  "dias_operativos": [3, 1, 0]}).to_parquet(folder / "Week46Year2026.parquet")
+    pd.DataFrame({"unidad": ["T1", "T2", "T3"], "litros": [600.0, 700.0, 900.0], "km_con_dato": [100.0, 50.0, 90.0],
+                  "dias_operativos": [2, 1, 1]}).to_parquet(folder / "Week47Year2026.parquet")
+    return data_root
+
+
+def test_fuel_per_km_adds_the_window_before_dividing(fuel_root):
+    data = op.load_week(CLIENT, op.Week(2026, 47))
+    one = op.fuel_per_km(data)
+    assert one["T1"] == pytest.approx(6.0)
+    assert pd.isna(one["T2"])                                    # a single good day is not enough
+    two = op.fuel_per_km(op.fleet_window(data, 2))
+    assert two["T1"] == pytest.approx(8.0)                       # 1600 l / 200 km, not the mean of 10 and 6
+    assert two["T2"] == pytest.approx(12.0)
+    assert pd.isna(two["T3"])
+
+
+def test_fuel_is_the_default_axis_only_when_published(week47):
+    from dashboard.tabs import tab_operation_performance as tab
+
+    assert op.fuel_per_km(week47).empty
+    assert op.FUEL_METRIC not in tab.scatter_x_options(week47)
+
+
+def test_scatter_opens_on_the_fuel_and_names_the_units_without_it(fuel_root, alerts_scope, monkeypatch):
+    import src.data.loaders as loaders
+    from dashboard.callbacks import operation_performance_callbacks as cb
+    from dashboard.components import operation_performance_charts as charts
+    from dashboard.tabs import tab_operation_performance as tab
+
+    monkeypatch.setattr(loaders, "client_has_alert_partitions", lambda client: True)
+    assert tab.scatter_x_options(op.load_week(CLIENT, op.Week(2026, 47)))[0] == op.FUEL_METRIC
+    figure, how, *_ = cb.update_fleet("dispersion", None, CLIENT, "Week47Year2026", "all")
+    assert figure.layout.xaxis.title.text == charts.stress_label(op.FUEL_METRIC)
+    drawn = {row[0] for trace in figure.data if trace.customdata is not None for row in trace.customdata}
+    assert drawn == {"T1"}
+    assert "T2" in how and "09-11-2026" in how and "22-11-2026" in how
+
+
+def test_alert_states_and_radius():
+    from dashboard.components import operation_performance_charts as charts
+    from src.data import operation_performance_alerts as oa
+
+    assert [oa.alert_state(n) for n in (0, 1, 2, 5, 6)] == [
+        oa.ALERTS_NORMAL, oa.ALERTS_NORMAL, oa.ALERTS_SOME, oa.ALERTS_SOME, oa.ALERTS_ABNORMAL]
+    assert charts.ALERT_SIZE[oa.ALERTS_ABNORMAL] == 2 * charts.ALERT_SIZE[oa.ALERTS_NORMAL]
+    stress = pd.DataFrame({"unidad": ["A", "B", "C"], "flota": "F", "decision": op.CONFORME, "iv_p50": [1.1, 1.2, 1.3],
+                           "l_km": [10.0, 11.0, 12.0], "viajes": [5, 50, 9]})
+    figure = charts.stress_scatter_figure(stress, "l_km", "iv_p50", alerts={"A": 1, "B": 3, "C": 9})
+    size = dict(zip([row[0] for row in figure.data[0].customdata], figure.data[0].marker.size))
+    assert size == {"A": 14, "B": 21, "C": 28}
+    assert len(figure.data) == 1 + len(oa.ALERT_STATES)          # and what each size means
+    plain = charts.stress_scatter_figure(stress, "l_km", "iv_p50")
+    assert set(plain.data[0].marker.size) == {14} and len(plain.data) == 1
+    # A truck whose alerts are not known is hollow, never "0 alerts".
+    partial = charts.stress_scatter_figure(stress, "l_km", "iv_p50", alerts={"A": 0, "B": 3}).data[0]
+    look = {row[0]: (symbol, row[2]) for row, symbol in zip(partial.customdata, partial.marker.symbol)}
+    assert look["C"][0] == "circle-open" and charts.t("opp.scatter.alerts_no_data") in look["C"][1]
+    assert look["A"][0] == "circle"
+
+
+def test_fleet_alert_counts_covers_the_two_weeks(monkeypatch):
+    import src.data.loaders as loaders
+    from src.data.operation_performance_alerts import fleet_alert_counts
+
+    asked = {}
+
+    def scope(client, *, units=None, start_date=None, end_date=None):
+        asked.update(start=start_date, end=end_date)
+        return pd.DataFrame({"UnitId": ["T_9", "T_9", "T_9", "T_10", "T_9"], "Timestamp": pd.to_datetime([
+            "2026-11-09 03:00", "2026-11-23 02:59", "2026-11-09 02:59", "2026-11-15 12:00", "2026-11-23 03:00"])})
+
+    monkeypatch.setattr(loaders, "load_alerts_for_scope", scope)
+    monkeypatch.setattr(loaders, "client_has_alert_partitions", lambda client: True)
+    week = op.Week(2026, 47)
+    assert fleet_alert_counts("cda", week.sunday, ["09", "10", "11"]) == {"09": 2, "10": 1, "11": 0}
+    assert asked == {"start": date(2026, 11, 9), "end": week.sunday}
+    monkeypatch.setattr(loaders, "client_has_alert_partitions", lambda client: False)
+    assert fleet_alert_counts("cda", week.sunday, ["09"]) is None
+
+
+def test_fleet_alert_counts_leaves_out_the_units_the_viewer_may_not_see(monkeypatch, tmp_path):
+    import src.data.loaders as loaders
+    from src.data import unit_filter
+    from src.data.operation_performance_alerts import fleet_alert_counts
+
+    path = tmp_path / "unit_filter.yaml"
+    path.write_text("enabled: true\nclients:\n  testco:\n    units: [T1]\n", encoding="utf-8")
+    monkeypatch.setattr(unit_filter, "CONFIG_PATH", path)
+    unit_filter.reset_cache()
+    monkeypatch.setattr(loaders, "client_has_alert_partitions", lambda client: True)
+    monkeypatch.setattr(loaders, "load_alerts_for_scope", lambda client, **_: pd.DataFrame())
+    try:
+        with unit_filter.viewing_as(admin=False):
+            assert fleet_alert_counts("testco", date(2026, 11, 22), ["T1", "T2"]) == {"T1": 0}
+        with unit_filter.viewing_as(admin=True):
+            assert fleet_alert_counts("testco", date(2026, 11, 22), ["T1", "T2"]) == {"T1": 0, "T2": 0}
+    finally:
+        monkeypatch.undo()
+        unit_filter.reset_cache()
+
+
 def test_unit_alerts_table_links_each_alert_to_its_detail(alerts_scope):
     from dash import dcc
 

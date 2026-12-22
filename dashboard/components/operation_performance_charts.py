@@ -16,7 +16,7 @@ point at the engine in neutral gray. Data values (decisions, causes, unit ids) a
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -25,6 +25,7 @@ import plotly.graph_objects as go
 from shared.severity import SEVERITY_TIERS
 from src.charts.theme import BRAND_AXIS, BRAND_GRID, BRAND_MUTED, BRAND_TITLE, FONT_FAMILY, SEQUENTIAL_SCALE
 from src.data import operation_performance as op
+from src.data import operation_performance_alerts as op_alerts
 from src.i18n import current_language, t
 
 # Categorical order for identities with no status meaning (engine causes, highlighted trucks).
@@ -683,7 +684,7 @@ def fleet_ramp_map_figure(segments: pd.DataFrame, base: str = "satelite",
 
 STRESS_DECIMALS = {"viajes": 0, "km_rampa": 0, "carga_t": 0, "h_carga_alta": 1, "carga_motor": 0,
                    "carga_motor_cargado": 1,
-                   "potencia_hp": 0, "rpm": 0, "combustible_l_km": 1, "pend_subida": 1, "iv_rel_p50": 2,
+                   "potencia_hp": 0, "rpm": 0, "combustible_l_km": 1, "l_km": 1, "pend_subida": 1, "iv_rel_p50": 2,
                    "iv_p50": 2, "s_perdidos_viaje": 0, "indice_estres": 2, "pend_pct": 1,
                    "carga_motor_pct_media": 0, "rpm_media": 0, "potencia_hp_media": 0}
 # Less worked than its fleet (blue) - like it (white) - more worked (orange): no good/bad reading.
@@ -825,10 +826,20 @@ def fleet_heatmap_figure(stress: pd.DataFrame, columns: Sequence[str], measured_
     return fig
 
 
+# Bubble diameter (px) of the fleet scatter by the truck's alert state: an abnormal truck has twice the
+# radius of a normal one. The legend's keys keep the same proportion (Plotly caps them at 16 px).
+ALERT_SIZE = {op_alerts.ALERTS_NORMAL: 14, op_alerts.ALERTS_SOME: 21, op_alerts.ALERTS_ABNORMAL: 28}
+ALERT_KEY_SCALE = 16 / 28
+
+
 def stress_scatter_figure(stress: pd.DataFrame, x: str, y: str, measured_payload: bool = True,
-                          selected: Optional[str] = None) -> go.Figure:
-    """One bubble per unit: how hard it was worked (x) against how it performed (y), sized by its trips;
-    the fleet medians split the plane in four. `customdata[0]` = unit.
+                          selected: Optional[str] = None, alerts: Optional[Mapping[str, int]] = None) -> go.Figure:
+    """One bubble per unit: what it burned or how hard it was worked (x) against how it performed (y); the
+    fleet medians split the plane in four. `customdata[0]` = unit.
+
+    The radius is the unit's alert state (`alerts`: its alerts of the last two weeks), in three steps;
+    without `alerts` every bubble has the normal size and the legend says nothing about them. A unit that
+    `alerts` does not name is not known: a hollow bubble of the normal size.
 
     The color says the same as the height: with the IV against the curve on the vertical axis, over the
     curve (>= 1,00), near it (0,97-1,00) or under it (< 0,97), with the decision's cuts; with any other
@@ -839,7 +850,15 @@ def stress_scatter_figure(stress: pd.DataFrame, x: str, y: str, measured_payload
     if df.empty:
         return empty_figure(t("opp.empty.no_stress"))
     trips = pd.to_numeric(df.get("viajes", pd.Series(1, index=df.index)), errors="coerce").fillna(1)
-    size_ref = 2.0 * max(float(trips.max()), 1.0) / 34 ** 2
+    counts = None if alerts is None else df["unidad"].map(alerts)
+    known = pd.Series(True, index=df.index) if counts is None else counts.notna()
+    states = pd.Series(op_alerts.ALERTS_NORMAL, index=df.index)
+    alerts_text = pd.Series("", index=df.index)
+    if counts is not None:
+        states[known] = counts[known].map(op_alerts.alert_state)
+        alerts_text = pd.Series(["<br>" + (t("opp.scatter.alerts_hover", n=int(n)) if ok else t("opp.scatter.alerts_no_data"))
+                                 for n, ok in zip(counts, known)], index=df.index)
+    sizes = states.map(ALERT_SIZE)
     xl, yl = stress_label(x, measured_payload), stress_label(y, measured_payload)
     xf, yf = STRESS_DECIMALS.get(x, 1), STRESS_DECIMALS.get(y, 2)
     fig = go.Figure()
@@ -854,18 +873,29 @@ def stress_scatter_figure(stress: pd.DataFrame, x: str, y: str, measured_payload
         color, label = decision_color, (lambda d: d)
     for group in order:
         part = df[groups == group]
+        part = part.loc[sizes.loc[part.index].sort_values(ascending=False, kind="stable").index]   # small ones on top
         name = label(group)
+        custom = [part["unidad"], trips.loc[part.index]] + [alerts_text.loc[part.index]]
         fig.add_trace(go.Scatter(
             x=part[x], y=part[y], mode="markers+text", name=name, text=part["unidad"],
             textposition="top center", textfont={"size": 10, "color": BRAND_MUTED},
-            marker={"color": color(group), "size": trips.loc[part.index], "sizemode": "area",
-                    "sizeref": size_ref, "sizemin": 6, "opacity": 0.85,
+            marker={"color": color(group), "size": sizes.loc[part.index], "opacity": 0.8,
+                    "symbol": ["circle" if ok else "circle-open" for ok in known.loc[part.index]],
                     "line": {"color": _selected_line(part["unidad"], selected),
                              "width": [3 if u == selected else 0 for u in part["unidad"]]}},
-            customdata=np.column_stack([part["unidad"], trips.loc[part.index]]),
+            customdata=np.column_stack([c.astype(object) for c in custom]),
             hovertemplate="<b>%{customdata[0]}</b> · " + name + "<br>" + xl + f" %{{x:,.{xf}f}}<br>" + yl
-            + f" %{{y:,.{yf}f}}<br>%{{customdata[1]:.0f}} " + t("opp.stress.trips") + "<extra></extra>",
+            + f" %{{y:,.{yf}f}}<br>%{{customdata[1]:.0f}} " + t("opp.stress.trips")
+            + "%{customdata[2]}<extra></extra>",
         ))
+    if counts is not None:
+        # Legend only: what each size means, in grey (the color says something else).
+        for state in op_alerts.ALERT_STATES:
+            fig.add_trace(go.Scatter(
+                x=[None], y=[None], mode="markers", name=t(f"opp.scatter.alerts.{state}"), hoverinfo="skip",
+                marker={"color": BRAND_MUTED, "size": ALERT_SIZE[state] * ALERT_KEY_SCALE},
+            ))
+        fig.update_layout(legend={"itemsizing": "trace"})
     fig.add_vline(x=float(df[x].median()), line={"color": BRAND_MUTED, "width": 1, "dash": "dash"})
     fig.add_hline(y=float(df[y].median()), line={"color": BRAND_MUTED, "width": 1, "dash": "dash"})
     if y == "iv_rel_p50":

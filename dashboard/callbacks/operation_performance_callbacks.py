@@ -31,6 +31,7 @@ from dashboard.components import operation_performance_views as views
 from dashboard.components.source_status import render_service_data_sources
 from dashboard.tabs import tab_operation_performance as tab
 from src.data import operation_performance as op
+from src.data import operation_performance_alerts as op_alerts
 from src.data import operation_performance_evidence as evidence_data
 from src.i18n import t
 from src.utils.logger import get_logger
@@ -461,7 +462,7 @@ def follow_ramp_metric(metric):
 
 
 # ------------------------------------------------------------------------------------------------
-# Fleet view: load against IV (scatter) or who goes to the bottom of the pit (table)
+# Fleet view: fuel per km against IV (scatter) or who goes to the bottom of the pit (table)
 # ------------------------------------------------------------------------------------------------
 
 HIDDEN = {"display": "none"}
@@ -491,8 +492,22 @@ def update_fleet(view, x, client, folder, fleet):
         stress = op.unit_stress(data.pasadas, data.camiones)
         xs = tab.scatter_x_options(data)
         x = x if x in xs else xs[0]
-        figure = charts.stress_scatter_figure(stress, x, tab.SCATTER_Y, measured)
-        how = t("opp.panel.scatter.how")
+        fuel = op.fuel_per_km(data)
+        stress[op.FUEL_METRIC] = stress["unidad"].map(fuel)
+        counts = op_alerts.fleet_alert_counts(client, data.week.sunday, stress["unidad"])
+        figure = charts.stress_scatter_figure(stress, x, tab.SCATTER_Y, measured, alerts=counts)
+        how = [t("opp.panel.scatter.how")]
+        if counts is None:
+            how.append(t("opp.scatter.alerts_unknown"))
+        else:
+            first, last = op_alerts.alert_window(data.week.sunday)
+            how.append(t("opp.scatter.alerts_window", start=_date(first), end=_date(last)))
+            if not set(stress["unidad"]) <= set(counts):
+                how.append(t("opp.scatter.alerts_hidden"))
+        missing = op.sort_units(stress.loc[stress[x].isna() & stress["iv_p50"].notna(), "unidad"])
+        if x == op.FUEL_METRIC and missing:
+            how.append(t("opp.scatter.no_fuel", units=", ".join(missing)))
+        how = " ".join(how)
     else:
         figure = no_update
         how = t("opp.panel.table.how" if measured else "opp.panel.table.how_nominal")

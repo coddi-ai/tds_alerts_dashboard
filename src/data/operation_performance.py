@@ -393,6 +393,38 @@ def fleet_window(data: Optional[WeekData], weeks: Optional[int] = None, root=Non
                    window=tuple(earlier) + (data.week,))
 
 
+# --- Fuel per km (GPS Analytics `gps_analytics/combustible/WeekNNYearYYYY.parquet`) -----------------
+# Liters over every km the truck drove (loaded, empty and idling), not only its climbs (that one is
+# unit_stress' `combustible_l_km`). One row per truck and week with the sums of its days with a credible
+# speed; a truck needs this many of them over the weeks read.
+FUEL_FOLDER = "combustible"
+FUEL_METRIC = "l_km"
+MIN_FUEL_DAYS = 2
+
+
+def fuel_per_km(data: Optional[WeekData], root=None) -> pd.Series:
+    """Liters per km by unit over the week (or the weeks of its window: the sums are added, then divided).
+    Empty when GPS Analytics did not publish them; NaN for a unit without enough good days."""
+    if data is None:
+        return pd.Series(dtype=float, name=FUEL_METRIC)
+    frames = []
+    for week in data.window or (data.week,):
+        path = client_root(data.client, root) / GPS_ANALYTICS / FUEL_FOLDER / f"{week.folder}.parquet"
+        try:
+            stat = path.stat()
+            frames.append(_read_parquet_cached(str(path), stat.st_mtime_ns, stat.st_size,
+                                               ("unidad", "litros", "km_con_dato", "dias_operativos")))
+        except OSError:
+            continue
+        except Exception:
+            logger.exception("Operación y rendimiento: could not read %s", path)
+    if not frames:
+        return pd.Series(dtype=float, name=FUEL_METRIC)
+    total = pd.concat(frames, ignore_index=True).groupby("unidad")[["litros", "km_con_dato", "dias_operativos"]].sum()
+    ok = total["litros"].gt(0) & total["km_con_dato"].gt(0) & total["dias_operativos"].ge(MIN_FUEL_DAYS)
+    return (total["litros"] / total["km_con_dato"].where(ok)).rename(FUEL_METRIC)
+
+
 # ------------------------------------------------------------------------------------------------
 # Verification of causes
 # ------------------------------------------------------------------------------------------------
