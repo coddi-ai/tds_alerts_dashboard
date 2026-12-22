@@ -3,7 +3,8 @@
 Who the user is, which client they may use and what role they save under are decided here from the server-side session
 (``src/data/alert_followup_access.py``), never from what the browser sends. Every figure comes from the read model
 (``src/data/alert_followup_model.py``) as the *viewing* user sees it (``unit_filter``), and a response is one new event
-written S3-first (``src/data/alert_followup_store.py``).
+written S3-first (``src/data/alert_followup_store.py``). A "bulk" answer is several such events (one per alerta) sharing a
+``batch_id`` and a timestamp; their ids are derived from the batch, so a repeated click writes nothing twice.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import logging
 import time
 import uuid
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from dash import ALL, Input, Output, State, callback, ctx, no_update
 from dash.exceptions import PreventUpdate
@@ -26,8 +27,6 @@ from src.data import alert_followup_model as model
 from src.data import alert_followup_store as store
 from src.data import alert_followup_view as view
 from src.data.alert_followup_config import (
-    ANORMAL,
-    ALERTA,
     ANSWERS,
     FOLLOWUP_STATUSES,
     MAX_TEXT_CHARS,
@@ -40,9 +39,11 @@ from src.utils.dash_ids import from_id_text
 logger = logging.getLogger(__name__)
 
 NAV_PATTERN = {"type": widgets.NAV_TYPE, "action": ALL, "target": ALL}
+QUICK_PATTERN = {"type": tab.QUICK_TYPE, "answer": ALL, "item": ALL}
 UNIT_ACTIONS = ("card", "unit", "unit-prev", "unit-next")
 ITEM_ACTIONS = ("item", "item-prev", "item-next", "open")
 DUPLICATE_WINDOW_SECONDS = 10
+APPLY_OTHERS = "apply"
 
 
 # --------------------------------------------------------------------------- shared helpers
@@ -58,7 +59,8 @@ def _nav(value: Optional[dict]) -> dict:
     nav = dict(DEFAULT_NAV)
     if isinstance(value, dict):
         nav.update({k: value.get(k) for k in DEFAULT_NAV if k in value})
-    nav["system"] = nav.get("system") or view.ALL
+    nav["bulk"] = bool(nav.get("bulk"))
+    nav["all_ev"] = bool(nav.get("all_ev"))
     return nav
 
 
@@ -66,19 +68,36 @@ def _filters(client: str, value: Optional[dict]) -> dict:
     filters = dict(DEFAULT_FILTERS)
     if isinstance(value, dict):
         filters.update({k: value.get(k) for k in DEFAULT_FILTERS if k in value})
-    if filters["cls"] not in (view.ALL, ANORMAL, ALERTA):
+    if filters["cls"] not in (view.ALL, *view.STATUS_FILTERS):
         filters["cls"] = view.ALL
     if filters["source"] not in view.enabled_sources(client):
         filters["source"] = view.ALL
     if filters["kpi"] not in view.KPI_KEYS:
         filters["kpi"] = None
+    if filters["scope"] not in view.SCOPES:
+        filters["scope"] = view.DEFAULT_SCOPE
+    filters["system"] = str(filters.get("system") or view.ALL)[:120]
     filters["q"] = str(filters.get("q") or "")[:80]
     return filters
 
 
 def _review(client: str, filters: dict) -> model.Review:
-    """The review of the current viewer, narrowed to the Fuente filter (classification is applied by each screen)."""
-    return view.restrict_source(model.get_review(client), filters["source"])
+    """The review of the current viewer, narrowed to the Fuente and Sistema filters (the unit status filter and the scope are
+    applied by each screen). A system the viewer no longer has is ignored."""
+    narrowed = view.restrict_source(model.get_review(client), filters["source"])
+    system = filters["system"] if filters["system"] in view.systems_in(narrowed) else view.ALL
+    return view.restrict_system(narrowed, system)
+
+
+def _scope_rows(review: model.Review, filters: dict, reference: model.Reference, unit: Optional[str] = None) -> List[model.UnitRow]:
+    """The units of the list in scope, in review order; the open unit stays in it even after its last pending alerta is
+    answered (so the left list and Anterior / Siguiente do not jump)."""
+    listed = view.filter_rows(review.rows, query=filters["q"], classification=filters["cls"], kpi=filters["kpi"],
+                              scope=filters["scope"], reference=reference)
+    names = {row.unit for row in listed}
+    if unit and unit not in names:
+        return [row for row in review.rows if row.unit in names or row.unit == unit]
+    return listed
 
 
 def _selected(review: model.Review, nav: dict):
@@ -87,9 +106,16 @@ def _selected(review: model.Review, nav: dict):
     item = None
     if row is not None and nav.get("item"):
         item = next((it for it in row.items if it.item_id == nav["item"]), None)
-        if item is not None and nav["system"] != view.ALL and item.system_label != nav["system"]:
-            item = None
     return row, item
+
+
+def _find_item(review: model.Review, item_id: str) -> Optional[model.Item]:
+    """An item the viewer may see (never one of a hidden unit)."""
+    for row in review.rows:
+        for item in row.items:
+            if item.item_id == item_id:
+                return item
+    return None
 
 
 def _actor_label(user_data: Optional[dict]) -> Optional[str]:
@@ -129,12 +155,26 @@ def _switch_tab(_review_clicks, _summary_clicks):
     State("user-info-store", "data"),
 )
 def _tab_badge(_refresh, selected_client, user_data):
-    """Units with at least one pending item for the viewer: the same number as the sidebar badge, hidden at 0."""
+    """Units with a novedad for the viewer: the same number as the sidebar badge, hidden at 0 (spec §2.B.1.4)."""
     client = _client(selected_client, user_data)
     if not client:
         return "", True
-    count = model.pending_units(model.get_review(client).rows)
+    count = model.news_units(model.get_review(client).rows, model.client_reference(client))
     return str(count), count == 0
+
+
+@callback(
+    Output(IDS["strip"], "children"),
+    Input(IDS["refresh_store"], "data"),
+    Input("client-selector", "value"),
+    State("user-info-store", "data"),
+)
+def _freshness_strip(_refresh, selected_client, user_data):
+    """"Datos al ..." and one chip per source with its last successful run; the error text only for the CODDI team."""
+    client = _client(selected_client, user_data)
+    if not client:
+        return []
+    return tab.render_strip(view.data_strip(client, show_errors=_actor_label(user_data) == "coddi"), client)
 
 
 # --------------------------------------------------------------------------- Operador (session-scoped, like the ERP pages)
@@ -166,15 +206,36 @@ def _footer(operator, user_data):
 @callback(
     Output(IDS["source"], "options"),
     Output(IDS["sum_source"], "options"),
+    Output(IDS["source_field"], "style"),
     Input("client-selector", "value"),
     State("user-info-store", "data"),
 )
 def _source_options(selected_client, user_data):
+    """The Fuente filter lists the client's sources and is hidden when there is only one (spec §2.C.3)."""
     client = _client(selected_client, user_data)
     options = [{"label": t("alert_followup.all_f"), "value": view.ALL}]
-    if client:
-        options += [{"label": tab.source_name(source), "value": source} for source in view.enabled_sources(client)]
-    return options, options
+    sources = view.enabled_sources(client) if client else ()
+    options += [{"label": tab.source_name(source), "value": source} for source in sources]
+    return options, options, ({"display": "none"} if len(sources) <= 1 else {})
+
+
+@callback(
+    Output(IDS["system"], "options"),
+    Output(IDS["system"], "value"),
+    Input(IDS["refresh_store"], "data"),
+    Input("client-selector", "value"),
+    State(IDS["system"], "value"),
+    State("user-info-store", "data"),
+)
+def _system_options(_refresh, selected_client, current, user_data):
+    """The Sistema filter lists the canonical system names present in the client's alertas (spec §2.B.3)."""
+    client = _client(selected_client, user_data)
+    options = [{"label": t("alert_followup.all_m"), "value": view.ALL}]
+    if not client:
+        return options, view.ALL
+    names = view.systems_in(model.get_review(client))
+    options += [{"label": name, "value": name} for name in names]
+    return options, (current if current in names else view.ALL)
 
 
 @callback(
@@ -182,12 +243,13 @@ def _source_options(selected_client, user_data):
     Input(IDS["search"], "value"),
     Input(IDS["cls"], "value"),
     Input(IDS["source"], "value"),
+    Input(IDS["system"], "value"),
     State(IDS["filters_store"], "data"),
 )
-def _update_filters(query, classification, source, current):
+def _update_filters(query, state, source, system, current):
     current = current if isinstance(current, dict) else dict(DEFAULT_FILTERS)
-    updated = {**DEFAULT_FILTERS, **current, "q": str(query or "").strip()[:80], "cls": classification or view.ALL,
-               "source": source or view.ALL}
+    updated = {**DEFAULT_FILTERS, **current, "q": str(query or "").strip()[:80], "cls": state or view.ALL,
+               "source": source or view.ALL, "system": system or view.ALL}
     if updated == current:
         raise PreventUpdate
     return updated
@@ -225,23 +287,32 @@ def _navigate(_clicks, nav, filters):
         raise PreventUpdate
     action, target = triggered.get("action"), from_id_text(triggered.get("target", ""))
     nav = _nav(nav)
+    current = dict(DEFAULT_FILTERS, **(filters if isinstance(filters, dict) else {}))
     if action in UNIT_ACTIONS:
         if target in ("", "-"):
             raise PreventUpdate
-        return {"unit": target, "item": None, "system": view.ALL}, no_update
+        return {**DEFAULT_NAV, "unit": target}, no_update
     if action == "close":
         return dict(DEFAULT_NAV), no_update
     if action == "overview":
-        return {**nav, "item": None}, no_update
+        return {**nav, "item": None, "bulk": False, "all_ev": False}, no_update
     if action in ITEM_ACTIONS:
         if target in ("", "-"):
             raise PreventUpdate
-        return {**nav, "item": target}, no_update
-    if action == "system":
-        return {**nav, "system": target or view.ALL, "item": None}, no_update
+        return {**nav, "item": target, "bulk": False, "all_ev": False}, no_update
+    if action == "bulk":
+        return {**DEFAULT_NAV, "unit": target or nav["unit"], "bulk": True}, no_update
+    if action == "evidence-all":
+        return {**nav, "all_ev": not nav["all_ev"]}, no_update
+    if action in ("scope", "scope-tile"):
+        if target not in view.SCOPES:
+            raise PreventUpdate
+        current["scope"] = target
+        return no_update, current
     if action == "kpi":
-        current = dict(DEFAULT_FILTERS, **(filters if isinstance(filters, dict) else {}))
         current["kpi"] = None if current.get("kpi") == target else target
+        if current["kpi"]:
+            current["scope"] = view.SCOPE_ALL       # a tile's number equals the cards it shows
         return no_update, current
     raise PreventUpdate
 
@@ -251,7 +322,8 @@ def _navigate(_clicks, nav, filters):
 
 @callback(
     Output(IDS["s1_kpis"], "children"),
-    Output(IDS["s1_title"], "children"),
+    Output(IDS["s1_head"], "children"),
+    Output(IDS["s1_note"], "children"),
     Output(IDS["s1_cards"], "children"),
     Output(IDS["s1_empty"], "children"),
     Input(IDS["filters_store"], "data"),
@@ -265,16 +337,19 @@ def _render_screen1(filters, _refresh, selected_client, user_data):
         raise PreventUpdate
     filters = _filters(client, filters)
     review = _review(client, filters)
+    reference = model.client_reference(client)
     names = view.units_without_items(review, model.known_units(client), filters["q"])
-    out = tab.render_screen1(review, filters, names)
-    return out["kpis"], out["title"], out["cards"], out["empty"]
+    out = tab.render_screen1(review, filters, names, reference, view.shows_informed(client))
+    return out["kpis"], out["head"], out["note"], out["cards"], out["empty"]
 
 
 @callback(
     Output(IDS["screen1"], "style"),
     Output(IDS["screen23"], "style"),
+    Output(IDS["search_wrap"], "style"),
     Output(IDS["left_caption"], "children"),
     Output(IDS["left_list"], "children"),
+    Output(IDS["left_foot"], "children"),
     Output(IDS["unit_head"], "children"),
     Output(IDS["detail_top"], "children"),
     Output(IDS["form_wrap"], "style"),
@@ -293,21 +368,25 @@ def _render_unit_screens(nav, filters, _refresh, selected_client, user_data):
     nav = _nav(nav)
     review = _review(client, filters)
     row, item = _selected(review, nav)
+    hidden = {"display": "none"}
     if row is None:
         # Screen 1: the unit screens keep whatever they showed, they are hidden.
-        return {"display": "block"}, {"display": "none"}, no_update, no_update, no_update, no_update, {"display": "none"}, no_update
-    listed = view.filter_rows(review.rows, query=filters["q"], classification=filters["cls"], kpi=filters["kpi"])
-    nb = view.neighbours(listed if row.unit in [r.unit for r in listed] else review.rows, row.unit)
-    left = tab.render_left(review, listed, row.unit, None)
-    top = [tab._system_chips(row, nav["system"]), tab._item_chips(row, nav["system"], item.item_id if item else None)]
-    if item is None:
-        top.append(tab.render_overview(row))
-        form_style, bottom = {"display": "none"}, None
+        return {"display": "block"}, hidden, no_update, no_update, no_update, no_update, no_update, no_update, hidden, no_update
+    reference = model.client_reference(client)
+    listed = _scope_rows(review, filters, reference, row.unit)
+    nb = view.neighbours(listed, row.unit)
+    head = tab.render_unit_head(row, nb, reference, client, view.shows_informed(client))
+    if item is None and not nav["bulk"]:
+        left = tab.render_left_units(listed, row.unit, reference, filters["scope"])
+        top, form_style, bottom, search_style = [tab.render_unit_body(row, reference)], hidden, None, {"display": "block"}
     else:
-        top.append(tab.render_item_detail(review, row, item))
-        form_style, bottom = {"display": "block"}, tab.render_item_history(item)
-    return ({"display": "none"}, {"display": "grid"}, left["caption"], left["list"], tab.render_unit_head(row, nb),
-            top, form_style, bottom)
+        left = tab.render_left_items(row, item.item_id if item else None, reference)
+        if item is None:
+            top, bottom = [tab.render_bulk_head(row, reference)], None
+        else:
+            top, bottom = [tab.render_item_detail(review, row, item, reference, nav["all_ev"])], tab.render_item_history(item)
+        form_style, search_style = {"display": "block"}, hidden
+    return ({"display": "none"}, {"display": "grid"}, search_style, left["caption"], left["list"], left["foot"], head, top, form_style, bottom)
 
 
 # --------------------------------------------------------------------------- the response form
@@ -335,6 +414,11 @@ def _form_values(item: Optional[model.Item]) -> tuple:
     Output(IDS["event_store"], "data"),
     Output(IDS["form_version"], "children"),
     Output(IDS["form_error"], "children"),
+    Output(IDS["apply_others"], "options"),
+    Output(IDS["apply_others"], "value"),
+    Output(IDS["apply_wrap"], "style"),
+    Output(IDS["save"], "children"),
+    Output(IDS["save_next"], "style"),
     Input(IDS["nav_store"], "data"),
     Input(IDS["cancel"], "n_clicks"),
     Input(IDS["refresh_store"], "data"),
@@ -346,22 +430,37 @@ def _form_values(item: Optional[model.Item]) -> tuple:
     prevent_initial_call=True,
 )
 def _prefill_form(nav, _cancel, _refresh, filters, selected_client, user_data, event_state, version):
-    """Fills the form from the item's latest response (the saved state) and issues the event id of the next save."""
+    """Fills the form from the item's latest response (the saved state) and issues the event id of the next save. In "answer
+    all" mode the form is empty and the event names every pending alerta of the unit."""
     client = _client(selected_client, user_data)
     if not client:
         raise PreventUpdate
     nav = _nav(nav)
-    review = _review(client, _filters(client, filters))
-    _, item = _selected(review, nav)
+    filters = _filters(client, filters)
+    review = _review(client, filters)
+    reference = model.client_reference(client)
+    row, item = _selected(review, nav)
+    bulk_row = row if (nav["bulk"] and item is None and row is not None and view.pending_items(row, reference)) else None
     same_item = bool(event_state) and bool(item) and event_state.get("item_id") == item.item_id
-    if ctx.triggered_id == IDS["nav_store"] and (same_item or (item is None and not event_state)):
-        raise PreventUpdate   # a system-chip or unit-level change that keeps the item: the form is left as it is
+    same_bulk = bool(event_state) and bool(bulk_row) and bool(event_state.get("batch")) and event_state.get("unit") == bulk_row.unit
+    if ctx.triggered_id == IDS["nav_store"] and (same_item or same_bulk or (item is None and bulk_row is None and not event_state)):
+        raise PreventUpdate   # a change that keeps the item (more evidence shown): the form is left as it is
     next_version = str(int(version or 0) + 1) if str(version or "0").isdigit() else "1"
+    hide_apply, show_apply = {"display": "none"}, {"display": "block"}
+    save_label = t("alert_followup.save")
+    if bulk_row is not None:
+        pending = view.pending_items(bulk_row, reference)
+        event = {"event_id": str(uuid.uuid4()), "batch": True, "unit": bulk_row.unit, "item_ids": [it.item_id for it in pending], "client": client}
+        return (*_form_values(None), event, next_version, "", [], [], hide_apply,
+                t("alert_followup.save_bulk", count=len(pending)), {"display": "none"})
     if item is None:
-        return (*_form_values(None), None, next_version, "")
-    event = {"event_id": str(uuid.uuid4()), "item_id": item.item_id,
-             "client": client, "seen": item.evidence_at or max((str(r.get("ts") or "") for r in item.evidence), default="") or None}
-    return (*_form_values(item), event, next_version, "")
+        return (*_form_values(None), None, next_version, "", [], [], hide_apply, save_label, {})
+    others = [it.item_id for it in view.pending_items(row, reference) if it.item_id != item.item_id]
+    event = {"event_id": str(uuid.uuid4()), "item_id": item.item_id, "client": client, "others": others,
+             "seen": view.last_detection(item) or None}
+    label = t("alert_followup.apply_others_one" if len(others) == 1 else "alert_followup.apply_others_many", count=len(others), unit=row.unit)
+    options = [{"label": label, "value": APPLY_OTHERS}] if others else []
+    return (*_form_values(item), event, next_version, "", options, [], show_apply if others else hide_apply, save_label, {})
 
 
 def _clean_text(value: Any) -> str:
@@ -401,6 +500,32 @@ def _toast(message: str, kind: str = "success") -> tuple:
     return True, message, f"fu-toast fu-toast--{kind}", 4000 if kind == "success" else 9000
 
 
+def _response_event(client: str, item: model.Item, fields: dict, actor: Any, operator: Any, *, event_id: Optional[str] = None,
+                    seen: Optional[str] = None, occurred_at: Optional[datetime] = None, batch_id: Optional[str] = None) -> dict:
+    extra = {"batch_id": batch_id} if batch_id else {}
+    return store.new_event(
+        client, model.EVENT_RESPONSE, item.item_id, event_id=event_id, occurred_at=occurred_at,
+        unit=item.unit, source=item.source, system=item.system, **fields,
+        actor_role=actor.role, actor_user_id=actor.username, operator_name=_clean_text(operator)[:120] or None,
+        evidence_seen_at=seen if seen is not None else (view.last_detection(item) or None), **extra,
+    )
+
+
+def _save_all(events: List[dict], client: str) -> tuple:
+    """Writes the events one by one; returns ``(saved, failed, synced)``. A failed put never counts as saved (spec §4.5.2)."""
+    saved = failed = 0
+    synced = True
+    for event in events:
+        result = store.save_event(event)
+        if result.ok:
+            saved += 1
+            synced = synced and (result.synced or result.duplicate)
+        else:
+            failed += 1
+            logger.error("alert follow-up: response not saved client=%s item=%s: %s", client, event.get("item_id"), result.error)
+    return saved, failed, synced
+
+
 @callback(
     Output(IDS["toast"], "is_open"),
     Output(IDS["toast"], "children"),
@@ -409,7 +534,9 @@ def _toast(message: str, kind: str = "success") -> tuple:
     Output(IDS["form_error"], "children", allow_duplicate=True),
     Output(IDS["refresh_store"], "data"),
     Output(ERP_NAV_REFRESH_STORE_ID, "data", allow_duplicate=True),
+    Output(IDS["nav_store"], "data", allow_duplicate=True),
     Input(IDS["save"], "n_clicks"),
+    Input(IDS["save_next"], "n_clicks"),
     State("client-selector", "value"),
     State("user-info-store", "data"),
     State(IDS["nav_store"], "data"),
@@ -424,17 +551,19 @@ def _toast(message: str, kind: str = "success") -> tuple:
     State(IDS["real"], "value"),
     State(IDS["clarity"], "value"),
     State(IDS["improve"], "value"),
+    State(IDS["apply_others"], "value"),
     State(IDS["refresh_store"], "data"),
     prevent_initial_call=True,
-    running=[(Output(IDS["save"], "disabled"), True, False)],
+    running=[(Output(IDS["save"], "disabled"), True, False), (Output(IDS["save_next"], "disabled"), True, False)],
 )
-def _save_response(n_clicks, selected_client, user_data, nav, filters, event_state, operator, answer, action, result, responsible,
-                   followup, real, clarity, improve, refresh):
-    if not n_clicks:
+def _save_response(_save_clicks, _next_clicks, selected_client, user_data, nav, filters, event_state, operator, answer, action, result,
+                   responsible, followup, real, clarity, improve, apply_values, refresh):
+    if not ctx.triggered or not ctx.triggered[0].get("value"):
         raise PreventUpdate
+    go_next = ctx.triggered_id == IDS["save_next"]
 
     def failure(message: str):
-        return (*_toast(message, "danger"), message, no_update, no_update)
+        return (*_toast(message, "danger"), message, no_update, no_update, no_update)
 
     client = _client(selected_client, user_data)
     actor = access.resolve_actor(user_data)
@@ -444,25 +573,109 @@ def _save_response(n_clicks, selected_client, user_data, nav, filters, event_sta
     if fields is None:
         return failure(error)
     nav = _nav(nav)
-    review = _review(client, _filters(client, filters))
-    _, item = _selected(review, nav)
-    if item is None or not event_state or event_state.get("item_id") != item.item_id:
-        return failure(t("alert_followup.error.item_gone"))   # the item was resolved / hidden since the form was filled
-    if _is_recent_duplicate(item, fields, actor.username):
-        return (*_toast(t("alert_followup.saved")), "", int(refresh or 0) + 1, time.time())
-    event = store.new_event(
-        client, model.EVENT_RESPONSE, item.item_id, event_id=event_state.get("event_id"),
-        unit=item.unit, source=item.source, system=item.system, **fields,
-        actor_role=actor.role, actor_user_id=actor.username, operator_name=_clean_text(operator)[:120] or None,
-        evidence_seen_at=event_state.get("seen"),
-    )
-    saved = store.save_event(event)
+    filters = _filters(client, filters)
+    review = _review(client, filters)
+    reference = model.client_reference(client)
+    if not event_state or not event_state.get("event_id"):
+        return failure(t("alert_followup.error.item_gone"))
+    occurred = store.utc_now()
+    batch_id = str(event_state["event_id"])
+    current_item_id: Optional[str] = None
+
+    if event_state.get("batch"):
+        # "Responder los N pendientes a la vez": one response per alerta that is STILL pending, one shared timestamp.
+        row = review.row(event_state.get("unit")) if event_state.get("unit") else None
+        wanted = set(event_state.get("item_ids") or [])
+        pending = [it for it in view.pending_items(row, reference) if it.item_id in wanted] if row is not None else []
+        if not pending:
+            # Nothing left to write: fine when this very batch already wrote them (a repeated click), an error otherwise.
+            done = [it for it in (row.items if row is not None else []) if it.item_id in wanted
+                    and (it.latest_response or {}).get("batch_id") == batch_id]
+            if not done:
+                return failure(t("alert_followup.error.item_gone"))
+            events = []
+        else:
+            events = [_response_event(client, it, fields, actor, operator, event_id=str(uuid.uuid5(uuid.UUID(batch_id), it.item_id)),
+                                      occurred_at=occurred, batch_id=batch_id) for it in pending]
+    else:
+        _, item = _selected(review, nav)
+        if item is None or event_state.get("item_id") != item.item_id:
+            return failure(t("alert_followup.error.item_gone"))   # the item was resolved / hidden since the form was filled
+        current_item_id = item.item_id
+        if _is_recent_duplicate(item, fields, actor.username):
+            events = []
+        else:
+            extra = []
+            if APPLY_OTHERS in (apply_values or []):
+                row, _ = _selected(review, nav)
+                wanted = set(event_state.get("others") or [])
+                extra = [it for it in view.pending_items(row, reference) if it.item_id in wanted and it.item_id != item.item_id] if row else []
+            shared = batch_id if extra else None
+            events = [_response_event(client, item, fields, actor, operator, event_id=batch_id, seen=event_state.get("seen"),
+                                      occurred_at=occurred, batch_id=shared)]
+            events += [_response_event(client, it, fields, actor, operator, event_id=str(uuid.uuid5(uuid.UUID(batch_id), it.item_id)),
+                                       occurred_at=occurred, batch_id=shared) for it in extra]
+
+    saved, failed, synced = _save_all(events, client)
+    if failed:
+        message = t("alert_followup.error.save_failed") if not saved else t("alert_followup.error.save_partial", saved=saved, total=saved + failed)
+        return (*_toast(message, "danger"), message, int(refresh or 0) + 1 if saved else no_update, time.time() if saved else no_update, no_update)
+    if len(events) > 1:
+        message = t("alert_followup.saved_many", count=saved) if synced else t("alert_followup.saved_many_local", count=saved)
+    else:
+        message = t("alert_followup.saved") if synced or not events else t("alert_followup.saved_local")
+    next_nav: Any = no_update
+    if go_next:
+        fresh = _review(client, filters)
+        rows = _scope_rows(fresh, filters, reference, nav.get("unit"))
+        target = view.next_pending(rows, nav.get("unit") or "", current_item_id, reference)
+        if target:
+            next_nav = {**DEFAULT_NAV, "unit": target[0], "item": target[1]}
+        else:
+            next_nav = dict(DEFAULT_NAV)
+            message = t("alert_followup.review_complete")
+    elif event_state.get("batch"):
+        next_nav = {**DEFAULT_NAV, "unit": nav.get("unit")}      # back to the unit: its table shows every alerta answered
+    return (*_toast(message), "", int(refresh or 0) + 1, time.time(), next_nav)
+
+
+@callback(
+    Output(IDS["toast"], "is_open", allow_duplicate=True),
+    Output(IDS["toast"], "children", allow_duplicate=True),
+    Output(IDS["toast"], "className", allow_duplicate=True),
+    Output(IDS["toast"], "duration", allow_duplicate=True),
+    Output(IDS["refresh_store"], "data", allow_duplicate=True),
+    Output(ERP_NAV_REFRESH_STORE_ID, "data", allow_duplicate=True),
+    Input(QUICK_PATTERN, "n_clicks"),
+    State("client-selector", "value"),
+    State("user-info-store", "data"),
+    State(IDS["filters_store"], "data"),
+    State(IDS["operator_input"], "value"),
+    State(IDS["refresh_store"], "data"),
+    prevent_initial_call=True,
+)
+def _quick_answer(_clicks, selected_client, user_data, filters, operator, refresh):
+    """Sí / En evaluación / No on a row: ONE response with the answer only (texts empty), the row updates in place."""
+    triggered = ctx.triggered_id
+    if not isinstance(triggered, dict) or not ctx.triggered or not ctx.triggered[0].get("value"):
+        raise PreventUpdate
+    client = _client(selected_client, user_data)
+    actor = access.resolve_actor(user_data)
+    if not client or actor is None:
+        return (*_toast(t("alert_followup.error.not_allowed"), "danger"), no_update, no_update)
+    fields, error = _form_fields(triggered.get("answer"), "", "", "", FOLLOWUP_NONE, None, None, "")
+    if fields is None:
+        return (*_toast(error, "danger"), no_update, no_update)
+    item = _find_item(_review(client, _filters(client, filters)), from_id_text(triggered.get("item", "")))
+    if item is None:
+        return (*_toast(t("alert_followup.error.item_gone"), "danger"), no_update, no_update)
+    if item.answer:                                  # answered meanwhile (another tab, another person): show it, write nothing
+        return (*_toast(t("alert_followup.already_answered")), int(refresh or 0) + 1, no_update)
+    saved = store.save_event(_response_event(client, item, fields, actor, operator))
     if not saved.ok:
-        # In S3 mode ``ok`` means the object is in the bucket; a failed put never reports success (spec §4.5.2).
-        logger.error("alert follow-up: response not saved client=%s item=%s: %s", client, item.item_id, saved.error)
-        return failure(t("alert_followup.error.save_failed"))
-    message = t("alert_followup.saved") if saved.synced else t("alert_followup.saved_local")
-    return (*_toast(message), "", int(refresh or 0) + 1, time.time())
+        logger.error("alert follow-up: quick response not saved client=%s item=%s: %s", client, item.item_id, saved.error)
+        return (*_toast(t("alert_followup.error.save_failed"), "danger"), no_update, no_update)
+    return (*_toast(t("alert_followup.saved") if saved.synced else t("alert_followup.saved_local")), int(refresh or 0) + 1, time.time())
 
 
 # --------------------------------------------------------------------------- Resumen

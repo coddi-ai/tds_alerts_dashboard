@@ -1,8 +1,8 @@
 """Excel of "Seguimiento de alertas" (Resumen > Descargar Excel, spec §4.11).
 
 Built from the same read model as the screen (``alert_followup_view.load_review``), for the *viewing* user, so the file
-and the Resumen tab always agree and units hidden by ``unit_filter`` never appear. One sheet per classification
-(Anormal, Alerta) with a title, a KPI block written as formulas over the table below (``COUNTA`` / ``COUNTIF``, like the
+and the Resumen tab always agree and units hidden by ``unit_filter`` never appear. One sheet per unit status
+(Anormal and Alerta always; Normal and Sin estado only when a unit has them; just one sheet when a status filter is given) with a title, a KPI block written as formulas over the table below (``COUNTA`` / ``COUNTIF``, like the
 meeting's spreadsheet) and the twelve columns of the sheet, plus a "Guía sesión" sheet whose static content comes from
 ``config/alert_followup_session_guide.yaml`` (the product owner's text; a short placeholder until that file exists).
 """
@@ -21,6 +21,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from src.data import alert_followup_model as model
+from src.data import alert_followup_unit_status as unit_status
 from src.data import alert_followup_view as view
 from src.data.alert_followup_config import (
     ALERTA,
@@ -38,7 +39,8 @@ GUIDE_PATH = Path(__file__).resolve().parents[2] / "config" / "alert_followup_se
 
 HEADER_FILL = PatternFill("solid", fgColor="1E293B")
 KPI_FILL = PatternFill("solid", fgColor="F1F5F9")
-CLASS_FILLS = {ANORMAL: PatternFill("solid", fgColor="FEE2E2"), ALERTA: PatternFill("solid", fgColor="FFEDD5")}
+CLASS_FILLS = {ANORMAL: PatternFill("solid", fgColor="FEE2E2"), ALERTA: PatternFill("solid", fgColor="FFEDD5"),
+               unit_status.NORMAL: PatternFill("solid", fgColor="DCFCE7"), unit_status.NO_STATUS: PatternFill("solid", fgColor="E2E8F0")}
 THIN = Side(style="thin", color="CBD5E1")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 WRAP_TOP = Alignment(wrap_text=True, vertical="top")
@@ -234,7 +236,14 @@ def build_workbook(client: str, day_value: Any = "today", compare_value: Any = N
 
     workbook = Workbook()
     workbook.remove(workbook.active)
-    classes = [classification] if classification in (ANORMAL, ALERTA) else [ANORMAL, ALERTA]
+    # One sheet per unit status (the status of Histórico de flota / General, UI v2 §2.A): Anormal and Alerta always, Normal and
+    # Sin estado only when the client has units in them.
+    if classification in unit_status.UNIT_STATUSES:
+        classes = [classification]
+    else:
+        everything = view.load_review(client, day_value, source, view.ALL)
+        classes = [cls for cls in unit_status.UNIT_STATUSES
+                   if cls in (ANORMAL, ALERTA) or any(row.classification == cls for row in everything.rows)]
     for cls in classes:
         current = view.load_review(client, day_value, source, cls)
         sheet = workbook.create_sheet(t(f"alert_followup.class.{cls}"))

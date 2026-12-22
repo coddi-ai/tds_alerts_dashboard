@@ -50,6 +50,7 @@ SYSTEM_EVENT_TYPES = (EVENT_DETECTED, EVENT_EVIDENCE, EVENT_RECLASSIFIED, EVENT_
 
 FLEET_SYSTEM = "Histórico de flota"
 SUMMARY_MAX_CHARS = 280
+EVIDENCE_DETAIL_CHARS = 240         # the alert message kept with each evidence row (screen 3's "Detalle" column)
 GUARD_RATIO = 0.5
 GUARD_MIN_ITEMS = 5
 
@@ -247,7 +248,8 @@ def alerts_at(data: AlertsData, as_of: datetime) -> SourceResult:
                 continue
             seen.add(row.alert_id)
             refs.append({"alert_id": row.alert_id, "ts": to_iso(row.ts), "trigger": row.trigger, "variable": row.variable,
-                         "sistema": row.system, "subsistema": row.subsistema, "componente": text_of(row.componente)})
+                         "sistema": row.system, "subsistema": row.subsistema, "componente": text_of(row.componente),
+                         "detail": cut(text_of(row.mensaje), EVIDENCE_DETAIL_CHARS)})
         last = group.iloc[-1]
         evidence_at = refs[-1]["ts"]
         count = len(refs)

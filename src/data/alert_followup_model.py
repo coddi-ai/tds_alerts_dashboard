@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 from zoneinfo import ZoneInfo
 
 from src.data import alert_followup_store as store
+from src.data import alert_followup_unit_status as unit_status
 from src.data.alert_followup_config import (
     ALERTA,
     ANORMAL,
@@ -33,6 +34,7 @@ from src.data.alert_followup_config import (
     STATUS_NO,
     STATUS_SIN_RESPUESTA,
     STATUS_ORDER,
+    canonical_system,
 )
 from src.data.unit_ids import normalize_unit_id, unit_key
 
@@ -132,7 +134,7 @@ class Item:
 
     @property
     def system_label(self) -> str:
-        return system_label(self.source, self.system)
+        return system_label(self.source, self.system, self.client)
 
     @property
     def new_evidence(self) -> int:
@@ -149,11 +151,12 @@ class Item:
 PREDICTIVE_LABELS = {"motor": "Motor", "transmision": "Transmisión"}
 
 
-def system_label(source: str, system: str) -> str:
-    """What the system chip says: the stored text, with the predictive component key written properly."""
+def system_label(source: str, system: str, client: str = "") -> str:
+    """What the system chip says: the stored text, with the predictive component key written properly and the client's
+    ``system_aliases`` applied (two spellings of one system are one name, so the "Sistema" filter lists it once)."""
     if source == SOURCE_PREDICTIVE:
         return PREDICTIVE_LABELS.get(str(system).lower(), str(system).replace("_", " ").title())
-    return str(system)
+    return canonical_system(client, str(system)) if client else str(system)
 
 
 def _extend_evidence(item: Item, refs: Iterable[dict]) -> None:
@@ -379,7 +382,7 @@ def worst_classification(items: Sequence[Item]) -> str:
 @dataclass
 class UnitRow:
     unit: str
-    classification: str
+    classification: str                     # the UNIT STATUS (anormal / alerta / normal / none), see ``alert_followup_unit_status``
     items: List[Item]                       # open items, worst classification first
     status: str
     pending: int
@@ -399,16 +402,20 @@ class UnitRow:
 
 
 def sort_key(row: UnitRow) -> tuple:
-    """Order of every list of units (spec §4.3): more items first, then Anormal before Alerta, then unit id."""
-    return (-row.total, -CLASS_RANK.get(row.classification, 0), natural_key(row.unit))
+    """Order of every list of units (UI v2 §2.A.2): Anormal, Alerta, Normal, Sin estado; the unit with more pending alertas
+    first; then the unit id in natural order, ignoring case. It is fixed: there is no "Ordenar por"."""
+    return (unit_status.rank(row.classification), -row.pending, natural_key(row.unit))
 
 
 def item_order(item: Item) -> tuple:
     return (-CLASS_RANK.get(item.classification, 0), natural_key(item.system_label), item.source)
 
 
-def build_units(items: Dict[str, Item], ctx: Context, cutoff: Optional[datetime] = None) -> List[UnitRow]:
-    """One row per unit that has open items the viewer may see, in review order."""
+def build_units(items: Dict[str, Item], ctx: Context, cutoff: Optional[datetime] = None,
+                statuses: Optional[unit_status.UnitStatuses] = None) -> List[UnitRow]:
+    """One row per unit that has open items the viewer may see, in review order. The unit status is the one of
+    ``statuses`` (Histórico de flota / General); without it (tests, a caller that has none) it falls back to the worst
+    classification of the unit's items."""
     index = delivery_index(ctx.deliveries, cutoff)
     by_unit: Dict[str, List[Item]] = {}
     for item in items.values():
@@ -423,7 +430,8 @@ def build_units(items: Dict[str, Item], ctx: Context, cutoff: Optional[datetime]
         latest = max(responses, key=lambda r: (str(r.get("occurred_at")), str(r.get("event_id"))), default=None)
         answered = sum(1 for item in group if item.answer)
         rows.append(UnitRow(
-            unit=unit, classification=worst_classification(group), items=group, status=rollup_status(group),
+            unit=unit, classification=statuses.status(unit) if statuses is not None else worst_classification(group),
+            items=group, status=rollup_status(group),
             pending=len(group) - answered, answered=answered, informed=platform or bool(emailed), platform=platform,
             emailed=emailed, latest_response=latest,
         ))
@@ -432,8 +440,72 @@ def build_units(items: Dict[str, Item], ctx: Context, cutoff: Optional[datetime]
 
 
 def pending_units(rows: Sequence[UnitRow]) -> int:
-    """Units with at least one unanswered item: the number of both badges (spec §4.1.5)."""
+    """Units with at least one unanswered item (the "Pendientes" scope of the Revisión tab)."""
     return sum(1 for row in rows if row.pending)
+
+
+# --------------------------------------------------------------------------- novedades (UI v2 §2.B.1)
+
+
+@dataclass(frozen=True)
+class Reference:
+    """The date the meeting list is measured from: a *novedad* is evidence that arrived AFTER ``day``.
+
+    ``day`` is the latest Santiago day before today on which the client saved a response (a day, not an instant, so the list
+    does not move while a meeting is in progress); ``None`` when there was no earlier review, and then everything is new.
+    ``since`` is the date the screens print ("desde el 14/12"): ``day``, or the start of the data window without one."""
+
+    day: Optional[date]
+    since: Optional[date]
+
+
+def today_local() -> date:
+    return datetime.now(LOCAL_TZ).date()
+
+
+def review_reference(items: Iterable[Item], today: Optional[date] = None) -> Reference:
+    today = today or today_local()
+    days, evidence_days = set(), []
+    for item in items:
+        for response in item.responses:
+            day = local_date(response.get("occurred_at"))
+            if day and day < today:
+                days.add(day)
+        for ref in item.evidence:
+            day = local_date(ref.get("ts"))
+            if day:
+                evidence_days.append(day)
+    if days:
+        latest = max(days)
+        return Reference(latest, latest)
+    return Reference(None, min(evidence_days) if evidence_days else today)
+
+
+def client_reference(client: str, today: Optional[date] = None) -> Reference:
+    """The reference of a client, from its whole event log (not narrowed to what the viewer may see)."""
+    return review_reference(load_state(str(client).strip().lower())[1].values(), today)
+
+
+def evidence_is_new(ref: dict, reference: Reference) -> bool:
+    day = local_date(ref.get("ts"))
+    if day is None:
+        return False
+    return reference.day is None or day > reference.day
+
+
+def item_news(item: Item, reference: Reference) -> int:
+    """How many pieces of evidence of the alerta arrived after the reference day."""
+    return sum(1 for ref in item.evidence if evidence_is_new(ref, reference))
+
+
+def row_news(row: UnitRow, reference: Reference) -> int:
+    """How many alertas of the unit have a novedad (the "N nuevas" of its card)."""
+    return sum(1 for item in row.items if item_news(item, reference))
+
+
+def news_units(rows: Sequence[UnitRow], reference: Reference) -> int:
+    """Units with at least one novedad: the number of the sidebar badge and of the Revisión tab badge."""
+    return sum(1 for row in rows if row_news(row, reference))
 
 
 # --------------------------------------------------------------------------- KPIs
@@ -454,7 +526,7 @@ def summarize(rows: Sequence[UnitRow]) -> dict:
     answered_items = sum(1 for item in items if item.answer)
     informed_status = _status_counts(informed)
     by_class = {}
-    for classification in (ANORMAL, ALERTA):
+    for classification in unit_status.UNIT_STATUSES:
         group = [row for row in rows if row.classification == classification]
         by_class[classification] = {
             "units": len(group),
@@ -465,6 +537,8 @@ def summarize(rows: Sequence[UnitRow]) -> dict:
         "units": len(rows),
         "anormal": by_class[ANORMAL]["units"],
         "alerta": by_class[ALERTA]["units"],
+        "normal": by_class[unit_status.NORMAL]["units"],
+        "no_status": by_class[unit_status.NO_STATUS]["units"],
         "informed": len(informed),
         "emailed": sum(1 for row in rows if row.emailed),
         "status": status,
@@ -472,6 +546,7 @@ def summarize(rows: Sequence[UnitRow]) -> dict:
         "items_answered": answered_items,
         "progress_pct": round(100 * answered_items / len(items)) if items else 0,
         "con_accion_pct_of_informed": round(100 * informed_status[STATUS_CON_ACCION] / len(informed)) if informed else 0,
+        "con_accion_pct_of_units": round(100 * status[STATUS_CON_ACCION] / len(rows)) if rows else 0,
         "sin_respuesta_informed": informed_status[STATUS_SIN_RESPUESTA],
         "sin_respuesta_not_informed": status[STATUS_SIN_RESPUESTA] - informed_status[STATUS_SIN_RESPUESTA],
         "by_classification": by_class,
@@ -597,6 +672,7 @@ class Review:
     summary: dict
     index: DeliveryIndex
     ctx: Context
+    statuses: Optional[unit_status.UnitStatuses] = None
 
     def row(self, unit: str) -> Optional[UnitRow]:
         return next((r for r in self.rows if r.unit == unit), None)
@@ -608,24 +684,27 @@ class Review:
 _REVIEWS: Dict[tuple, Review] = {}
 
 
-def get_review(client: str, cutoff: Optional[datetime] = None, ctx: Optional[Context] = None) -> Review:
+def get_review(client: str, cutoff: Optional[datetime] = None, ctx: Optional[Context] = None,
+               statuses: Optional[unit_status.UnitStatuses] = None) -> Review:
     """The review of a client as the CURRENT viewer sees it (their unit filter), cached on what can change it:
-    the events, the delivery log, the viewer's scope and the cut-off. Pass ``ctx`` to bypass the cache (tests)."""
+    the events, the delivery log, the viewer's scope, the cut-off and the unit statuses (read now: they change with the
+    Histórico de flota delivery, not with an event). Pass ``ctx`` to bypass the cache (tests)."""
     from src.data import unit_filter
 
     client = str(client).strip().lower()
     events, items_now = load_state(client)
     deliveries = store.load_deliveries(client)
+    statuses = statuses if statuses is not None else unit_status.load_unit_statuses(client)
     key = (client, store.signature(events), store.signature(deliveries, "delivery_id"),
-           unit_filter.scope_token(client), store.iso(cutoff) if cutoff else "")
+           unit_filter.scope_token(client), store.iso(cutoff) if cutoff else "", statuses.signature)
     if ctx is None:
         cached = _REVIEWS.get(key)
         if cached is not None:
             return cached
     ctx = ctx or default_context(client, deliveries)
     items = items_as_of(client, cutoff)
-    rows = build_units(items, ctx, cutoff)
-    review = Review(client, cutoff, items, rows, summarize(rows), delivery_index(ctx.deliveries, cutoff), ctx)
+    rows = build_units(items, ctx, cutoff, statuses)
+    review = Review(client, cutoff, items, rows, summarize(rows), delivery_index(ctx.deliveries, cutoff), ctx, statuses)
     if ctx is not None and key not in _REVIEWS:
         if len(_REVIEWS) > 48:
             _REVIEWS.clear()

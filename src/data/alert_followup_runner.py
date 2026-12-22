@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.data import alert_followup_config as config
+from src.data import alert_followup_freshness as freshness
 from src.data import alert_followup_model as model
 from src.data import alert_followup_pipeline as pipeline
 from src.data import alert_followup_s3 as s3mod
@@ -308,6 +309,8 @@ def run(opts: RunOptions, *, data_by_client: Optional[Dict[str, Dict[str, Any]]]
     for name in names:
         info = run_client(name, opts, data=(data_by_client or {}).get(name))
         result["clients"][name] = info
+        if not opts.dry_run and opts.mode != MODE_PREFLIGHT:
+            freshness.record_run(name, info, finished_at=datetime.now(timezone.utc), mode=opts.mode)     # the page's freshness strip
         logger.info("alert follow-up: %s %s events=%s sources=%s open_items=%s s3_failed=%s in %.1fs", name, info["status"],
                     info["events"], {src: entry["status"] for src, entry in info["sources"].items()}, info["open_items"],
                     info["s3_failed"], info["seconds"])

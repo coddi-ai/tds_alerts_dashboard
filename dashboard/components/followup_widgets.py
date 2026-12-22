@@ -14,9 +14,9 @@ import pandas as pd
 from dash import html
 
 from src.data import alert_followup_model as model
+from src.data import alert_followup_unit_status as unit_status
+from src.data import alert_followup_view as view
 from src.data.alert_followup_config import (
-    ALERTA,
-    ANORMAL,
     STATUS_CON_ACCION,
     STATUS_EN_EVALUACION,
     STATUS_NO,
@@ -86,11 +86,31 @@ def answer_label(answer: Optional[str]) -> str:
 
 
 def class_pill(classification: str) -> html.Span:
-    classification = classification if classification in (ANORMAL, ALERTA) else ALERTA
+    """The unit status pill: Anormal / Alerta / Normal / Sin estado (UI v2 §2.A)."""
+    classification = classification if classification in unit_status.UNIT_STATUSES else unit_status.NO_STATUS
     return html.Span(
         [html.Span(className="fu-pill__dot", **{"aria-hidden": "true"}), class_label(classification)],
         className=f"fu-pill fu-pill--{classification}",
     )
+
+
+def source_chip(source: str) -> html.Span:
+    """The chip that names where an alerta comes from (Alertas / Histórico de flota / Modelo predictivo)."""
+    adapter = view.adapter(source)
+    return html.Span([html.I(className=f"{adapter.icon} fu-sourcechip__icon", **{"aria-hidden": "true"}), t(adapter.name_key)],
+                     className=f"fu-sourcechip fu-sourcechip--{adapter.key}")
+
+
+def new_badge(count: int) -> Optional[html.Span]:
+    """"3 nuevas" on a card / list row; nothing without novedades."""
+    if count <= 0:
+        return None
+    return html.Span(t("alert_followup.new_one") if count == 1 else t("alert_followup.new_many", count=count), className="fu-newbadge")
+
+
+def new_tag() -> html.Span:
+    """The "Nueva" tag of one alerta / one detection."""
+    return html.Span(t("alert_followup.new_tag"), className="fu-newtag")
 
 
 def status_chip(status: str, *, small: bool = False) -> html.Span:
@@ -156,8 +176,9 @@ def nav_button(action: str, target: str, children, *, class_name: str = "", disa
 
 
 def kpi_tile(label: str, value: Any, caption: str = "", *, key: Optional[str] = None, selected: bool = False,
-             extra: Any = None, tone: str = "") -> Any:
-    """A tile; with ``key`` it is a button that filters the cards (a second click clears it)."""
+             extra: Any = None, tone: str = "", action: str = "kpi") -> Any:
+    """A tile; with ``key`` it is a button (``action``: "kpi" filters the cards, a second click clears it; "scope-tile" picks
+    the meeting list)."""
     body = [
         html.Span(label, className="fu-kpi__label"),
         html.Span(value, className="fu-kpi__value"),
@@ -169,7 +190,7 @@ def kpi_tile(label: str, value: Any, caption: str = "", *, key: Optional[str] = 
     if key is None:
         return html.Div(body, className=classes)
     classes += " fu-kpi--button" + (" fu-kpi--selected" if selected else "")
-    return nav_button("kpi", key, body, class_name=classes, guard=False, selected=selected)
+    return nav_button(action, key, body, class_name=classes, guard=False, selected=selected)
 
 
 def progress_bar(done: int, total: int) -> html.Div:

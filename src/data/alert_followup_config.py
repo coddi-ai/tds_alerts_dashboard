@@ -52,11 +52,25 @@ MAX_TEXT_CHARS = 2000
 
 DEFAULT_PREFLIGHT_MAX_AGE_DAYS = 3
 
+# Where the unit status of a client comes from (UI spec v2 §2.A.1 / §2.C.1).
+STATUS_SOURCE_FLEET_HISTORY = "fleet_history"
+STATUS_SOURCE_GENERAL = "general"
+STATUS_SOURCES = (STATUS_SOURCE_FLEET_HISTORY, STATUS_SOURCE_GENERAL)
+
 
 @dataclass(frozen=True)
 class ClientConfig:
     client: str                 # lower-case
     sources: Tuple[str, ...]
+    status_source: str = STATUS_SOURCE_GENERAL
+    show_informed: bool = False                           # kpis.informed
+    system_aliases: Tuple[Tuple[str, str], ...] = ()      # (casefolded raw name, canonical name)
+    pipeline: bool = True
+
+    def canonical_system(self, name: str) -> str:
+        """The canonical name of a raw system name (an unknown name stays as it is)."""
+        text = str(name or "").strip()
+        return dict(self.system_aliases).get(text.casefold(), text)
 
 
 @dataclass(frozen=True)
@@ -87,7 +101,18 @@ def _parse(raw: Any) -> FollowupConfig:
         unknown = [s for s in sources if s not in SOURCES]
         if unknown:
             raise FollowupConfigError(f"alert_followup.yaml: client {name!r} has unknown source(s) {unknown}")
-        clients[client] = ClientConfig(client, sources)
+        status_source = str(entry.get("status_source") or STATUS_SOURCE_GENERAL).strip()
+        if status_source not in STATUS_SOURCES:
+            raise FollowupConfigError(f"alert_followup.yaml: client {name!r} has an unknown status_source {status_source!r}")
+        kpis = entry.get("kpis") or {}
+        aliases = entry.get("system_aliases") or {}
+        if not isinstance(kpis, dict) or not isinstance(aliases, dict):
+            raise FollowupConfigError(f"alert_followup.yaml: client {name!r}: kpis and system_aliases must be mappings")
+        clients[client] = ClientConfig(
+            client, sources, status_source, bool(kpis.get("informed", False)),
+            tuple((str(raw).strip().casefold(), str(canonical).strip()) for raw, canonical in aliases.items()),
+            bool(entry.get("pipeline", True)),
+        )
     ages: Dict[str, int] = {"default": DEFAULT_PREFLIGHT_MAX_AGE_DAYS}
     for key, value in (raw.get("preflight_max_age_days") or {}).items():
         if str(key) != "default" and str(key) not in SOURCES:
@@ -141,4 +166,10 @@ def client_config(client: str) -> Optional[ClientConfig]:
 
 
 def enabled_clients() -> list:
-    return sorted(get_config().clients)
+    """The clients the pipeline runs for by default (``pipeline: true``)."""
+    return sorted(name for name, cfg in get_config().clients.items() if cfg.pipeline)
+
+
+def canonical_system(client: str, name: str) -> str:
+    cfg = client_config(client)
+    return cfg.canonical_system(name) if cfg else str(name or "").strip()

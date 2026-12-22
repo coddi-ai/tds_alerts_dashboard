@@ -168,6 +168,13 @@ def event_files(root, client="emin"):
 # --------------------------------------------------------------------------- adapter: alerts
 
 
+def test_an_alert_reference_carries_the_message_cut_to_the_detail_length():
+    data = alerts_data([("CT-1", "Motor", "A1", ts(10), "Turbo")])
+    data.frame.loc[:, "mensaje"] = "Presión de aceite baja   " + "x" * 400
+    ref = pipeline.alerts_at(data, NOW).candidates[0].evidence[0]
+    assert ref["detail"].startswith("Presión de aceite baja x") and len(ref["detail"]) <= pipeline.EVIDENCE_DETAIL_CHARS
+
+
 def test_the_alerts_adapter_makes_one_candidate_per_unit_and_sistema_with_one_ref_per_alert():
     data = alerts_data([("CT-1", "Motor", "A1", ts(10), "Turbo"), ("CT-1", "Motor", "A2", ts(10, 14), "Bomba"),
                         ("CT-1", "Frenos", "A3", ts(9), "Disco"), ("CT_2", "Motor", "A4", ts(8), "Turbo")])
@@ -176,7 +183,7 @@ def test_the_alerts_adapter_makes_one_candidate_per_unit_and_sistema_with_one_re
     assert set(by) == {("CT-1", "Motor"), ("CT-1", "Frenos"), ("CT-2", "Motor")}      # CT_2 is CT-2
     motor = by[("CT-1", "Motor")]
     assert [ref["alert_id"] for ref in motor.evidence] == ["A1", "A2"]
-    assert set(motor.evidence[0]) == {"alert_id", "ts", "trigger", "variable", "sistema", "subsistema", "componente"}
+    assert set(motor.evidence[0]) == {"alert_id", "ts", "trigger", "variable", "sistema", "subsistema", "componente", "detail"}
     assert motor.evidence_at == motor.evidence[-1]["ts"] and motor.title == "Motor"
     assert motor.summary.startswith("2 alertas en Motor (últimos 30 días); última 10/12")
     assert motor.summary.endswith("mensaje de A2")                      # the newest message, second line

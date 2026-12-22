@@ -1320,3 +1320,274 @@ summary:focus-visible {
         flex-basis: 100px;
     }
 }
+
+/* =====================================================================================================================
+   UI v2 (spec_seguimiento_alertas_ui_v2): unit status, meeting scope, cards without noise, one table per unit, master-detail
+   alerta screen with a fixed save bar, freshness strip. Appended after the v1 rules it refines.
+   ===================================================================================================================== */
+
+/* ---- Unit status: Normal and Sin estado join Anormal / Alerta (the status colours are the platform's) ---- */
+.fu-pill--normal {
+    border-color: var(--st-normal-border, #86efac);
+    background: var(--st-normal-bg, #dcfce7);
+    color: var(--st-normal-text, #166534);
+}
+
+.fu-pill--none {
+    border: 1px dashed #64748b;
+    background: #fff;
+    color: #334155;
+}
+
+.fu-unitcard {
+    position: relative;
+    border-left-width: 5px;
+    background: #fff;
+}
+
+.fu-unitcard--anormal { border-color: var(--fu-border); border-left-color: #dc2626; background: #fff; }
+.fu-unitcard--alerta { border-color: var(--fu-border); border-left-color: #ea580c; background: #fff; }
+.fu-unitcard--normal { border-left-color: #16a34a; }
+.fu-unitcard--none { border-left-color: #94a3b8; }
+
+.fu-card__last { color: var(--fu-muted); font-size: 0.85rem; }
+.fu-card__extra { display: flex; flex-wrap: wrap; gap: 6px; }
+.fu-unitcard .fu-progress { margin-top: 0; }
+
+.fu-newbadge,
+.fu-newtag {
+    display: inline-block;
+    padding: 1px 8px;
+    border: 1px solid #fdba74;
+    border-radius: 999px;
+    background: #ffedd5;
+    color: #9a3412;
+    font-size: 0.75rem;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.fu-newtag { margin-top: 4px; border-radius: 6px; }
+
+/* ---- Freshness strip (replaces the shared "Fuentes de datos" chips on this page) ---- */
+.fu-strip { margin-top: 10px; }
+.fu-strip__title { margin-bottom: 6px; color: #1e293b; font-size: 0.9rem; font-weight: 600; }
+.fu-strip__chips { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.fu-strip__chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border: 1px solid var(--fu-border);
+    border-radius: 8px;
+    background: #fff;
+    font-size: 0.9rem;
+}
+
+.fu-strip__dot { width: 9px; height: 9px; border-radius: 50%; background: #16a34a; }
+.fu-strip__when { color: #334155; font-variant-numeric: tabular-nums; }
+.fu-strip__state { font-weight: 700; }
+.fu-strip__chip--late { border-color: #fcd34d; background: #fffbeb; }
+.fu-strip__chip--late .fu-strip__dot { background: #d97706; }
+.fu-strip__chip--late .fu-strip__state { color: #92400e; }
+.fu-strip__chip--failed { border-color: #fca5a5; background: #fef2f2; }
+.fu-strip__chip--failed .fu-strip__dot { background: #dc2626; }
+.fu-strip__chip--failed .fu-strip__state { color: #991b1b; }
+.fu-strip__chip--unknown .fu-strip__dot { background: #94a3b8; }
+
+/* ---- Screen 1: scope control, hint, note, collapsed blocks ---- */
+.fu-s1-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    margin-bottom: 8px;
+}
+
+.fu-s1-head__title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+.fu-s1-head__title .fu-h2 { margin: 0; }
+.fu-s1-head__hint { color: #1e293b; font-size: 0.85rem; font-weight: 600; }
+
+.fu-scope { display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; }
+
+.fu-scope__btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 6px 16px;
+    border: 0;
+    border-right: 1px solid #cbd5e1;
+    background: #fff;
+    color: var(--fu-text);
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.fu-scope__btn:last-child { border-right: 0; }
+.fu-scope__btn:hover { background: #f8fafc; }
+.fu-scope__btn--on { background: var(--fu-accent); color: #fff; }
+.fu-scope__btn--on:hover { background: var(--fu-accent); }
+.fu-scope__n { font-weight: 400; font-variant-numeric: tabular-nums; }
+
+.fu-infonote {
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    border: 1px solid var(--fu-border);
+    border-radius: 10px;
+    background: #fff;
+    color: var(--fu-muted);
+    font-size: 0.9rem;
+}
+
+.fu-infonote strong { color: var(--fu-text); }
+
+.fu-kpi--news { border-color: #fdba74; background: #fff7ed; }
+.fu-kpi--news .fu-kpi__value { color: #c2410c; }
+.fu-kpi--news.fu-kpi--selected { outline-color: #fed7aa; border-color: #ea580c; }
+
+.fu-blocks { display: flex; flex-direction: column; }
+.fu-details--block .fu-details__summary { gap: 12px; }
+.fu-details--block .fu-details__title { font-weight: 700; }
+.fu-details--block .fu-details__toggle { margin-left: auto; padding: 4px 14px; border: 1px solid #cbd5e1; border-radius: 8px; }
+
+.fu-chipunit {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border: 1px solid var(--fu-border);
+    border-radius: 10px;
+    background: #fff;
+    cursor: pointer;
+}
+
+.fu-chipunit:hover { background: #f8fafc; }
+.fu-chipunit__id { font-weight: 700; }
+
+/* ---- Source chip (replaces the per-alerta severity) ---- */
+.fu-sourcechip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px;
+    border-radius: 6px;
+    background: var(--fu-accent-bg);
+    color: var(--fu-accent);
+    font-size: 0.82rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.fu-sourcechip--fleet_history { background: #ccfbf1; color: #115e59; }
+.fu-sourcechip--predictive { background: #ede9fe; color: #5b21b6; }
+
+/* ---- Screens 2 and 3 ---- */
+.fu-right { overflow: visible; }                       /* the save bar sticks to the window, not to this box */
+.fu-unit-head { border-radius: 12px 12px 0 0; }
+.fu-unit-head__line { margin: 6px 0 12px; }
+.fu-unit-head__buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fu-unit-head__pos { margin-left: 0; margin-right: 4px; }
+
+.fu-left__title { font-size: 1.05rem; }
+.fu-left__caption { margin-top: 0; }
+.fu-left__foot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--fu-border); }
+.fu-left__foot:empty { display: none; }
+
+.fu-row .fu-progress { margin-top: 0; }
+.fu-row__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.fu-itemchip { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 8px 12px; text-align: left; border-width: 1px; }
+.fu-itemchip--selected { border-width: 2px; }
+.fu-itemchip__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fu-itemchip__meta { display: block; }
+.fu-itemchip .fu-answer-icon { margin-top: 3px; }
+
+.fu-unit-alerts__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+}
+
+.fu-unit-alerts__title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.fu-unit-alerts__title .fu-h3 { margin: 0; }
+.fu-btn--bulk { display: inline-flex; align-items: center; gap: 6px; }
+
+.fu-table--alerts td { vertical-align: top; }
+.fu-table--alerts .fu-cell__main { display: block; }
+.fu-table--alerts .fu-cell__sub { margin-top: 4px; font-size: 0.82rem; }
+.fu-cell--last { min-width: 220px; }
+.fu-cell--last .fu-cell__action { margin-bottom: 4px; white-space: pre-line; }
+.fu-cell--detail { min-width: 280px; }
+
+.fu-quick { display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; }
+
+.fu-quick__btn {
+    min-height: 34px;
+    padding: 4px 12px;
+    border: 0;
+    border-right: 1px solid #cbd5e1;
+    background: #fff;
+    color: var(--fu-text);
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.fu-quick__btn:last-child { border-right: 0; }
+.fu-quick__btn:hover { background: #f1f5f9; }
+.fu-quick__btn--si:hover { background: var(--fu-con-accion-bg); color: var(--fu-con-accion-text); }
+.fu-quick__btn--en_evaluacion:hover { background: var(--fu-en-evaluacion-bg); color: var(--fu-en-evaluacion-text); }
+.fu-quick__btn:focus-visible { outline: 2px solid #2563eb; outline-offset: -2px; }
+
+.fu-usummary { margin-top: 16px; padding: 14px 18px; border: 1px solid var(--fu-border); border-radius: 12px; background: #f8fafc; }
+.fu-usummary__head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.fu-usummary__head .fu-h3 { margin: 0; }
+.fu-dl--compact { grid-template-columns: max-content 1fr; }
+
+.fu-bulk { margin-bottom: 12px; }
+.fu-bulk__list { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 8px 0 0; padding-left: 18px; }
+
+.fu-evidence__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 8px; }
+.fu-evidence__head .fu-h3 { margin: 0; }
+.fu-item__head { margin-bottom: 8px; }
+.fu-item__buttons { margin-bottom: 14px; align-items: center; }
+.fu-item__pos { margin-left: 0; margin-right: 6px; }
+
+/* ---- The compact form and its fixed save bar ---- */
+.fu-form { padding-top: 12px; }
+.fu-form .fu-field { margin-bottom: 10px; }
+.fu-details--quality { margin-bottom: 0; background: #f8fafc; }
+.fu-details--quality .fu-details__summary { justify-content: flex-start; gap: 6px; padding: 10px 14px; font-weight: 400; }
+.fu-details--quality .fu-quality { margin: 0 14px 14px; padding: 0; border: 0; background: none; }
+.fu-details--history { margin: 4px 0 0; }
+.fu-details--history .fu-details__summary { padding: 10px 14px; }
+
+.fu-form__footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    margin: 12px -20px -16px;
+    padding: 12px 20px;
+    border: 1px solid var(--fu-border);
+    border-radius: 0 0 12px 12px;
+    background: #f8fafc;
+    box-shadow: 0 -4px 12px rgba(15, 23, 42, 0.08);
+}
+
+.fu-form__saveas { flex: 1 1 100%; color: #334155; }
+.fu-form__footer .fu-form__buttons { margin-left: auto; flex-wrap: wrap; }
+.fu-apply { display: flex; }
+.fu-apply .dash-options-list-option { display: inline-flex; align-items: center; gap: 8px; margin: 0; font-weight: 600; cursor: pointer; }
+.fu-apply .dash-options-list-option-wrapper { display: inline-flex; align-items: center; gap: 8px; }
+.fu-apply input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--fu-accent); }
+
+@media (max-width: 1000px) {
+    .fu-form__footer { margin-left: -12px; margin-right: -12px; }
+}

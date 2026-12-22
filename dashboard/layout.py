@@ -58,15 +58,15 @@ def _erp_pending_count(client: Optional[str]) -> Optional[int]:
 
 
 def _followup_pending_count(client: Optional[str]) -> Optional[int]:
-    """Units with at least one unanswered follow-up item, as the logged-in viewer sees them (the badge of
-    Seguimiento de alertas); None (no badge) at zero or when the log can't be read - a nav link must never
-    fail to render."""
+    """Units with a novedad (an alerta with evidence after the last review day), as the logged-in viewer sees them (the
+    badge of Seguimiento de alertas, spec UI v2 §2.B.1); None (no badge) at zero or when the log can't be read - a nav
+    link must never fail to render."""
     if not client:
         return None
     try:
         from src.data import alert_followup_model
 
-        count = alert_followup_model.pending_units(alert_followup_model.get_review(client).rows)
+        count = alert_followup_model.news_units(alert_followup_model.get_review(client).rows, alert_followup_model.client_reference(client))
     except Exception:  # noqa: BLE001 - an unreadable log hides the badge, never the link
         return None
     return count or None

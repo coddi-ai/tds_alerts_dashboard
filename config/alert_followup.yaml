@@ -13,13 +13,37 @@
 #
 # Independent of the `monitoring-alert-followup` display flag (config/client_services.json): the data exists before a client
 # is switched on.
+#
+# One entry per client (UI spec v2, section C). The three screens never change per client: a client differs only by this
+# configuration plus the source adapters.
+#   sources         ordered list of the sources the client's alertas come from (also the "Fuente" filter; hidden with one)
+#   status_source   where the UNIT status shown on cards / lists / filters / ordering comes from, read when the page is drawn:
+#                     fleet_history  the unit status of the Histórico de flota tab (EMIN)
+#                     general        the unit status of the General tab (clients without Histórico de flota, until the owner
+#                                    decides otherwise: spec v2 §6, decision 1)
+#   kpis.informed   show the "Informadas" tile and the "No informada" exception: only for a client that has units that were
+#                   not shown to it (Capstone shows only the approved units through the unit filter)
+#   system_aliases  raw system name (case-insensitive) -> canonical name; also feeds the "Sistema" filter
+#   pipeline        included in the hourly job and in the default backfill (ALERT_FOLLOWUP_CLIENTS overrides)
 clients:
   emin:
     sources: [alerts, fleet_history]
+    status_source: fleet_history
+    kpis: {informed: false}
+    system_aliases: {}
+    pipeline: true
   capstone:
     sources: [alerts, predictive]
+    status_source: general
+    kpis: {informed: true}
+    system_aliases: {}
+    pipeline: true
   cda:
     sources: [alerts, predictive]
+    status_source: general
+    kpis: {informed: false}
+    system_aliases: {}
+    pipeline: true
 
 # Preflight of a backfill: a source whose newest data is older than this many days (or is missing) stops the run, unless
 # --allow-stale. The spec sets 3 days; fleet_history and predictive are WEEKLY deliveries, so a limit of 3 days would stop
