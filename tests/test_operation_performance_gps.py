@@ -182,6 +182,24 @@ def test_trends_compare_each_day_with_the_fleet(folder):
     assert gd.trend_summary(gd.trend_days(gd.load_gps(CLIENT), "freno_p95")).empty
 
 
+def test_a_truck_is_flagged_isolated_above_or_normal():
+    days = pd.DataFrame({"unidad": ["1"] * 4 + ["2"] * 4 + ["3"] * 4, "dia": ["2026-06-15", "2026-06-16", "2026-06-17", "2026-06-18"] * 3,
+                         "senal": "slip_trn", "valor": [1.0, 1.0, 1.0, 1.3] + [1.3, 1.3, 1.0, 1.0] + [1.0, 1.0, 1.0, 1.6], "referencia": 1.0,
+                         "tramos": 50, "alto": [False] * 11 + [True], "tope": False})
+    days["desvio"] = days["valor"]
+    days["clase"] = gd.classify(days["desvio"], gd.DEVIATION_CLASSES["slip_trn"])
+    summary = gd.trend_summary(days)
+    assert list(zip(summary["unidad"], summary["estado"])) == [("3", gd.ISOLATED), ("2", gd.ABOVE), ("1", gd.NORMAL)]
+    days.loc[days["unidad"] == "2", "alto"] = [True, True, True, False]
+    assert gd.trend_summary(days)[["unidad", "estado"]].iloc[0].tolist() == ["2", gd.FLAGGED]
+
+
+@pytest.mark.parametrize("signal, expected", [("slip_trn", (8.0, 12.5, 15.0)), ("freno_p95", (5.0, 15.0, 25.0)), ("freno_asimetria", (0.0, 3.0, 10.0))])
+def test_the_limits_drawn_are_the_ones_of_the_classes(signal, expected):
+    limits = gd.trend_limits(pd.DataFrame({"referencia": [10.0]}), signal).iloc[0]
+    assert (limits["bajo"], limits["alto_normal"], limits["limite"]) == pytest.approx(expected)
+
+
 def test_unit_sheet_splits_loaded_and_empty(folder):
     gps = gd.load_gps(CLIENT)
     sheet = gd.unit_sheet(gps, "9")
@@ -296,9 +314,11 @@ def test_the_fuel_card_follows_the_figure_chosen(folder):
 def test_trend_and_unit_callbacks(folder):
     from dashboard.callbacks import operation_performance_gps_callbacks as cb
 
-    figure, _legend, table, series, caption, rule = cb.update_trends("slip_trn", None, CLIENT)
-    assert figure.data and series.data and caption and rule and "9" in _text(table)
-    assert cb.update_trends("freno_p95", None, CLIENT)[2] == ""                # a signal without days
+    cards, figure, _legend, table, reading, series, caption, rule = cb.update_trends("slip_trn", None, CLIENT)
+    assert figure.data and series.data and caption and rule and "9" in _text(table) and "9" in _text(reading)
+    assert len([n for n in _walk(cards) if isinstance(getattr(n, "id", None), dict)]) == 1         # only the signals with days
+    assert list(figure.layout.yaxis.ticktext)[-1] == "<b>9</b>"                # the worst truck, on top and selected
+    assert cb.update_trends("freno_p95", None, CLIENT)[3] == ""                # a signal without days
     assert _text(cb.update_unit_gps("9", CLIENT)) and _text(cb.update_unit_gps("99", CLIENT))
 
 

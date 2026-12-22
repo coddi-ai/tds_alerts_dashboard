@@ -241,18 +241,31 @@ def update_fuel(figure, models, client):
 
 
 @callback(
+    Output("opp-trend-signal", "data"),
+    Output("opp-trend-unit", "data", allow_duplicate=True),
+    Input({"type": load.SIGNAL_BUTTON, "signal": ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+def select_signal(_clicks):
+    signal = _button_value(load.SIGNAL_BUTTON, "signal")
+    if signal not in gd.SIGNALS:
+        raise PreventUpdate
+    return signal, None                                  # another signal opens on its own furthest truck
+
+
+@callback(
     Output("opp-trend-unit", "data"),
     Input({"type": load.TREND_BUTTON, "unit": ALL}, "n_clicks"),
     Input("opp-trend-days", "clickData"),
-    State("opp-trend-signal", "value"),
+    State("opp-trend-signal", "data"),
     State("client-selector", "value"),
     prevent_initial_call=True,
 )
 def select_trend_unit(_clicks, click, signal, client):
     if ctx.triggered_id == "opp-trend-days":
-        units = op.sort_units(gd.trend_days(_gps(client), signal)["unidad"].unique())[::-1]
         try:
-            return units[int(click["points"][0]["y"])]
+            row = int(click["points"][0]["y"])
+            return gd.trend_summary(gd.trend_days(_gps(client), signal))["unidad"].tolist()[::-1][row]       # the first at the top
         except (TypeError, KeyError, IndexError, ValueError):
             raise PreventUpdate
     unit = _button_value(load.TREND_BUTTON, "unit")
@@ -262,26 +275,32 @@ def select_trend_unit(_clicks, click, signal, client):
 
 
 @callback(
+    Output("opp-trend-cards", "children"),
     Output("opp-trend-days", "figure"),
     Output("opp-trend-legend", "children"),
     Output("opp-trend-table", "children"),
+    Output("opp-trend-reading", "children"),
     Output("opp-trend-series", "figure"),
     Output("opp-trend-caption", "children"),
     Output("opp-trend-rule", "children"),
-    Input("opp-trend-signal", "value"),
+    Input("opp-trend-signal", "data"),
     Input("opp-trend-unit", "data"),
     State("client-selector", "value"),
 )
 def update_trends(signal, unit, client):
+    """Without a truck chosen (or without days of it in the signal), the one furthest from the fleet."""
+    gps = _gps(client)
     signal = signal if signal in gd.SIGNALS else gd.SIGNALS[0]
-    days = gd.trend_days(_gps(client), signal)
+    days = gd.trend_days(gps, signal)
+    cards = load.signal_cards(gd.trend_overview(gps), signal)
+    if days.empty:
+        return cards, load.trends_figure(days, signal), "", "", "", load.trend_series(days, signal, None), "", ""
     summary = gd.trend_summary(days)
-    if summary.empty:
-        return load.trends_figure(days, signal), "", "", load.trend_series(days, signal, None), "", ""
     unit = unit if unit in set(summary["unidad"]) else summary.iloc[0]["unidad"]
     caption = t("opp.trend.caption", units=len(summary), days=days["dia"].nunique(), flagged=int((summary["dias_alto"] > 0).sum()))
-    return (load.trends_figure(days, signal, unit), load.trends_legend(signal), load.trends_table(summary, signal, unit),
-            load.trend_series(days, signal, unit), caption, t(f"opp.trend.rule.{signal}", n=gd.MIN_DAY_SECTIONS))
+    return (cards, load.trends_figure(days, signal, summary["unidad"].tolist(), unit), load.trends_legend(signal),
+            load.trends_table(summary, signal, unit), load.trend_reading(summary, signal, unit), load.trend_series(days, signal, unit),
+            caption, t(f"opp.trend.rule.{signal}", n=gd.MIN_DAY_SECTIONS))
 
 
 # ------------------------------------------------------------------------------------------------

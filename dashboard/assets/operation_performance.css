@@ -351,3 +351,13 @@
 .opp-fuel__value, .opp-fuel__extra { font-size: 0.85rem; }
 .opp-fuel__extra { font-weight: 600; }
 .opp-fuel__badge { display: inline-block; min-width: 26px; padding: 1px 6px; border-radius: 10px; font-size: 0.75rem; font-weight: 700; }
+/* Patinaje y frenos */
+.opp-trend__cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 10px; }
+.opp-trend__card { text-align: left; border: 1px solid transparent; border-left: 6px solid #cbd2d9; border-radius: 8px; padding: 12px 14px; }
+.opp-trend__card:hover { filter: brightness(0.97); }
+.opp-trend__card:focus-visible { outline: 3px solid #1f5f8b; outline-offset: 2px; }
+.opp-trend__card.is-selected { box-shadow: 0 0 0 2px #1f5f8b; }
+.opp-trend__name { font-size: 0.85rem; font-weight: 600; }
+.opp-trend__headline { font-size: 1.15rem; font-weight: 700; line-height: 1.4; }
+.opp-trend__detail { font-size: 0.85rem; }
+.opp-trend__reading { border-left: 6px solid #cbd2d9; border-radius: 8px; padding: 10px 14px; font-size: 0.9rem; }

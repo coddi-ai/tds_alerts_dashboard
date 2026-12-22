@@ -242,6 +242,10 @@ publica `scripts/publicar_s3.py --tablas todo` de GPS-Analytics.
   `litros × (1 − 1 / rel)`, solo para L/h y L/km: por ciclo o tonelada la diferencia depende del largo de las rutas.
 - **Desvío diario**: en patinaje, veces la flota; en temperatura de frenos, °C sobre la flota; en asimetría, los °C entre
   izquierda y derecha. `alto` y `tope` ya vienen calculados.
+  Estado del camión en cada señal: **con días marcados** (3 días `alto` o más), **días aislados** (1 o 2), **sobre la flota** (la mitad
+  de sus días o más sobre lo habitual: patinaje ≥ 1,25 veces, temperatura ≥ 5 °C, asimetría ≥ 6 °C) o **normal**; cortes
+  provisionales. El mapa y la tabla van del que más se aparta al que menos. En la serie, los días con menos de 30 secciones
+  quedan fuera de la línea.
 - **L/km puede diferir** del scatter de Flota: `combustible/` es semanal y descarta más días dudosos. La página lo dice.
 - **Umbrales provisionales**, por validar con Operaciones: índice de velocidad 0,95; 5 subidas; sector lento al 80 % con 3
   camiones; carga objetivo de ficha. Así se presentan en Supuestos y calidad.

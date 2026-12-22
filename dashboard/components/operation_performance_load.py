@@ -5,7 +5,7 @@ fuel each truck burns, and transmission slip and brakes against the fleet, day b
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 
 import dash_bootstrap_components as dbc
 import numpy as np
@@ -23,6 +23,7 @@ from src.i18n import t
 
 LOAD_BUTTON, TREND_BUTTON = "opp-load-unit-btn", "opp-trend-unit-btn"      # pattern id types of the tables' units
 RED, ORANGE, BLUE, LIGHT = "#c8553d", "#e09f3e", "#1f5f8b", "#a9c4d6"
+HOVER = {"font": {"color": "#1f2933"}, "align": "left"}      # plotly takes the text color from the mark: pale on pale
 BAND_COLOR = {"b1": LIGHT, "b2": BLUE, "b3": ORANGE, "b4": RED}
 
 
@@ -79,7 +80,7 @@ def load_histogram(tonnes: pd.Series, target: Optional[float]) -> go.Figure:
     for factor in (0.9, 1.0, 1.1, 1.2):
         fig.add_vline(x=factor * target, line={"color": "#1f2933", "width": 1.5 if factor == 1 else 1, "dash": "solid" if factor == 1 else "dot"},
                       annotation={"text": f"{round(100 * factor)} %", "font": {"size": 11}, "yanchor": "bottom", "xanchor": "center"})
-    fig.update_layout(bargap=0, margin={"l": 56, "r": 16, "t": 72, "b": 44}, legend={"y": 1.09})
+    fig.update_layout(bargap=0, hoverlabel=HOVER, margin={"l": 56, "r": 16, "t": 72, "b": 44}, legend={"y": 1.09})
     return fig
 
 
@@ -183,7 +184,7 @@ def fuel_figure(ranking: pd.DataFrame, figure: str) -> go.Figure:
            xaxis={"range": [low, span], "ticksuffix": " %", "zeroline": True, "zerolinecolor": "#1f2933", "zerolinewidth": 1.5},
            yaxis={"type": "category", "categoryorder": "array", "categoryarray": known["unidad"].tolist()[::-1], "showgrid": False,
                   "ticksuffix": " "})
-    fig.update_layout(bargap=0.22, margin={"l": 64, "r": 16, "t": 8, "b": 48})
+    fig.update_layout(bargap=0.22, hoverlabel=HOVER, margin={"l": 64, "r": 16, "t": 8, "b": 48})
     return fig
 
 
@@ -230,8 +231,14 @@ def fuel_table(ranking: pd.DataFrame, figure: str) -> html.Div:
 # Slip and brakes, day by day
 # ------------------------------------------------------------------------------------------------
 
-DEVIATION_COLOR = {"r1": LIGHT, "r2": "#e4e7eb", "r3": ORANGE, "r4": RED, "d1": LIGHT, "d2": "#e4e7eb", "d3": ORANGE, "d4": RED,
-                   "a1": "#e4e7eb", "a2": "#f2d8a7", "a3": ORANGE, "a4": RED}
+OVER, OVER_LIGHT, UNDER, USUAL = "#ee9a3a", "#f8dfae", "#a9cde0", "#e6e9ed"
+FLAG = "#b3261e"
+DEVIATION_COLOR = {"r1": UNDER, "r2": USUAL, "r3": OVER, "r4": FLAG, "d1": UNDER, "d2": USUAL, "d3": OVER, "d4": FLAG,
+                   "a1": USUAL, "a2": OVER_LIGHT, "a3": OVER, "a4": FLAG}
+# (accent, background, text) of a truck's or a signal's state.
+STATE_TONE = {gd.FLAGGED: FUEL_COLOR["high3"], gd.ISOLATED: FUEL_COLOR["high2"], gd.ABOVE: FUEL_COLOR["high1"], gd.NORMAL: FUEL_COLOR["mid"]}
+SIGNAL_BUTTON = "opp-trend-signal-btn"
+SIGNAL_ICON = {"slip_trn": "fa-gears", "slip_lockup": "fa-lock", "freno_p95": "fa-temperature-high", "freno_asimetria": "fa-scale-unbalanced"}
 
 
 def signal_value(signal: str, value) -> str:
@@ -240,16 +247,53 @@ def signal_value(signal: str, value) -> str:
     return fmt(value, 2) if signal in gd.SLIP else f"{fmt(value, 0 if signal == 'freno_p95' else 1)} °C"
 
 
+def deviation_value(signal: str, deviation) -> str:
+    """How far from the fleet: "3,21 veces", "+5 °C"; between left and right, the °C themselves."""
+    if missing(deviation):
+        return "—"
+    if signal in gd.SLIP:
+        return t("opp.trend.times", n=fmt(deviation, 2))
+    return f"{signed(deviation, 0)} °C" if signal == "freno_p95" else f"{fmt(deviation, 1)} °C"
+
+
 def _day(value) -> str:
     return pd.Timestamp(value).strftime("%d-%m")
 
 
-def trends_figure(days: pd.DataFrame, signal: str, selected: Optional[str] = None) -> go.Figure:
-    """One cell per truck and day, colored by how far it is from the fleet that day; a flagged day has a border and
-    a ▲ marks the signal at its ceiling. A day with few sections is faded."""
+def signal_cards(overview: Dict[str, pd.DataFrame], selected: str) -> html.Div:
+    """One card per signal, in the color of its state: how many trucks have flagged days and which one is the
+    furthest from the fleet. A click opens the signal below."""
+    cards = []
+    for signal, summary in overview.items():
+        first, flagged, above = summary.iloc[0], summary[summary["dias_alto"] > 0], summary[summary["estado"] == gd.ABOVE]
+        if len(flagged):
+            state, headline = first["estado"], t(f"opp.trend.card.{first['estado']}", n=len(flagged), total=len(summary))
+            detail = t("opp.trend.card.flagged_days", unit=first["unidad"], n=int(first["dias_alto"]), days=int(first["dias"]))
+        elif len(above):
+            state, headline = gd.ABOVE, t("opp.trend.card.above", n=len(above), total=len(summary))
+            detail = t("opp.trend.card.above_units", units=", ".join(above["unidad"]))
+        else:
+            top = summary.sort_values("desvio", ascending=False).iloc[0]
+            state, headline = gd.NORMAL, t("opp.trend.card.normal")
+            detail = t("opp.trend.card.highest", unit=top["unidad"], value=deviation_value(signal, top["desvio"]))
+        accent, background, ink = STATE_TONE[state]
+        cards.append(html.Button([
+            html.Div([html.I(className=f"fas {SIGNAL_ICON[signal]} me-2", **{"aria-hidden": "true"}), t(f"opp.trend.short.{signal}")],
+                     className="opp-trend__name"),
+            html.Div(headline, className="opp-trend__headline"), html.Div(detail, className="opp-trend__detail"),
+        ], id={"type": SIGNAL_BUTTON, "signal": signal}, n_clicks=0, type="button", title=t(f"opp.trend.signal.{signal}"),
+            className="opp-trend__card" + (" is-selected" if signal == selected else ""),
+            style={"background": background, "borderLeftColor": accent, "color": ink}, **{"aria-pressed": str(signal == selected).lower()}))
+    return html.Div(cards, className="opp-trend__cards")
+
+
+def trends_figure(days: pd.DataFrame, signal: str, units: Sequence[str] = (), selected: Optional[str] = None) -> go.Figure:
+    """One cell per truck (in the order of the table) and day, colored by how far it is from the fleet that day; red
+    is a flagged day and ▲ marks the signal at its ceiling. A day with few sections is faded."""
     if days.empty:
         return empty_figure(t("opp.trend.empty"))
-    units, dates = op.sort_units(days["unidad"].unique())[::-1], sorted(days["dia"].unique())
+    units = list(units or op.sort_units(days["unidad"].unique()))[::-1]
+    dates = [d.strftime("%Y-%m-%d") for d in pd.date_range(days["dia"].min(), days["dia"].max())]
     x = {d: i for i, d in enumerate(dates)}
     y = {u: i for i, u in enumerate(units)}
     keys = [k for _l, _h, k in gd.DEVIATION_CLASSES[signal]]
@@ -257,69 +301,125 @@ def trends_figure(days: pd.DataFrame, signal: str, selected: Optional[str] = Non
     scale = [[(i + side) / len(colors), color] for i, color in enumerate(colors) for side in (0, 1)]
     fig = go.Figure()
     enough = days["tramos"] >= gd.MIN_DAY_SECTIONS
-    for part, opacity in ((days[~enough], 0.35), (days[enough], 1.0)):
+    for part, opacity in ((days[~enough], 0.3), (days[enough], 1.0)):
         if part.empty:
             continue
         z = np.full((len(units), len(dates)), np.nan)
         text = np.full(z.shape, "", dtype=object)
         for r in part.itertuples():
-            i, j = y[r.unidad], x[r.dia]
+            i, j = y[r.unidad], x[str(r.dia)[:10]]
             z[i, j] = keys.index(r.clase) if r.clase else np.nan
             marks = (" · " + t("opp.trend.flagged") if r.alto else "") + (" · " + t("opp.trend.at_top") if r.tope else "")
             text[i, j] = t("opp.trend.hover", unit=r.unidad, day=_day(r.dia), value=signal_value(signal, r.valor),
                            fleet=signal_value(signal, r.referencia), n=fmt(r.tramos, 0)) + marks
         fig.add_trace(go.Heatmap(z=z, x=list(range(len(dates))), y=list(range(len(units))), text=text, hoverinfo="text", opacity=opacity,
-                                 colorscale=scale, zmin=-0.5, zmax=len(colors) - 0.5, showscale=False, xgap=1, ygap=2))
-    flagged = days[days["alto"].astype(bool)]
-    fig.add_trace(go.Scatter(x=flagged["dia"].map(x), y=flagged["unidad"].map(y), mode="markers", hoverinfo="skip",
-                             marker={"symbol": "square-open", "size": 15, "color": "#1f2933", "line": {"width": 2}}))
+                                 colorscale=scale, zmin=-0.5, zmax=len(colors) - 0.5, showscale=False, xgap=2, ygap=4))
     top = days[days["tope"].astype(bool)]
-    fig.add_trace(go.Scatter(x=top["dia"].map(x), y=top["unidad"].map(y), mode="text", text=["▲"] * len(top), hoverinfo="skip",
-                             textfont={"color": "#ffffff", "size": 10}))
-    ticks = list(range(0, len(dates), 7))
+    fig.add_trace(go.Scatter(x=top["dia"].astype(str).str[:10].map(x), y=top["unidad"].map(y), mode="text", text=["▲"] * len(top),
+                             hoverinfo="skip", textfont={"color": "#ffffff", "size": 10}))
+    mondays = [i for i, d in enumerate(dates) if pd.Timestamp(d).weekday() == 0]
     labels = [f"<b>{u}</b>" if u == selected else u for u in units]
-    _style(fig, height=80 + 26 * len(units), legend=False,
-           xaxis={"tickvals": ticks, "ticktext": [_day(dates[i]) for i in ticks], "showgrid": False, "side": "top", "zeroline": False},
-           yaxis={"tickvals": list(range(len(units))), "ticktext": labels, "showgrid": False, "zeroline": False})
-    fig.update_layout(margin={"l": 44, "r": 12, "t": 32, "b": 8})
+    _style(fig, height=trends_height(len(units)), legend=False,
+           xaxis={"tickvals": mondays, "ticktext": [_day(dates[i]) for i in mondays], "showgrid": False, "side": "top", "zeroline": False,
+                  "range": [-0.5, len(dates) - 0.5]},
+           yaxis={"tickvals": list(range(len(units))), "ticktext": labels, "showgrid": False, "zeroline": False, "ticksuffix": " ",
+                  "range": [-0.5, len(units) - 0.5]})
+    for i in mondays[1:]:
+        fig.add_vline(x=i - 0.5, line={"color": "#94a3b8", "width": 1})
+    if selected in y:
+        fig.add_shape(type="rect", x0=-0.5, x1=len(dates) - 0.5, y0=y[selected] - 0.5, y1=y[selected] + 0.5, line={"color": BLUE, "width": 2})
+    fig.update_layout(hoverlabel=HOVER, margin={"l": 48, "r": 8, "t": 28, "b": 6})
     return fig
 
 
+def trends_height(trucks: int) -> int:
+    return 34 + 32 * trucks
+
+
 def trends_legend(signal: str) -> html.Div:
-    items = [(DEVIATION_COLOR[k], t(f"opp.trend.class.{k}")) for _l, _h, k in gd.DEVIATION_CLASSES[signal]]
-    notes = [t("opp.trend.legend.flagged"), *([t("opp.trend.legend.top")] if signal in gd.SLIP else []),
-             t("opp.trend.legend.few", n=gd.MIN_DAY_SECTIONS)]
+    classes = gd.DEVIATION_CLASSES[signal]
+    items = [(DEVIATION_COLOR[k], t(f"opp.trend.class.{k}")) for _l, _h, k in classes]
+    items[-1] = (items[-1][0], f"{items[-1][1]} ({t('opp.trend.flagged').lower()})")
+    notes = [*([t("opp.trend.legend.top")] if signal in gd.SLIP else []), t("opp.trend.legend.few", n=gd.MIN_DAY_SECTIONS), t("opp.trend.legend.blank")]
     return html.Div([legend_row(items), html.P(" · ".join(notes), className="opp-hint mb-0")])
 
 
+def _tone_cell(content, tone: tuple, strong: bool = False) -> html.Td:
+    return cell(content, style={"background": tone[1], "color": tone[2], "fontWeight": 700 if strong else 400})
+
+
 def trends_table(summary: pd.DataFrame, signal: str, selected: Optional[str]) -> html.Div:
+    """Every truck, the furthest from the fleet first: its state, its flagged days and its median deviation in color."""
     slip = signal in gd.SLIP
+    tone_of = {key: FUEL_COLOR[c] for (_l, _h, key), c in zip(gd.DEVIATION_CLASSES[signal],
+               ("mid", "high1", "high2", "high3") if signal == "freno_asimetria" else ("low1", "mid", "high1", "high3"))}
     rows = []
     for r in summary.itertuples():
-        days = html.Strong(fmt(r.dias_alto, 0), style={"color": SEVERITY_TIERS["alto"]["text"]}) if r.dias_alto else "0"
+        accent, background, ink = STATE_TONE[r.estado]
+        state = chip(t(f"opp.trend.state.{r.estado}"), {"bg": background, "text": ink, "border": accent}, t(f"opp.trend.state.{r.estado}.help"))
+        flagged = f"{fmt(r.dias_alto, 0)} / {fmt(r.dias, 0)}"
         rows.append(html.Tr([
-            html.Th(_unit_button(TREND_BUTTON, r.unidad), scope="row", className="oil-col-left"), cell(fmt(r.dias, 0)), cell(days),
+            html.Th(_unit_button(TREND_BUTTON, r.unidad), scope="row", className="oil-col-left"), cell(state, "center"),
+            _tone_cell(flagged, STATE_TONE[r.estado], True) if r.dias_alto else cell(flagged),
             *([cell(html.Strong(fmt(r.dias_tope, 0)) if r.dias_tope else "0")] if slip else []),
             cell(signal_value(signal, r.valor)), cell(signal_value(signal, r.referencia)),
+            _tone_cell(deviation_value(signal, r.desvio), tone_of.get(r.clase, FUEL_COLOR["mid"]), r.estado != gd.NORMAL),
         ], className="is-selected" if r.unidad == selected else None))
-    return table([(t("opp.gps.col.unit"), "left"), (t("opp.trend.col.days"), "right"), (t("opp.trend.col.flagged"), "right"),
-                  *([(t("opp.trend.col.top"), "right")] if slip else []), (t("opp.trend.col.median"), "right"),
-                  (t("opp.trend.col.fleet"), "right")], rows, label=t("opp.panel.slip.title"), max_height=430)
+    return table([(t("opp.gps.col.unit"), "left"), (t("opp.trend.col.state"), "center"), (t("opp.trend.col.flagged"), "right"),
+                  *([(t("opp.trend.col.top"), "right", t("opp.trend.legend.top"))] if slip else []), (t("opp.trend.col.median"), "right"),
+                  (t("opp.trend.col.fleet"), "right"), (t(f"opp.trend.col.deviation.{'side' if signal == 'freno_asimetria' else 'fleet'}"), "right")],
+                 rows, label=t("opp.panel.slip.title"), max_height=460)
+
+
+def trend_reading(summary: pd.DataFrame, signal: str, unit: Optional[str]) -> html.Div:
+    """The selected truck in a sentence, on the color of its state."""
+    row = summary[summary["unidad"] == unit] if not summary.empty else summary
+    if row.empty:
+        return html.Div()
+    r = row.iloc[0]
+    accent, background, ink = STATE_TONE[r["estado"]]
+    text = [t(f"opp.trend.reading.{r['estado']}", n=int(r["dias_alto"] or r["dias_sobre"]), days=int(r["dias"])),
+            t("opp.trend.reading.median", value=signal_value(signal, r["valor"]), fleet=signal_value(signal, r["referencia"]))]
+    if r["dias_tope"]:
+        text.append(t("opp.trend.reading.top", n=int(r["dias_tope"])))
+    return html.Div([html.Strong(t("opp.trend.reading.unit", unit=unit), className="me-2"), " ".join(text)], className="opp-trend__reading",
+                    style={"background": background, "borderLeftColor": accent, "color": ink})
 
 
 def trend_series(days: pd.DataFrame, signal: str, unit: Optional[str]) -> go.Figure:
-    """The selected truck's days against the fleet of the same day; flagged days in red."""
+    """The selected truck's days over the fleet's usual range (band) and the limit from which a day is flagged. A day
+    with few sections is a hollow point, out of the line: that day the fleet's figure is not reliable either."""
     mine = days[days["unidad"] == unit] if not days.empty else days
     if mine.empty:
-        return empty_figure(t("opp.trend.choose"), height=230)
+        return empty_figure(t("opp.trend.choose"), height=280)
+    enough = mine[mine["tramos"] >= gd.MIN_DAY_SECTIONS]
+    few = mine[mine["tramos"] < gd.MIN_DAY_SECTIONS]
+    limits = gd.trend_limits(enough, signal)
+    value = ".2f" if signal in gd.SLIP else ".1f"
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=mine["dia"], y=mine["referencia"], mode="lines", name=t("opp.trend.series_fleet"),
-                             line={"color": "#6b7785", "width": 1.5, "dash": "dash"}, hovertemplate="%{x|%d-%m}: %{y:.2f}<extra></extra>"))
-    fig.add_trace(go.Scatter(x=mine["dia"], y=mine["valor"], mode="lines+markers", name=unit, line={"color": BLUE, "width": 2},
-                             marker={"size": 4}, hovertemplate="%{x|%d-%m}: %{y:.2f}<extra></extra>"))
-    marked = mine[mine["alto"].astype(bool) | mine["tope"].astype(bool)]
+    fig.add_trace(go.Scatter(x=enough["dia"], y=limits["bajo"], mode="lines", line={"width": 0}, hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(x=enough["dia"], y=limits["alto_normal"], mode="lines", line={"width": 0}, fill="tonexty", fillcolor="rgba(148,163,184,0.28)",
+                             hoverinfo="skip", name=t("opp.trend.series_range")))
+    fig.add_trace(go.Scatter(x=enough["dia"], y=enough["referencia"], mode="lines", name=t("opp.trend.series_fleet"),
+                             line={"color": "#6b7785", "width": 1.5, "dash": "dash"}, hovertemplate=f"%{{x|%d-%m}}: %{{y:{value}}}<extra></extra>"))
+    fig.add_trace(go.Scatter(x=enough["dia"], y=limits["limite"], mode="lines", name=t("opp.trend.series_limit"),
+                             line={"color": FLAG, "width": 1.5, "dash": "dot"}, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=enough["dia"], y=enough["valor"], mode="lines+markers", name=t("opp.trend.reading.unit", unit=unit),
+                             line={"color": BLUE, "width": 2.5}, marker={"size": 6},
+                             hovertemplate=f"%{{x|%d-%m}}: %{{y:{value}}}<extra></extra>"))
+    marked = enough[enough["alto"].astype(bool)]
     if not marked.empty:
         fig.add_trace(go.Scatter(x=marked["dia"], y=marked["valor"], mode="markers", name=t("opp.trend.flagged"), hoverinfo="skip",
-                                 marker={"color": RED, "size": 9, "symbol": ["triangle-up" if v else "circle" for v in marked["tope"]]}))
-    _style(fig, height=250, y="" if signal in gd.SLIP else "°C", xaxis={"tickformat": "%d-%m"})
+                                 marker={"color": FLAG, "size": 11, "symbol": ["triangle-up" if v else "circle" for v in marked["tope"]],
+                                         "line": {"color": "#ffffff", "width": 1}}))
+    if not few.empty:
+        fig.add_trace(go.Scatter(x=few["dia"], y=few["valor"], mode="markers", name=t("opp.trend.series_few", n=gd.MIN_DAY_SECTIONS),
+                                 marker={"color": "#94a3b8", "size": 8, "symbol": "circle-open", "line": {"width": 1.5}},
+                                 hovertemplate=f"%{{x|%d-%m}}: %{{y:{value}}}<extra></extra>"))
+    axis = {"rangemode": "tozero"}
+    if signal == "freno_p95" and not enough.empty:                              # a cold day with few sections does not set the scale
+        axis = {"range": [min(limits["bajo"].min(), enough["valor"].min()) - 5, max(limits["limite"].max(), enough["valor"].max()) + 5]}
+    _style(fig, height=300, y=t(f"opp.trend.short.{signal}") + ("" if signal in gd.SLIP else " (°C)"),
+           xaxis={"tickformat": "%d-%m", "dtick": 7 * 86400000, "tick0": "2026-01-05"}, yaxis=axis)
+    fig.update_layout(hoverlabel=HOVER)
     return fig

@@ -179,15 +179,22 @@ def _fuel_card(gps: gd.GpsData, fuel: pd.DataFrame, models: Optional[list] = Non
 
 
 def _trend_card(gps: gd.GpsData) -> dbc.Card:
-    controls = [_dropdown("opp-trend-signal", [{"label": t(f"opp.trend.signal.{s}"), "value": s} for s in gd.SIGNALS], gd.SIGNALS[0],
-                          t("opp.trend.signal"), 330),
-                html.P(id="opp-trend-rule", className="opp-hint")]
-    body = dbc.Row([
-        dbc.Col([_graph("opp-trend-days", config={"displayModeBar": False}), html.Div(id="opp-trend-legend"),
-                 views.graph("opp-trend-series", config={"displayModeBar": False})], xs=12, xl=7),
-        dbc.Col(html.Div(id="opp-trend-table"), xs=12, xl=5)], className="g-3")
-    return views.panel_card(t("opp.panel.slip.title"), t("opp.panel.slip.question"),
-                            html.Div([dcc.Store(id="opp-trend-unit", data=None), body]), controls=controls,
+    # A card per signal chooses what is shown below: the days of every truck next to the table, in the same order,
+    # and the selected truck against the fleet.
+    overview = gd.trend_overview(gps)
+    signal = next(iter(overview), gd.SIGNALS[0])
+    plain = {"displayModeBar": False}
+    body = [
+        dcc.Store(id="opp-trend-signal", data=signal), dcc.Store(id="opp-trend-unit", data=None),
+        html.Div(load.signal_cards(overview, signal), id="opp-trend-cards"),
+        html.P(id="opp-trend-rule", className="opp-hint mb-2"),
+        dbc.Row([
+            dbc.Col([_graph("opp-trend-days", config=plain), html.Div(id="opp-trend-legend")], xs=12, xl=6),
+            dbc.Col(html.Div(id="opp-trend-table"), xs=12, xl=6)], className="g-3"),
+        html.Div(id="opp-trend-reading", className="mt-3"),
+        views.graph("opp-trend-series", config=plain),
+    ]
+    return views.panel_card(t("opp.panel.slip.title"), t("opp.panel.slip.question"), html.Div(body),
                             caption=parts.source_badge(gps, html.Span(id="opp-trend-caption")), how_to_read=t("opp.panel.slip.how"),
                             icon="fa-temperature-high", panel_id="opp-trend-card")
 

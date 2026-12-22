@@ -323,13 +323,42 @@ def trend_days(gps: Optional[GpsData], signal: str) -> pd.DataFrame:
     return days.sort_values(["unidad", "dia"]).reset_index(drop=True)
 
 
+FLAGGED, ISOLATED, ABOVE, NORMAL = "marcado", "aislado", "sobre", "normal"
+REPEATED_DAYS = 3           # flagged days from which a truck is flagged; fewer are isolated
+
+
 def trend_summary(days: pd.DataFrame) -> pd.DataFrame:
-    """Per truck: days, flagged days, days at the signal's ceiling, its median and the fleet's. Most flagged first."""
+    """Per truck: days, flagged days, days at the signal's ceiling, days over the fleet's usual range (the two upper
+    classes), its median, the fleet's and the median deviation. `estado`: flagged (REPEATED_DAYS flagged days or
+    more), isolated (fewer), above (half of its days or more over the usual range) or normal. The one furthest from the fleet first."""
     if days.empty:
         return pd.DataFrame()
-    out = days.groupby("unidad").agg(dias=("dia", "size"), dias_alto=("alto", "sum"), dias_tope=("tope", "sum"),
-                                     valor=("valor", "median"), referencia=("referencia", "median")).reset_index()
-    return out.sort_values(["dias_alto", "dias_tope", "unidad"], ascending=[False, False, True]).reset_index(drop=True)
+    classes = DEVIATION_CLASSES[days["senal"].iloc[0]]
+    over = {key for _low, _high, key in classes[2:]}
+    out = days.assign(_sobre=days["clase"].isin(over)).groupby("unidad").agg(
+        dias=("dia", "size"), dias_alto=("alto", "sum"), dias_tope=("tope", "sum"), dias_sobre=("_sobre", "sum"),
+        valor=("valor", "median"), referencia=("referencia", "median"), desvio=("desvio", "median")).reset_index()
+    out["clase"] = classify(out["desvio"], classes)
+    out["estado"] = np.select([out["dias_alto"] >= REPEATED_DAYS, out["dias_alto"] > 0, out["dias_sobre"] * 2 >= out["dias"]],
+                              [FLAGGED, ISOLATED, ABOVE], NORMAL)
+    return out.sort_values(["dias_alto", "dias_sobre", "desvio", "unidad"], ascending=[False, False, False, True]).reset_index(drop=True)
+
+
+def trend_overview(gps: Optional[GpsData]) -> Dict[str, pd.DataFrame]:
+    """The summary of every signal with data."""
+    summaries = {signal: trend_summary(trend_days(gps, signal)) for signal in SIGNALS}
+    return {signal: summary for signal, summary in summaries.items() if not summary.empty}
+
+
+def trend_limits(days: pd.DataFrame, signal: str) -> pd.DataFrame:
+    """Per day, the fleet's usual range (`bajo`, `alto_normal`) and the value from which a day is flagged (`limite`)."""
+    classes, ref = DEVIATION_CLASSES[signal], days["referencia"]
+    low, high, limit = classes[0][1], classes[1][1], classes[-1][0]
+    if signal in SLIP:
+        return pd.DataFrame({"bajo": ref * low, "alto_normal": ref * high, "limite": ref * limit})
+    if signal == "freno_p95":
+        return pd.DataFrame({"bajo": ref + low, "alto_normal": ref + high, "limite": ref + limit})
+    return pd.DataFrame({"bajo": 0.0, "alto_normal": float(low), "limite": float(limit)}, index=days.index)
 
 
 # ------------------------------------------------------------------------------------------------
