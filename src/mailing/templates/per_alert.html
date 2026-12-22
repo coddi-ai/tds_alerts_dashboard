@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="x-apple-disable-message-reformatting">
+<title>{{ subject }}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#e8ecf1;">
+{#- Per-alert mail (mailing Spec 2). Email-safe: tables + inline CSS only. The two charts are HTML tables: every bar is a
+    table cell with a height, every number a bar stands for is also written as text (decision D-9: no image, no attachment).
+    Every value is escaped by Jinja's autoescape; the only markup that is not is `footer`, built from escaped parts. -#}
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#e8ecf1;">{{ preview }}</div>
+{% macro dot(color, size=10) -%}
+<span style="display:inline-block;width:{{ size }}px;height:{{ size }}px;border-radius:{{ size }}px;background-color:{{ color }};vertical-align:middle;font-size:1px;line-height:1px;">&nbsp;</span>
+{%- endmacro %}
+{% macro swatch(color, outline=None) -%}
+<span style="display:inline-block;width:12px;height:12px;background-color:{{ color }};{% if outline %}border:1px solid {{ outline }};{% endif %}vertical-align:middle;font-size:1px;line-height:1px;">&nbsp;</span>
+{%- endmacro %}
+{% macro bar_cell(height, color, outline=None, separator=False) -%}
+<tr><td height="{{ height }}" style="height:{{ height }}px;font-size:0;line-height:0;padding:0;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;"><tr>
+    <td width="14%" style="width:14%;font-size:0;line-height:0;">&nbsp;</td>
+    <td bgcolor="{{ color }}" height="{{ height }}" style="background-color:{{ color }};height:{{ height }}px;font-size:0;line-height:0;{% if outline %}border-left:1px solid {{ outline }};border-right:1px solid {{ outline }};{% endif %}{% if separator %}border-top:1px solid #ffffff;{% endif %}">&nbsp;</td>
+    <td width="14%" style="width:14%;font-size:0;line-height:0;">&nbsp;</td>
+  </tr></table>
+</td></tr>
+{%- endmacro %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#e8ecf1" style="background-color:#e8ecf1;">
+<tr><td align="center" style="padding:16px 8px;">
+
+<table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:640px;background-color:#ffffff;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
+
+  <!-- Header band -->
+  <tr><td bgcolor="#0f172a" style="background-color:#0f172a;padding:26px 24px 24px 24px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:12px;line-height:16px;font-weight:bold;letter-spacing:1px;color:#cbd5e1;">{{ header_label }}</div>
+    <h1 style="margin:8px 0 6px 0;font-size:24px;line-height:31px;font-weight:bold;color:#ffffff;">{{ headline }}</h1>
+    {%- if subtitle %}
+    <div style="font-size:14px;line-height:20px;color:#e2e8f0;">{{ subtitle }}</div>
+    {%- endif %}
+  </td></tr>
+
+  <!-- Intro -->
+  <tr><td style="padding:22px 24px 6px 24px;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:23px;color:#0f172a;">{{ intro }}</td></tr>
+
+  <!-- Summary rows -->
+  <tr><td style="padding:8px 24px 4px 24px;font-family:Arial,Helvetica,sans-serif;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-top:1px solid #e2e8f0;">
+      {%- for row in rows %}
+      <tr>
+        <td width="30%" valign="top" style="width:30%;padding:10px 8px 10px 0;border-bottom:1px solid #e2e8f0;font-size:14px;line-height:20px;color:#475569;">{{ row.label }}</td>
+        <td valign="top" style="padding:10px 0;border-bottom:1px solid #e2e8f0;font-size:14px;line-height:20px;color:#0f172a;{% if row.bold %}font-weight:bold;{% endif %}">
+          {%- if row.chip %}<span style="display:inline-block;padding:0 10px;background-color:{{ row.chip.bg }};color:#ffffff;font-size:13px;line-height:20px;font-weight:bold;border-radius:10px;">{{ row.chip.text }}</span>
+          {%- elif row.dot %}{{ dot(row.dot) }}&nbsp; {{ row.value }}
+          {%- else %}{{ row.value }}{% endif -%}
+        </td>
+      </tr>
+      {%- endfor %}
+    </table>
+  </td></tr>
+
+  <!-- Qué ocurrió -->
+  <tr><td style="padding:18px 24px 4px 24px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:17px;line-height:23px;font-weight:bold;color:#0f172a;padding-bottom:8px;">{{ what_title }}</div>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f8fafc" style="width:100%;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">
+      <tr><td style="padding:12px 16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:22px;color:#0f172a;">
+        {%- for line in what %}<div style="{% if not loop.first %}padding-top:6px;{% endif %}">{{ line }}</div>{% endfor -%}
+      </td></tr>
+    </table>
+  </td></tr>
+
+  <!-- Posibles causas -->
+  <tr><td style="padding:16px 24px 4px 24px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:17px;line-height:23px;font-weight:bold;color:#0f172a;padding-bottom:8px;">{{ causes_title }}</div>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f8fafc" style="width:100%;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">
+      <tr><td style="padding:12px 16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:22px;color:#0f172a;">
+        {%- for line in causes %}<div style="{% if not loop.first %}padding-top:6px;{% endif %}">{{ line }}</div>{% endfor -%}
+        {%- if ai_note %}<div style="padding-top:8px;font-size:12px;line-height:17px;color:#475569;">{{ ai_note }}</div>{% endif -%}
+      </td></tr>
+    </table>
+    {%- if facts %}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-top:10px;border-top:1px solid #e2e8f0;">
+      {%- for fact in facts %}
+      <tr>
+        <td width="36%" valign="top" style="width:36%;padding:8px 8px 8px 0;border-bottom:1px solid #e2e8f0;font-size:14px;line-height:20px;color:#475569;">{{ fact.label }}</td>
+        <td valign="top" style="padding:8px 0;border-bottom:1px solid #e2e8f0;font-size:14px;line-height:20px;color:#0f172a;">{{ fact.value }}</td>
+      </tr>
+      {%- endfor %}
+    </table>
+    {%- endif %}
+  </td></tr>
+
+  <!-- Evidencia principal -->
+  <tr><td style="padding:18px 24px 4px 24px;font-family:Arial,Helvetica,sans-serif;">
+    <div style="font-size:17px;line-height:23px;font-weight:bold;color:#0f172a;">{{ evidence_title }}</div>
+    {%- for block in blocks %}
+    <div style="padding-top:{% if loop.first %}4{% else %}18{% endif %}px;font-size:14px;line-height:20px;color:#334155;">{{ block.title }}</div>
+    {%- if block.subtitle %}<div style="font-size:13px;line-height:18px;color:#475569;">{{ block.subtitle }}</div>{% endif %}
+
+    {%- if block.data_note %}
+    <div style="margin-top:8px;padding:10px 12px;background-color:#fff7e6;border:1px solid #f5d08a;border-radius:6px;font-size:13px;line-height:19px;color:#7a4b00;">{{ block.data_note }}</div>
+    {%- endif %}
+    {%- if block.message %}
+    <div style="margin-top:8px;padding:12px 14px;border:1px solid #e2e8f0;border-radius:6px;font-size:14px;line-height:20px;color:#334155;">{{ block.message }}</div>
+
+    {%- elif block.kind == "events" %}
+    {#- Headline cards: share of Media + Alta, last 7 days against the 28 before them -#}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-top:10px;table-layout:fixed;"><tr>
+      <td width="50%" valign="top" style="width:50%;padding-right:4px;">
+        <div style="border:1px solid #e2e8f0;border-radius:6px;background-color:#f8fafc;padding:10px 12px;">
+          <div style="font-size:13px;line-height:18px;color:#475569;">{{ labels.last7 }}</div>
+          <div style="font-size:22px;line-height:28px;font-weight:bold;color:#0f172a;">{{ block.recent }}{% if block.trend %} <span style="display:inline-block;padding:0 8px;background-color:#e2e8f0;color:#1e293b;font-size:12px;line-height:20px;font-weight:bold;border-radius:10px;vertical-align:middle;">{{ block.trend }}</span>{% endif %}</div>
+          <div style="font-size:12px;line-height:17px;color:#475569;">{{ labels.share }}</div>
+        </div>
+      </td>
+      {%- if block.previous %}
+      <td width="50%" valign="top" style="width:50%;padding-left:4px;">
+        <div style="border:1px solid #e2e8f0;border-radius:6px;background-color:#f8fafc;padding:10px 12px;">
+          <div style="font-size:13px;line-height:18px;color:#475569;">{{ labels.prev28 }}</div>
+          <div style="font-size:22px;line-height:28px;font-weight:bold;color:#0f172a;">{{ block.previous }}</div>
+          <div style="font-size:12px;line-height:17px;color:#475569;">{{ labels.share }}</div>
+        </div>
+      </td>
+      {%- else %}<td width="50%" style="width:50%;">&nbsp;</td>{% endif %}
+    </tr></table>
+
+    {#- Stacked bars: one column per day, Baja at the bottom, Media, Alta on top; the total above each non-zero day -#}
+    {%- set chart = block.chart %}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-top:10px;border:1px solid #e2e8f0;border-radius:6px;">
+      <tr><td style="padding:8px 6px 6px 6px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;"><tr>
+          <td style="font-size:12px;line-height:16px;color:#475569;">{{ labels.axis }}</td>
+          <td align="right"><span style="display:inline-block;padding:1px 10px;background-color:#0f172a;color:#ffffff;font-size:12px;line-height:18px;font-weight:bold;border-radius:10px;">{{ chart.pill }}</span></td>
+        </tr></table>
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;table-layout:fixed;margin-top:4px;">
+          <tr>
+            <td width="26" valign="bottom" style="width:26px;padding:0;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr><td height="12" style="height:12px;font-size:0;line-height:0;">&nbsp;</td></tr>
+                <tr><td height="16" align="right" style="height:16px;padding-right:4px;font-size:12px;line-height:16px;color:#475569;">{{ chart.top }}</td></tr>
+                <tr><td height="{{ (chart.height // 2) - 16 }}" style="height:{{ (chart.height // 2) - 16 }}px;font-size:0;line-height:0;">&nbsp;</td></tr>
+                <tr><td height="16" align="right" style="height:16px;padding-right:4px;font-size:12px;line-height:16px;color:#475569;">{{ chart.mid }}</td></tr>
+                <tr><td height="{{ (chart.height // 2) - 16 - 4 }}" style="height:{{ (chart.height // 2) - 20 }}px;font-size:0;line-height:0;">&nbsp;</td></tr>
+                <tr><td height="12" align="right" style="height:12px;padding-right:4px;font-size:12px;line-height:12px;color:#475569;">0</td></tr>
+              </table>
+            </td>
+            {%- for col in chart.columns %}
+            <td valign="bottom" style="padding:0;border-bottom:1px solid #64748b;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+                {%- if col.alert %}
+                <tr><td height="{{ col.space + 2 }}" style="height:{{ col.space + 2 }}px;font-size:0;line-height:0;padding:0;">
+                  <table role="presentation" width="100%" height="{{ col.space + 2 }}" cellpadding="0" cellspacing="0" border="0" style="width:100%;height:{{ col.space + 2 }}px;"><tr>
+                    <td width="50%" style="width:50%;border-right:2px dashed #0f172a;font-size:0;line-height:0;">&nbsp;</td><td style="font-size:0;line-height:0;">&nbsp;</td>
+                  </tr></table>
+                </td></tr>
+                {%- else %}
+                <tr><td height="{{ col.space + 2 }}" style="height:{{ col.space + 2 }}px;font-size:0;line-height:0;">&nbsp;</td></tr>
+                {%- endif %}
+                <tr><td height="18" align="center" valign="bottom" style="height:18px;font-size:13px;line-height:16px;font-weight:bold;color:#0f172a;">{{ col.total }}</td></tr>
+                {%- for seg in col.segments %}{{ bar_cell(seg.height, seg.color, seg.outline, not loop.first) }}{% endfor %}
+              </table>
+            </td>
+            {%- endfor %}
+          </tr>
+          <tr>
+            <td style="padding:0;">&nbsp;</td>
+            {%- for col in chart.columns %}{% if loop.index0 is odd %}
+            <td colspan="2" align="right" style="padding:4px 0 0 0;font-size:13px;line-height:17px;color:#334155;{% if col.bold %}font-weight:bold;color:#0f172a;{% endif %}white-space:nowrap;">{{ col.label }}</td>
+            {%- endif %}{% endfor %}
+          </tr>
+        </table>
+      </td></tr>
+    </table>
+    <div style="padding-top:8px;font-size:13px;line-height:22px;color:#334155;">
+      <span style="display:inline-block;white-space:nowrap;margin-right:12px;">{{ swatch(colors.high) }}&nbsp;{{ labels.high }}</span>
+      <span style="display:inline-block;white-space:nowrap;margin-right:12px;">{{ swatch(colors.medium) }}&nbsp;{{ labels.medium }}</span>
+      <span style="display:inline-block;white-space:nowrap;margin-right:12px;">{{ swatch(colors.low, colors.low_outline) }}&nbsp;{{ labels.low }}</span>
+      <span style="display:inline-block;white-space:nowrap;color:#475569;">{{ labels.bar_sum }}</span>
+    </div>
+    <div style="padding-top:4px;font-size:13px;line-height:19px;color:#475569;">{{ labels.events_caption }}</div>
+
+    {%- elif block.kind == "oil" %}
+    {#- One bar per sample; the dashed red line is the limit (the top edge of the band that starts at the limit) -#}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-top:10px;border:1px solid #e2e8f0;border-radius:6px;">
+      <tr><td style="padding:10px 10px 8px 10px;">
+        {%- if block.limit_label %}
+        <div style="font-size:13px;line-height:18px;font-weight:bold;color:{{ colors.limit }};padding-bottom:4px;"><span style="display:inline-block;width:18px;border-top:2px dashed {{ colors.limit }};vertical-align:middle;font-size:1px;line-height:1px;">&nbsp;</span>&nbsp;{{ block.limit_label }}</div>
+        {%- endif %}
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;table-layout:fixed;">
+          <tr>
+            {%- for col in block.chart.columns %}
+            <td valign="bottom" style="padding:0;border-bottom:1px solid #64748b;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+                {%- for band in col.bands %}
+                <tr><td height="{{ band.height }}" {% if band.label %}align="center" valign="bottom" {% endif %}style="height:{{ band.height }}px;padding:0;{% if band.line %}border-top:2px dashed {{ colors.limit }};{% endif %}{% if band.label %}font-size:13px;line-height:16px;font-weight:bold;color:#0f172a;white-space:nowrap;{% else %}font-size:0;line-height:0;{% endif %}">
+                  {%- if band.label %}{{ col.value }}
+                  {%- elif band.bar %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;"><tr>
+                    <td width="22%" style="width:22%;font-size:0;line-height:0;">&nbsp;</td>
+                    <td bgcolor="{{ col.color }}" height="{{ band.height - (2 if band.line else 0) }}" style="background-color:{{ col.color }};height:{{ band.height - (2 if band.line else 0) }}px;font-size:0;line-height:0;">&nbsp;</td>
+                    <td width="22%" style="width:22%;font-size:0;line-height:0;">&nbsp;</td>
+                  </tr></table>
+                  {%- else %}&nbsp;{% endif -%}
+                </td></tr>
+                {%- endfor %}
+              </table>
+            </td>
+            {%- endfor %}
+          </tr>
+          <tr>
+            {%- for col in block.chart.columns %}
+            <td align="center" style="padding:4px 0 0 0;font-size:13px;line-height:17px;color:#334155;">{{ col.date }}</td>
+            {%- endfor %}
+          </tr>
+        </table>
+      </td></tr>
+    </table>
+    {%- if block.no_limit %}<div style="padding-top:6px;font-size:13px;line-height:19px;color:#334155;">{{ block.no_limit }}</div>{% endif %}
+    <div style="padding-top:6px;font-size:13px;line-height:19px;color:#475569;">{{ block.caption }}</div>
+    {%- endif %}
+    {%- endfor %}
+  </td></tr>
+{%- if button_url %}
+
+  <!-- Button -->
+  <tr><td style="padding:22px 24px 24px 24px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;"><tr>
+      <td align="center" bgcolor="#1d4ed8" style="background-color:#1d4ed8;border-radius:6px;">
+        <a href="{{ button_url }}" target="_blank" style="display:block;padding:15px 24px;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:20px;font-weight:bold;color:#ffffff;text-decoration:none;">{{ button_label }}</a>
+      </td>
+    </tr></table>
+  </td></tr>
+{%- endif %}
+
+  <!-- Footer -->
+  <tr><td bgcolor="#f1f5f9" style="background-color:#f1f5f9;padding:20px 24px 24px 24px;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:20px;color:#475569;">{{ footer }}</td></tr>
+
+</table>
+
+</td></tr>
+</table>
+</body>
+</html>

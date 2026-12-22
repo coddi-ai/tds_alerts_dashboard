@@ -9,6 +9,7 @@ reload. This mirrors what the old section-content routing callback used to
 do for the 'predictive-{component}' sections.
 """
 
+from src.i18n import t, t_or
 from dash import Input, Output, State, html
 from dash.dependencies import ALL
 import dash
@@ -32,19 +33,16 @@ def _resolve_client(selected_client, user_data) -> str:
     return settings.clients[0].lower() if settings.clients else 'cda'
 
 
-def _render_component(client: str, component: str):
+def _render_component(client: str, component: str, unit=None):
     if not is_service_enabled(client, f'predictive-{component}'):
         logger.warning(f"Predictive module accessed by client without access: {client}")
-        return create_placeholder_content('Predictivo (no disponible para este cliente)')
+        return create_placeholder_content(t("predictive.unavailable_for_client"))
 
-    # Change 1: single shared discovery function - no more inline CSV-only
-    # existence check. A component is available whether it's on the new
-    # partitioned layout (risk_scores) or still legacy-CSV-only.
+    # Change 1: single shared discovery function. A component is available when it
+    # has the partitioned `risk_scores` table.
     layout = predictive_v2.discover_predictive_layout(client)
     availability = layout.get(component)
-    has_data = availability is not None and (
-        availability.risk_scores or availability.legacy_csv is not None
-    )
+    has_data = availability is not None and availability.risk_scores
 
     if not has_data:
         logger.warning(
@@ -54,13 +52,13 @@ def _render_component(client: str, component: str):
             html.Div([
                 html.Div([
                     html.I(className="fas fa-database fa-3x mb-3 text-muted"),
-                    html.H4("Sin datos predictivos disponibles", className="text-muted"),
+                    html.H4(t("predictive.no_data_title"), className="text-muted"),
                     html.P(
-                        f"No se encontraron datos predictivos de {component.title()} para el cliente {client.upper()}.",
+                        t("predictive.no_data_body", component=t_or(f"nav.service.predictive-{component}.short", component.title()), client=client.upper()),
                         className="text-muted mb-2"
                     ),
                     html.P(
-                        "Los datos se generarán cuando exista historial suficiente de aceite y telemetría para este componente.",
+                        t("predictive.no_data_hint"),
                         className="text-muted small"
                     )
                 ], className="text-center py-5")
@@ -68,7 +66,7 @@ def _render_component(client: str, component: str):
         ])
 
     from dashboard.tabs.tab_predictive_component import layout as predictive_component_layout
-    return predictive_component_layout(client, component)
+    return predictive_component_layout(client, component, unit=unit)
 
 
 def register_predictive_pages_callbacks(app: dash.Dash) -> None:
@@ -83,8 +81,13 @@ def register_predictive_pages_callbacks(app: dash.Dash) -> None:
         Output({'type': 'predictive-page-content', 'component': ALL}, 'children'),
         [Input('client-selector', 'value'),
          Input('user-info-store', 'data')],
-        [State({'type': 'predictive-page-content', 'component': ALL}, 'id')],
+        [State({'type': 'predictive-page-content', 'component': ALL}, 'id'),
+         State({'type': 'predictive-url-seed', 'component': ALL}, 'data'),
+         State({'type': 'predictive-url-seed', 'component': ALL}, 'id')],
     )
-    def render_predictive_component(selected_client, user_data, container_ids):
+    def render_predictive_component(selected_client, user_data, container_ids, seeds, seed_ids):
         client = _resolve_client(selected_client, user_data)
-        return [_render_component(client, container_id['component']) for container_id in container_ids]
+        # `?unit=` of the URL, per component page (see dashboard/pages/predictive_*.py).
+        units = {seed_id['component']: seed for seed_id, seed in zip(seed_ids or [], seeds or [])}
+        return [_render_component(client, container_id['component'], units.get(container_id['component']))
+                for container_id in container_ids]

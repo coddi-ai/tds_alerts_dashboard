@@ -15,16 +15,18 @@ import pytest
 
 from dashboard.tabs.tab_alerts_detail import create_layout
 from dashboard.callbacks.alerts_callbacks import (
+    configure_detail_source_filter,
     filter_alert_dropdown_by_criteria,
     populate_detail_filter_options,
 )
-from src.data.loaders import _load_alerts_data_cached
+from tests.alert_partition_support import build_partitions, install_alerts
 
 
 def _write_alerts_csv(tmp_path: Path, rows: list[dict]) -> None:
     alerts_path = tmp_path / "alerts" / "golden" / "capstone" / "consolidated_alerts.csv"
     alerts_path.parent.mkdir(parents=True)
     pd.DataFrame(rows).to_csv(alerts_path, index=False)
+    build_partitions(tmp_path, "capstone")
 
 
 def _base_row(fusion_id: str, timestamp: str, unit: str = "CA-42") -> dict:
@@ -54,9 +56,7 @@ def three_alerts(tmp_path, monkeypatch):
         ],
     )
     monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
-    _load_alerts_data_cached.cache_clear()
     yield
-    _load_alerts_data_cached.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +77,59 @@ def test_tribology_filter_still_present_after_removing_telemetry():
     """Only the telemetry filter is removed — its sibling must survive."""
     layout_str = str(create_layout())
     assert "detail-filter-tribology" in layout_str
+
+
+def test_emin_source_filter_is_labelled_multitecnica():
+    assert 'Con Multitécnica' in str(configure_detail_source_filter('emin'))
+
+
+@pytest.mark.parametrize('client', ['cda', 'capstone'])
+def test_other_clients_keep_the_tribology_filter(client):
+    assert 'Con Tribología' in str(configure_detail_source_filter(client))
+
+
+@pytest.mark.parametrize('choice,expected', [
+    ('yes', {'F-multi'}),
+    ('no', {'F-telemetry', 'F-oil'}),
+    ('all', {'F-multi', 'F-telemetry', 'F-oil'}),
+    (None, {'F-multi', 'F-telemetry', 'F-oil'}),
+])
+def test_emin_filter_uses_published_type_and_clearing_restores_all(monkeypatch, tmp_path, choice, expected):
+    from dashboard.callbacks import alerts_callbacks as callbacks
+
+    rows = pd.DataFrame([
+        {**_base_row('F-multi', '2026-07-09T16:00:00Z'), 'Trigger_type': 'Mixto',
+         'has_tribology': False, 'has_maintenance': False},
+        {**_base_row('F-telemetry', '2026-07-09T16:00:00Z'),
+         'has_tribology': True, 'has_maintenance': True},
+        {**_base_row('F-oil', '2026-07-09T16:00:00Z'), 'Trigger_type': 'Tribologia',
+         'has_tribology': True, 'has_maintenance': False},
+    ])
+    rows['Timestamp'] = pd.to_datetime(rows['Timestamp'], utc=True).dt.tz_localize(None)
+    install_alerts(monkeypatch, tmp_path, rows, client='emin')
+    options = callbacks.filter_alert_dropdown_by_criteria(None, None, None, choice, 'emin', None)
+    assert {option['value'] for option in options} == expected
+
+
+@pytest.mark.parametrize('choice,expected', [
+    ('yes', {'F-oil'}),
+    ('no', {'F-multi'}),
+    ('all', {'F-oil', 'F-multi'}),
+])
+def test_other_client_filter_still_uses_oil_presence(choice, expected):
+    from dashboard.callbacks import alerts_callbacks as callbacks
+
+    rows = pd.DataFrame([
+        {**_base_row('F-multi', '2026-07-09T16:00:00Z'), 'Trigger_type': 'Mixto', 'has_tribology': False},
+        {**_base_row('F-oil', '2026-07-09T16:00:00Z'), 'Trigger_type': 'Tribologia', 'has_tribology': True},
+    ])
+    rows['Timestamp'] = pd.to_datetime(rows['Timestamp'], utc=True).dt.tz_localize(None)
+    # Straight at the filter: the loader derives has_tribology from the type, so this
+    # flag-over-type distinction can only be set up on an in-memory frame.
+    options = callbacks._alert_dropdown_options(
+        callbacks._filter_alerts(rows, 'capstone', None, None, None, choice)
+    )
+    assert {option['value'] for option in options} == expected
 
 
 # ---------------------------------------------------------------------------
@@ -129,14 +182,10 @@ def test_date_from_boundary_is_exact(tmp_path, monkeypatch):
         ],
     )
     monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
-    _load_alerts_data_cached.cache_clear()
-    try:
-        options = filter_alert_dropdown_by_criteria(
-            units=["CA-42"], sistemas=None, start_date="2026-07-09",
-            has_tribology=None, client="capstone", current_value=None,
-        )
-    finally:
-        _load_alerts_data_cached.cache_clear()
+    options = filter_alert_dropdown_by_criteria(
+        units=["CA-42"], sistemas=None, start_date="2026-07-09",
+        has_tribology=None, client="capstone", current_value=None,
+    )
 
     labels = [opt["value"] for opt in options]
     assert "F-boundary" in labels

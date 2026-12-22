@@ -15,6 +15,8 @@ limit line is drawn for a given essay is decided per-essay from the data
 contract nulls LIC/LIM for whole essay groups (Desgaste, Aditivo).
 """
 
+from src.i18n import t as _t, vocab
+from dashboard.components.labels import essay_label
 from pathlib import Path
 
 import pandas as pd
@@ -41,6 +43,92 @@ TIME_SERIES_CHARTS = [
     {'title': 'Viscocidad', 'essays': ['Viscocidad']},
     {'title': 'Hollín & Oxidación', 'essays': ['Hollín', 'Oxidación']},
 ]
+
+# Default range of the time-series section for an examined sample. It always ends on the sample's
+# date and starts at the earlier of two candidates, i.e. at whichever window holds more samples:
+#   A  the sample's date minus TIME_SERIES_DEFAULT_MONTHS calendar months, or
+#   B  the date of the TIME_SERIES_DEFAULT_SAMPLES-th most recent sample (the examined one counts first).
+# A fixed window leaves a rarely sampled unit with a couple of points; this one never does.
+# Shared by the dashboard grid and the PDF report so the two cannot disagree.
+TIME_SERIES_DEFAULT_MONTHS = 6
+TIME_SERIES_DEFAULT_SAMPLES = 3
+
+
+def _as_day(value):
+    """A date-like value (picker string, sample timestamp) as a midnight Timestamp; None when it is
+    empty or not a date. Sample timestamps may carry a time of day (EMIN does), which the window
+    must ignore: a sample taken at 14:00 on the last day is inside a window that ends that day."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    stamp = pd.to_datetime(value, errors='coerce')
+    if pd.isna(stamp):
+        return None
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_localize(None)
+    return stamp.normalize()
+
+
+def unit_history(df: pd.DataFrame, equipo, component) -> pd.DataFrame:
+    """Every report of one equipo and componente, oldest first, `sampleDate` as datetimes: the
+    samples the time-series range counts and the series it plots (dashboard and PDF alike)."""
+    history = df[(df['unitId'] == equipo) & (df['componentName'] == component)].copy()
+    history['sampleDate'] = pd.to_datetime(history['sampleDate'])
+    return history.sort_values('sampleDate')
+
+
+def default_time_series_window(sample_date, sample_dates=()):
+    """(start, end) of the default time-series range for an examined sample.
+
+    `sample_dates` are the dates of the unit's reports (see `unit_history`); only those on or before
+    the examined sample count, so an older sample is judged on the history it had. The end is the
+    sample's date. The start is the earlier of A (sample date minus 6 calendar months, clamping to
+    the month's last day: 2026-08-31 -> 2026-02-28) and B (the 3rd most recent sample, the examined
+    one being the first): both windows end on the same date, so the earlier start is the one with
+    more samples. With fewer than 3 samples the range starts at the oldest one. Both bounds are
+    inclusive.
+
+    Example (6 months back from 2026-11-14 is 2026-05-14; the window holds 5 samples against 3 for
+    the last-3 rule): the range is 2026-05-14 -> 2026-11-14.
+    """
+    end = _as_day(sample_date)
+    if end is None:
+        return None, None
+    days = sorted(day for day in (_as_day(value) for value in sample_dates) if day is not None and day <= end)
+    if not days or days[-1] != end:
+        days.append(end)                              # the examined sample is always the first one counted
+    if len(days) < TIME_SERIES_DEFAULT_SAMPLES:
+        return days[0], end
+    by_samples = days[-TIME_SERIES_DEFAULT_SAMPLES]
+    by_months = end - pd.DateOffset(months=TIME_SERIES_DEFAULT_MONTHS)
+    return min(by_months, by_samples), end
+
+
+def resolve_time_series_window(sample_date, start_date=None, end_date=None, sample_dates=()):
+    """The range the time-series section may show for an examined sample.
+
+    A missing end defaults to the sample date and an end later than it is pulled back to it, so
+    nothing dated after the examined sample is ever drawn (an older sample must not show the newer
+    ones); a missing start defaults to `default_time_series_window`. Without a sample date there is
+    nothing to cap against and the given range is returned as is.
+    """
+    start, end = _as_day(start_date), _as_day(end_date)
+    sample = _as_day(sample_date)
+    if sample is None:
+        return start, end
+    default_start, _ = default_time_series_window(sample, sample_dates)
+    end = sample if end is None else min(end, sample)
+    return (default_start if start is None else start), end
+
+
+def clip_history_to_window(history: pd.DataFrame, start=None, end=None) -> pd.DataFrame:
+    """Rows of `history` whose sample day lies in [start, end] (either bound may be None)."""
+    days = pd.to_datetime(history['sampleDate']).dt.normalize()
+    keep = pd.Series(True, index=history.index)
+    if start is not None:
+        keep &= days >= start
+    if end is not None:
+        keep &= days <= end
+    return history[keep]
 
 # Colorblind-safe palette for the "Paquete de Aditivos" chart, which can plot
 # more essays than the 2-color palette used by the other paired charts.
@@ -130,19 +218,29 @@ def limit_values_are_equivalent(value_a, value_b) -> bool:
     return abs(value_a - value_b) <= tolerance
 
 
+def _direction_word(direction: str) -> str:
+    """'inferior'/'superior' (the stored tier direction) in the current language."""
+    return _t(f"oil_charts.direction_{direction}")
+
+
+def _tier_word(word: str) -> str:
+    """'marginal'/'condenatorio' (the stored tier word) in the current language."""
+    return _t(f"oil_charts.tier_{word}")
+
+
 def _single_tier_label(feature: str, tier: str, other_line_exists: bool) -> str:
     if not other_line_exists:
-        return f"Límite {feature}"
-    return f"Límite {FOUR_LIMIT_TIER_DIRECTION[tier]} {feature}"
+        return _t("oil_charts.limit_single", feature=feature)
+    return _t("oil_charts.limit_single_directed", direction=_direction_word(FOUR_LIMIT_TIER_DIRECTION[tier]), feature=feature)
 
 
 def _combined_tier_label(feature: str, tiers) -> str:
-    words = list(dict.fromkeys(FOUR_LIMIT_TIER_WORDS[t] for t in tiers))
-    directions = {FOUR_LIMIT_TIER_DIRECTION[t] for t in tiers}
-    joined = " y ".join(words)
+    words = list(dict.fromkeys(_tier_word(FOUR_LIMIT_TIER_WORDS[tier]) for tier in tiers))
+    directions = {FOUR_LIMIT_TIER_DIRECTION[tier] for tier in tiers}
+    joined = _t("oil_charts.and").join(words)
     if directions == {'inferior'}:
-        return f"Límite {joined} inferior de {feature}"
-    return f"Límite {joined} de {feature}"
+        return _t("oil_charts.limit_combined_lower", joined=joined, feature=feature)
+    return _t("oil_charts.limit_combined", joined=joined, feature=feature)
 
 
 def consolidate_limit_entries(entries):
@@ -213,7 +311,7 @@ def consolidate_limit_entries(entries):
         tiers = list(dict.fromkeys(m['tier'] for m in members))
 
         if len(features) > 1:
-            label = "Límite " + " y ".join(features)
+            label = _t("oil_charts.limit_multi_feature", features=_t("oil_charts.and").join(features))
         elif len(tiers) > 1:
             label = _combined_tier_label(features[0], tiers)
         else:
@@ -278,6 +376,79 @@ def classify_four_limit_value(value: float, LIC, LIM, LSM: float, LSC: float) ->
     return classify_four_limit(value, LIC, LIM, LSM, LSC)
 
 
+def collect_chart_series(history: pd.DataFrame, essays, comp_limits_four: dict, oil_hour_range: str) -> dict:
+    """What one chart of the time-series grid plots: the essays that have data in `history`, and
+    their consolidated critical-limit lines. The one place that decides it, so the dashboard grid
+    and the PDF report draw the same series and the same limits.
+
+    Returns ``{'series': [{'essay', 'dates', 'values'}], 'upper': [...], 'lower': [...]}``; an
+    empty ``series`` means the chart has no data. ``upper``/``lower`` are the lines of
+    `consolidate_limit_entries` ({'value', 'label', 'tiers', 'features'}): the upper critical
+    limit (LSC) is always drawn, the lower (LIC) only when both LIC and LIM exist, so essay groups
+    whose contract nulls the lower limits (Desgaste, Aditivo) never get one.
+    """
+    series, upper_entries, lower_entries = [], [], []
+    for essay in essays:
+        if essay not in history.columns:
+            continue
+        essay_values = history[essay].dropna()
+        if essay_values.empty:
+            continue
+        series.append({
+            'essay': essay,
+            'dates': history.loc[essay_values.index, 'sampleDate'],
+            'values': essay_values,
+        })
+
+        essay_limits = get_essay_limits_four(comp_limits_four, essay, oil_hour_range)
+        if essay_limits and essay_limits.get('LSC') is not None:
+            upper_entries.append({'value': essay_limits['LSC'], 'tier': 'LSC', 'feature': essay})
+        if essay_limits and essay_limits.get('LIC') is not None and essay_limits.get('LIM') is not None:
+            lower_entries.append({'value': essay_limits['LIC'], 'tier': 'LIC', 'feature': essay})
+
+    return {
+        'series': series,
+        'upper': consolidate_limit_entries(upper_entries),
+        'lower': consolidate_limit_entries(lower_entries),
+    }
+
+
+def build_limit_legend(has_lower_limit: bool) -> html.Div:
+    """Key to the dashed limit lines drawn over the Tendencia charts.
+
+    Only the lines the charts actually draw are listed: the upper critical
+    (condenatorio) limit in red and, when any essay has one, the lower critical
+    limit in purple. The colors come from UPPER_LIMIT_COLOR / LOWER_LIMIT_COLOR,
+    the same constants the lines use, so key and chart cannot drift apart.
+    """
+    entries = [(UPPER_LIMIT_COLOR, _t("oil_charts.legend_critical_upper"))]
+    if has_lower_limit:
+        entries.append((LOWER_LIMIT_COLOR, _t("oil_charts.legend_critical_lower")))
+    return html.Div(
+        [
+            html.Span([
+                html.Span(className="oil-limit-legend__dash", style={'borderTopColor': color}),
+                label,
+            ], className="oil-limit-legend__item")
+            for color, label in entries
+        ],
+        className="oil-limit-legend",
+    )
+
+
+def _empty_chart_card(title: str, col_width: int) -> dbc.Col:
+    """Compact placeholder for a chart whose essays have no data in the period."""
+    return dbc.Col([
+        html.Div([
+            html.I(className="fas fa-chart-line oil-empty-state__icon"),
+            html.Div([
+                html.Div(title, className="oil-empty-state__title"),
+                html.Div(_t("oil_machine_detail.sin_datos"), className="oil-empty-state__label"),
+            ]),
+        ], className="oil-empty-state"),
+    ], md=col_width, className="mb-3 align-self-start")
+
+
 def build_oil_time_series_grid(history: pd.DataFrame, comp_limits_four: dict, oil_hour_range: str):
     """
     Build the 9-chart oil analysis time-series grid.
@@ -294,11 +465,11 @@ def build_oil_time_series_grid(history: pd.DataFrame, comp_limits_four: dict, oi
             used for stratified limit lookup via get_essay_limits_four.
 
     Returns:
-        A dbc.Row of chart columns, or an html.P placeholder if there is
-        nothing to plot.
+        A Div with the limit legend above a dbc.Row of chart columns, or an
+        html.P placeholder if there is nothing to plot.
     """
     if history.empty:
-        return html.P("Sin historial para este equipo/componente", className="text-muted")
+        return html.P(_t("reports_callbacks.sin_historial_para_este_equipo_componente"), className="text-muted")
 
     # Discover all "Aditivo" essays from the essays mapping table and build the
     # "Paquete de Aditivos" charts for this render. Split into two side-by-side
@@ -328,65 +499,36 @@ def build_oil_time_series_grid(history: pd.DataFrame, comp_limits_four: dict, oi
 
     # Generate charts in a 2-column grid, with any full-width charts spanning both columns
     chart_elements = []
+    lower_limit_drawn = False
     for chart_config in charts_to_render:
         essays = chart_config['essays']
-        title = chart_config['title']
+        title = essay_label(vocab(chart_config['title']))
         is_full_width = chart_config.get('full_width', False)
         col_width = 12 if is_full_width else 6
 
-        # Check if any essay has data
-        available_essays = [e for e in essays if e in history.columns and history[e].notna().any()]
-        if not available_essays:
+        # The essays with data and their consolidated critical limits (equal/near-equal values
+        # across the essays sharing this chart render as one line, not duplicates).
+        chart_data = collect_chart_series(history, essays, comp_limits_four, oil_hour_range)
+        if not chart_data['series']:
             # Show empty placeholder
-            chart_elements.append(
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardBody([
-                            html.H6(title, className="text-muted text-center mb-2", style={'fontSize': '0.85rem'}),
-                            html.P("Sin datos", className="text-muted text-center small")
-                        ])
-                    ], className="h-100")
-                ], md=col_width, className="mb-3")
-            )
+            chart_elements.append(_empty_chart_card(title, col_width))
             continue
 
         # Create figure
         fig = go.Figure()
         colors = chart_config.get('palette', ['#1f77b4', '#ff7f0e'])
 
-        # Collect limits for consolidation (equal/near-equal values across
-        # essays sharing this chart must render as one line, not duplicates).
-        upper_entries = []  # [{'value', 'tier': 'LSC', 'feature': essay}, ...]
-        lower_entries = []  # [{'value', 'tier': 'LIC', 'feature': essay}, ...] - only when available
-
-        for idx, essay in enumerate(available_essays):
-            essay_values = history[essay].dropna()
-            if essay_values.empty:
-                continue
-            essay_dates = history.loc[essay_values.index, 'sampleDate']
-
+        for idx, serie in enumerate(chart_data['series']):
             fig.add_trace(go.Scatter(
-                x=essay_dates,
-                y=essay_values,
+                x=serie['dates'],
+                y=serie['values'],
                 mode='lines+markers',
-                name=essay,
+                name=essay_label(vocab(serie['essay'])),
                 line=dict(color=colors[idx % len(colors)], width=2),
                 marker=dict(size=4),
             ))
 
-            # Collect upper condemnation limit (LSC) - always available
-            essay_limits = get_essay_limits_four(comp_limits_four, essay, oil_hour_range)
-            if essay_limits and essay_limits.get('LSC') is not None:
-                upper_entries.append({'value': essay_limits['LSC'], 'tier': 'LSC', 'feature': essay})
-
-            # Collect lower condemnation limit (LIC) - only draw when BOTH LIC
-            # and LIM are available; never render a lower-limit trace for
-            # essay groups where the contract nulls out lower limits
-            # (Desgaste, Aditivo) or where min_value <= 0.
-            if essay_limits and essay_limits.get('LIC') is not None and essay_limits.get('LIM') is not None:
-                lower_entries.append({'value': essay_limits['LIC'], 'tier': 'LIC', 'feature': essay})
-
-        for line in consolidate_limit_entries(upper_entries):
+        for line in chart_data['upper']:
             fig.add_hline(
                 y=line['value'],
                 line=dict(color=UPPER_LIMIT_COLOR, width=1.5, dash='dash'),
@@ -395,7 +537,8 @@ def build_oil_time_series_grid(history: pd.DataFrame, comp_limits_four: dict, oi
                 annotation_font=dict(size=8, color=UPPER_LIMIT_COLOR),
             )
 
-        for line in consolidate_limit_entries(lower_entries):
+        for line in chart_data['lower']:
+            lower_limit_drawn = True
             fig.add_hline(
                 y=line['value'],
                 line=dict(color=LOWER_LIMIT_COLOR, width=1.5, dash='dash'),
@@ -429,9 +572,9 @@ def build_oil_time_series_grid(history: pd.DataFrame, comp_limits_four: dict, oi
         )
 
     if not chart_elements:
-        return html.P("Sin datos de ensayos disponibles", className="text-muted")
+        return html.P(_t("oil_charts.sin_datos_de_ensayos_disponibles"), className="text-muted")
 
-    return dbc.Row(chart_elements)
+    return html.Div([build_limit_legend(lower_limit_drawn), dbc.Row(chart_elements)])
 
 
 def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour_range: str, essays_df: pd.DataFrame):
@@ -527,7 +670,7 @@ def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour
             color = FOUR_LIMIT_STATUS_HEX_COLORS.get(status, '#28a745')
 
             table_data.append({
-                'essay': essay,
+                'essay': essay_label(essay),
                 'value': round(value, 2),
                 'status': status,
                 'lic': _fmt_limit(lic),
@@ -537,27 +680,28 @@ def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour
                 '_color': color
             })
 
+        table_data_in_axis_order = list(table_data)
         table_data.sort(key=lambda x: (FOUR_LIMIT_STATUS_ORDER.get(x['status'], 9), x['essay']))
 
         fig = go.Figure()
 
         if group_has_lower:
             ring_specs = [
-                (80, 'LSC (Superior Condenatorio)', UPPER_LIMIT_COLOR),
-                (60, 'LSM (Superior Marginal)', 'orange'),
-                (40, 'LIM (Inferior Marginal)', LOWER_LIMIT_COLOR),
-                (20, 'LIC (Inferior Condenatorio)', LOWER_LIMIT_COLOR),
+                (80, _t("oil_charts.lsc_superior_condenatorio"), UPPER_LIMIT_COLOR),
+                (60, _t("oil_charts.lsm_superior_marginal"), 'orange'),
+                (40, _t("oil_charts.lim_inferior_marginal"), LOWER_LIMIT_COLOR),
+                (20, _t("oil_charts.lic_inferior_condenatorio"), LOWER_LIMIT_COLOR),
             ]
         else:
             ring_specs = [
-                (80, 'LSC (Superior Condenatorio)', UPPER_LIMIT_COLOR),
-                (60, 'LSM (Superior Marginal)', 'orange'),
+                (80, _t("oil_charts.lsc_superior_condenatorio"), UPPER_LIMIT_COLOR),
+                (60, _t("oil_charts.lsm_superior_marginal"), 'orange'),
             ]
 
         for radius, ring_name, ring_color in ring_specs:
             fig.add_trace(go.Scatterpolar(
                 r=[radius] * len(valid_essays),
-                theta=valid_essays,
+                theta=[essay_label(vocab(e)) for e in valid_essays],
                 name=ring_name,
                 line=dict(color=ring_color, dash='dash', width=2),
                 fill=None,
@@ -573,15 +717,33 @@ def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour
 
         fig.add_trace(go.Scatterpolar(
             r=normalized_values,
-            theta=valid_essays,
-            name='Valores Actuales',
+            theta=[essay_label(vocab(e)) for e in valid_essays],
+            name=_t("alerts_charts.valores_actuales"),
             line=dict(color=status_color, width=3),
             fill='toself',
             fillcolor=status_color,
             opacity=0.4,
-            hovertemplate='<b>%{theta}</b><br>Valor Real: %{customdata}<br>Normalizado: %{r:.1f}<extra></extra>',
+            hovertemplate=_t("oil_charts.b_b_br_valor_real_br"),
             customdata=actual_values
         ))
+
+        # Axes outside their normal band get a marker in their own status color, so
+        # an out-of-limit element reads off the chart itself, not from the table.
+        flagged = [
+            (row['essay'], norm, row['_color'])
+            for row, norm in zip(table_data_in_axis_order, normalized_values)
+            if row['status'] != 'Normal'
+        ]
+        if flagged:
+            fig.add_trace(go.Scatterpolar(
+                r=[norm for _, norm, _ in flagged],
+                theta=[essay_label(vocab(essay)) for essay, _, _ in flagged],
+                mode='markers',
+                name=_t("oil_charts.fuera_de_limite"),
+                marker=dict(size=12, color=[color for _, _, color in flagged],
+                            line=dict(width=2, color='white')),
+                hoverinfo='skip',
+            ))
 
         fig.update_layout(
             polar=dict(
@@ -597,7 +759,7 @@ def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour
                 )
             ),
             title=dict(
-                text=f"{group_name}",
+                text=vocab(group_name),
                 x=0.5,
                 xanchor='center',
                 font=dict(size=14, weight='bold')
@@ -617,9 +779,9 @@ def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour
 
         group_table = dash_table.DataTable(
             columns=[
-                {'name': 'Ensayo', 'id': 'essay'},
-                {'name': 'Valor', 'id': 'value', 'type': 'numeric'},
-                {'name': 'Estado', 'id': 'status'},
+                {'name': _t("reports_callbacks.ensayo"), 'id': 'essay'},
+                {'name': _t("alerts_charts.valor"), 'id': 'value', 'type': 'numeric'},
+                {'name': _t("fleet_overview.col_status"), 'id': 'status'},
                 {'name': 'LIC', 'id': 'lic'},
                 {'name': 'LIM', 'id': 'lim'},
                 {'name': 'LSM', 'id': 'lsm'},
@@ -685,7 +847,7 @@ def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour
                 dbc.Col([
                     dbc.Card([
                         dbc.CardHeader([
-                            html.H6(f"Detalle - {group_name}", className="mb-0")
+                            html.H6(_t("oil_charts.detalle", group_name=vocab(group_name)), className="mb-0")
                         ]),
                         dbc.CardBody([
                             group_table
@@ -696,6 +858,6 @@ def build_oil_radar_view(oil_report: pd.Series, comp_limits_four: dict, oil_hour
         )
 
     if not charts_and_tables:
-        return [html.P("Sin datos de ensayos disponibles para el último ensayo", className="text-muted")]
+        return [html.P(_t("oil_charts.sin_datos_de_ensayos_disponibles_para"), className="text-muted")]
 
     return charts_and_tables

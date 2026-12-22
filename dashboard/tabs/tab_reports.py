@@ -9,6 +9,7 @@ Updated July 2026 v2:
 - Added Advanced Analytics section at end
 """
 
+from src.i18n import t
 from dash import dcc, html
 import dash_bootstrap_components as dbc
 
@@ -16,7 +17,7 @@ import dash_bootstrap_components as dbc
 def create_reports_tab() -> dbc.Container:
     """Create Tab: Reports Detail Analysis."""
     return dbc.Container([
-        html.H3("Análisis Detallado de Reportes", className="mt-4 mb-3"),
+        html.H3(t("tab_reports.analisis_detallado_de_reportes"), className="mt-4 mb-3"),
         html.Hr(),
 
         # ========================================
@@ -27,26 +28,44 @@ def create_reports_tab() -> dbc.Container:
                 dbc.CardBody([
                     dbc.Row([
                         dbc.Col([
-                            html.Label("Familia:", className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
+                            html.Label(t("tab_reports.familia"), htmlFor='reports-familia-selector', className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
                             dcc.Dropdown(id='reports-familia-selector',
-                                         placeholder='Tipo de máquina...', className="mb-2")
+                                         placeholder=t("tab_reports.tipo_de_maquina"), className="mb-2")
                         ], width=3),
                         dbc.Col([
-                            html.Label("Equipo:", className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
+                            html.Label(t("tab_machines.equipo"), htmlFor='reports-equipo-selector', className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
                             dcc.Dropdown(id='reports-equipo-selector',
-                                         placeholder='Equipo...', className="mb-2")
+                                         placeholder=t("tab_machines.equipo_2"), className="mb-2")
                         ], width=3),
                         dbc.Col([
-                            html.Label("Componente:", className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
+                            html.Label(t("tab_machines.componente"), htmlFor='reports-component-selector', className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
                             dcc.Dropdown(id='reports-component-selector',
-                                         placeholder='Componente...', className="mb-2")
+                                         placeholder=t("tab_machines.componente_2"), className="mb-2")
                         ], width=3),
                         dbc.Col([
-                            html.Label("Fecha Muestra:", className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
+                            html.Label(t("tab_reports.fecha_muestra"), htmlFor='reports-date-selector', className="fw-bold mb-1", style={'fontSize': '0.85rem'}),
                             dcc.Dropdown(id='reports-date-selector',
-                                         placeholder='Fecha...', className="mb-2")
+                                         placeholder=t("tab_reports.fecha"), className="mb-2")
                         ], width=3)
                     ]),
+                    # PDF export of the selected report: enabled once Familia, Equipo, Componente and
+                    # Fecha Muestra are all chosen (reports_callbacks / oil_report_pdf_callbacks).
+                    html.Div([
+                        html.Span(
+                            [html.Span(className="spinner-border spinner-border-sm me-2", **{"aria-hidden": "true"}),
+                             t("tab_reports.generando_pdf")],
+                            id='reports-pdf-loading', role="status", className="small text-muted",
+                            style={'display': 'none'}
+                        ),
+                        dbc.Button(
+                            [html.I(className="fas fa-file-pdf me-2", **{"aria-hidden": "true"}),
+                             t("tab_reports.descargar_reporte_en_pdf")],
+                            id='reports-pdf-button', color="primary", outline=True, size="sm", disabled=True,
+                            n_clicks=0,
+                        ),
+                    ], className="d-flex justify-content-end align-items-center gap-3 mb-2"),
+                    html.Div(id='reports-pdf-feedback'),
+                    dcc.Download(id='reports-pdf-download'),
                     html.Div(id='reports-identity-display')
                 ])
             ], className="mb-2")
@@ -59,7 +78,7 @@ def create_reports_tab() -> dbc.Container:
         # DECISION SUMMARY (includes anomaly type)
         # ========================================
         dbc.Card([
-            dbc.CardHeader("🎯 Resumen de Decisión", className="fw-bold bg-primary text-white"),
+            dbc.CardHeader(t("tab_reports.resumen_de_decision"), className="fw-bold"),
             dbc.CardBody(
                 html.Div(id='reports-decision-summary')
             )
@@ -69,7 +88,7 @@ def create_reports_tab() -> dbc.Container:
         # AI RECOMMENDATION
         # ========================================
         dbc.Card([
-            dbc.CardHeader("🤖 Análisis y Recomendación de IA", className="fw-bold bg-info text-white"),
+            dbc.CardHeader(t("tab_reports.analisis_y_recomendacion_de_ia"), className="fw-bold"),
             dbc.CardBody(
                 html.Div(id='reports-ai-diagnosis')
             )
@@ -85,21 +104,22 @@ def create_reports_tab() -> dbc.Container:
         # TIME SERIES ANALYSIS (DatePickerRange, upper limit only)
         # ========================================
         dbc.Card([
-            dbc.CardHeader("📈 Análisis de Series Temporales", className="fw-bold"),
+            dbc.CardHeader(t("tab_reports.analisis_de_series_temporales"), className="fw-bold"),
             dbc.CardBody([
                 html.P(
-                    "Evolución de variables de análisis de aceite, o valores del último ensayo. "
-                    "El rango por defecto cubre los últimos 9 meses desde el reporte más reciente.",
+                    t("tab_reports.evolucion_de_variables_de_analisis_de"),
                     className="text-muted mb-3"
                 ),
                 dcc.Tabs(
                     id='reports-oil-view-selector',
                     value='tendencia',
                     children=[
-                        dcc.Tab(label='  Tendencia', value='tendencia',
-                                className='custom-tab', selected_className='custom-tab--selected'),
-                        dcc.Tab(label='  Último Ensayo', value='ultimo_ensayo',
-                                className='custom-tab', selected_className='custom-tab--selected'),
+                        dcc.Tab(label=t("tab_reports.tendencia"), value='tendencia',
+                                className='custom-tab pred-tab oil-tab',
+                                selected_className='custom-tab--selected pred-tab--selected'),
+                        dcc.Tab(label=t("tab_reports.ultimo_ensayo"), value='ultimo_ensayo',
+                                className='custom-tab pred-tab oil-tab',
+                                selected_className='custom-tab--selected pred-tab--selected'),
                     ],
                     className='mb-3'
                 ),
@@ -108,12 +128,15 @@ def create_reports_tab() -> dbc.Container:
                     html.Div([
                         dbc.Row([
                             dbc.Col([
-                                html.Label("Rango de fechas", className="fw-bold small mb-1 d-block"),
+                                html.Label(t("tab_reports.rango_de_fechas"), htmlFor='reports-date-range-picker', className="fw-bold small mb-1 d-block"),
+                                # start/end/max are set by reports_callbacks.reset_time_series_range:
+                                # the last 6 months or 3 samples (whichever holds more) up to the selected
+                                # sample, never past its date.
                                 dcc.DatePickerRange(
                                     id='reports-date-range-picker',
-                                    display_format='YYYY-MM-DD',
-                                    start_date_placeholder_text='Fecha inicio',
-                                    end_date_placeholder_text='Fecha fin',
+                                    display_format=t("tab_lab_compliance.yyyy_mm_dd"),
+                                    start_date_placeholder_text=t("tab_lab_compliance.fecha_inicio"),
+                                    end_date_placeholder_text=t("tab_lab_compliance.fecha_fin"),
                                 )
                             ], width="auto"),
                         ], align="center", className="g-3"),
@@ -146,7 +169,7 @@ def create_reports_tab() -> dbc.Container:
         # DELTA SUMMARY (Analysis vs Previous Report)
         # ========================================
         dbc.Card([
-            dbc.CardHeader("🔄 Análisis de Cambios vs Reporte Anterior", className="fw-bold"),
+            dbc.CardHeader(t("tab_reports.analisis_de_cambios_vs_reporte_anterior"), className="fw-bold"),
             dbc.CardBody(
                 html.Div(id='reports-delta-summary')
             )
@@ -156,10 +179,10 @@ def create_reports_tab() -> dbc.Container:
         # COMMENT HISTORY (traceability by unit/component)
         # ========================================
         dbc.Card([
-            dbc.CardHeader("💬 Historial de Comentarios", className="fw-bold"),
+            dbc.CardHeader(t("tab_reports.historial_de_comentarios"), className="fw-bold"),
             dbc.CardBody([
                 html.P(
-                    "Historial de comentarios/recomendaciones para la unidad y componente seleccionados.",
+                    t("tab_reports.historial_de_comentarios_recomendaciones_p"),
                     className="text-muted mb-3"
                 ),
                 html.Div(id='reports-comment-history-container')
@@ -170,35 +193,35 @@ def create_reports_tab() -> dbc.Container:
         # ADVANCED ANALYTICS (new section)
         # ========================================
         dbc.Card([
-            dbc.CardHeader("🔬 Analítica Avanzada", className="fw-bold"),
+            dbc.CardHeader(t("tab_reports.analitica_avanzada"), className="fw-bold"),
             dbc.CardBody([
                 html.P(
-                    "Genere un gráfico de tendencia personalizado seleccionando las variables que desea analizar.",
+                    t("tab_reports.genere_un_grafico_de_tendencia_personaliza"),
                     className="text-muted mb-3"
                 ),
                 dbc.Row([
                     dbc.Col([
-                        html.Label("Variables:", className="fw-bold small"),
+                        html.Label(t("tab_reports.variables"), htmlFor='advanced-analytics-variables', className="fw-bold small"),
                         dcc.Dropdown(
                             id='advanced-analytics-variables',
-                            placeholder='Seleccionar variables...',
+                            placeholder=t("tab_reports.seleccionar_variables"),
                             multi=True,
                             className="mb-2"
                         )
                     ], md=6),
                     dbc.Col([
-                        html.Label("Opciones:", className="fw-bold small"),
+                        html.Div(t("tab_reports.opciones"), className="fw-bold small"),
                         dbc.Checklist(
                             id='advanced-analytics-show-limits',
-                            options=[{'label': ' Mostrar límite condenatorio', 'value': 'show'}],
+                            options=[{'label': t("tab_reports.mostrar_limite_condenatorio"), 'value': 'show'}],
                             value=['show'],
                             inline=True,
                             className="mt-1"
                         )
                     ], md=4),
                     dbc.Col([
-                        html.Label("\u00a0", className="small"),
-                        dbc.Button("Generar", id='advanced-analytics-generate',
+                        html.Div(className="small", style={'height': '1.5em'}),
+                        dbc.Button(t("tab_reports.generar"), id='advanced-analytics-generate',
                                    color="primary", size="sm", className="w-100")
                     ], md=2),
                 ]),

@@ -27,14 +27,33 @@ itsdangerous>=2.2.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 openai-agents>=0.3.3,<0.4.0
+# Offline translation script (scripts/translate_text_fields.py) calls the OpenAI client directly.
+openai>=1.99.0
 
 # Shared conversation sessions across workers/replicas.
 # Only needed when CAMPBELL_AI_SESSION_BACKEND=redis; the default in-memory backend
 # imports nothing. Kept declared so a horizontally scaled deployment installs it.
 redis>=5.0.0
 
+# Mailing service (src/mailing): HTTP call to the email Lambda; tzdata backs zoneinfo
+# ("America/Santiago") on systems without an OS timezone database (Windows, slim images).
+requests>=2.31.0
+tzdata>=2024.1
+
 # Utilities
 tqdm>=4.66.0
+
+# Informe preliminar de falla (src/informe_falla): HTML -> PDF y validacion de la respuesta de la IA.
+# WeasyPrint necesita Pango del sistema (ver Dockerfile.app, que es la imagen que genera el PDF).
+# Fijada: WeasyPrint saca versiones mayores seguido y cambia su API (la 68 cambio el url_fetcher,
+# ver src/informe_falla/pdf.py). Subirla a mano y probar el PDF en la imagen Docker.
+weasyprint==70.0
+jsonschema>=4.0
+
+# PDF del reporte de aceite (dashboard/components/oil_report_pdf.py): Monitoreo > Aceite > Detalle de
+# reporte > "Descargar reporte en PDF". Python puro, sin librerias de sistema: corre igual en Windows
+# y en la imagen Docker (WeasyPrint, arriba, necesita Pango y no se puede probar en un equipo Windows).
+reportlab>=4.2
 
 # S3 Interaction (pinned to avoid pip backtracking; must support S3 conditional
 # writes (IfMatch/IfNoneMatch on PutObject, used by config/client_services.py) -

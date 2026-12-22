@@ -123,6 +123,13 @@ USERS: Dict[str, Dict[str, any]] = {
         "name": "Data Team",
         "clients": ALL,
         "role": "admin"
+    },
+    # J. Bugueno - Coddi Administrator (Evaluación IA is admin-only)
+    "j.bugueno": {
+        "password": hash_password("stng.2026"),  # Change in production!
+        "name": "J. Bugueno",
+        "clients": ALL,
+        "role": "admin"
     }
     
 }

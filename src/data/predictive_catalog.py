@@ -227,6 +227,18 @@ FAILURE_MODE_CONFIG = {
                 ],
                 "description": "Desgaste de anillos y liner con fuga de gases de combustión al cárter"
             },
+            # Modo puntuado (v2.8) cuya evidencia NO es aceite/telemetría estándar:
+            # se muestra la curva de desgaste acumulado de oil_meter_history
+            # (columnas {Metal}_acum_total por ciclo_motor). Sin variables
+            # asociadas a propósito: no hay mapeo modo -> variable que inventar.
+            "accumulated_wear_risk": {
+                # Mismo nombre en todos los repos (decision D2): mide un RITMO de
+                # desgaste frente a la flota, no el desgaste de toda la vida.
+                "label": "Desgaste Acelerado",
+                "oil_variables": [],
+                "telemetry_variables": [],
+                "description": "Exceso de metales de desgaste frente a la flota en las últimas 2.000 horas de operación"
+            },
         },
         },  # end "components"
     },
@@ -512,6 +524,12 @@ FAILURE_MODE_METHODOLOGY = {
                 "Se evalúa Sodio y Potasio en aceite junto con la temperatura y "
                 "presión del refrigerante. Su presencia indica ingreso de "
                 "refrigerante al circuito de aceite."
+            ),
+            "accumulated_wear_risk": (
+                "Se compara el desgaste metálico acumulado en las últimas 2.000 horas "
+                "(Hierro, Cobre, Plomo, Cromo, Aluminio y Estaño) con el de la flota en "
+                "el mismo periodo: un valor alto indica que el motor se está desgastando "
+                "más rápido que el resto, no cuánto se ha desgastado en toda su vida."
             ),
         },
     },

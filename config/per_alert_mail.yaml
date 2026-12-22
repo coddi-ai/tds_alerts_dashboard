@@ -1,0 +1,25 @@
+# Per-alert mail engine (mailing Spec 4): one mail per alert at most 24 hours old.
+#
+# SHADOW MODE ONLY. The engine records "would send" in its ledger and in the log and never hands anything to the mail
+# transport; "live" is Spec 5 and is refused here. It runs only in production (DEPLOY_STATUS), and only for a client
+# whose entry says `enabled: true`. Read by src/mailing/per_alert_config.py (the stand-in for Spec 2's config store,
+# key per_alert/<client>).
+#
+# Fixed, and not settable here (an entry that tries is refused and its client is not run):
+#   1. max_age               24 hours from the alert's creation time (first_seen_at, or the producer's created_at)
+#   2. not_already_mailed    the ledger
+#   3. unit_visible_for_mail config/unit_filter.yaml
+#
+# `criteria` lists ADDED criteria, applied after those three, in order. Available type: severity_in, e.g.
+#   criteria:
+#     - type: severity_in
+#       values: [high]
+# The seed has none: every alert within 24 hours is eligible.
+
+per_alert:
+  emin:
+    enabled: false                 # per-client switch: off by default
+    mode: shadow
+    recipients: null               # null = today's audience of the alert mails (recipients.scheduled_emails)
+    reissue_guard_max_new_ids: 20  # more new ids than this from one partitioner run: held, nothing sent that check
+    criteria: []

@@ -43,7 +43,13 @@ from src.campbell_ai.temporal import current_temporal_context
 from src.campbell_ai.tool_errors import tool_failure
 from src.campbell_ai.grounding import GroundingReport, audit_response
 from src.campbell_ai.visualization import DashboardVisualizationService
+from src.data import unit_filter
 from src.charts.signals import describe_signals as describe_signal_catalog
+from src.utils.openai_key import (
+    ENV_KEY,
+    openai_key_configured,
+    resolve_openai_api_key,
+)
 
 
 logger = logging.getLogger("campbell_ai.runtime")
@@ -61,8 +67,14 @@ def _with_oil_glossary(instructions: str) -> str:
     return instructions.rstrip() + "\n\n" + load_prompt("oil_entity_levels.md")
 
 
-def _offloading(function_tool):
+def _offloading(function_tool, viewer_is_admin: bool | None = None):
     """Wrap the SDK's tool decorator so synchronous tool bodies leave the event loop.
+
+    ``viewer_is_admin`` says who the tools of this bundle answer to, for the temporary unit filter
+    (`src/data/unit_filter.py`): ``False`` runs every tool body inside the filtered view of the user's client,
+    ``True`` inside the whole fleet. It is declared HERE, around the one place every tool body runs, and in the
+    worker thread that runs it, so no tool can forget it and no context has to travel with the event loop.
+    ``None`` (the default) declares nothing.
 
     The Agents SDK calls a non-async tool body inline (``agents/tool.py``: if the
     function is not a coroutine function it is simply invoked). Every data tool here is
@@ -82,9 +94,17 @@ def _offloading(function_tool):
         if inspect.iscoroutinefunction(func):
             return function_tool(func)
 
+        if viewer_is_admin is None:
+            call = func
+        else:
+            @functools.wraps(func)
+            def call(*args, **kwargs):
+                with unit_filter.viewing_as(admin=viewer_is_admin):
+                    return func(*args, **kwargs)
+
         @functools.wraps(func)
         async def offloaded(*args, **kwargs):
-            return await asyncio.to_thread(func, *args, **kwargs)
+            return await asyncio.to_thread(call, *args, **kwargs)
 
         return function_tool(offloaded)
 
@@ -334,6 +354,19 @@ class CampbellAgentRuntime:
         )
 
     @staticmethod
+    def _ensure_openai_api_key() -> None:
+        """Verify an OpenAI key is configured and export it for the agents SDK.
+
+        The SDK reads ``OPENAI_API_KEY`` from the environment, so the resolved value is
+        exported there.
+        """
+        if not openai_key_configured():
+            raise CampbellConfigurationError(
+                "OPENAI_API_KEY no esta configurada en el servicio Campbell AI"
+            )
+        os.environ[ENV_KEY] = resolve_openai_api_key() or ""
+
+    @staticmethod
     def _load_sdk():
         try:
             from agents import Agent, ModelSettings, Runner, function_tool
@@ -349,7 +382,9 @@ class CampbellAgentRuntime:
         Agent, ModelSettings, Runner, function_tool = self._load_sdk()
         # Every `@function_tool` below is registered through the offloading wrapper, so
         # a blocking tool body never runs on the event loop. See `_offloading`.
-        function_tool = _offloading(function_tool)
+        # The role comes from the server-side user registry (`identity.resolve_dashboard_principal`), never
+        # from the request: an admin sees the whole fleet, anyone else the client's filtered view.
+        function_tool = _offloading(function_tool, viewer_is_admin=principal.role == "admin")
         client = principal.company_id
         repository = self.repository
         generated_visualizations: list[VisualizationArtifact] = []
@@ -658,6 +693,31 @@ class CampbellAgentRuntime:
             )
 
         @function_tool
+        def query_maintenance_kpis(
+            period: str = "",
+            months: int = 1,
+            unit_id: str = "",
+            top_n: int = 10,
+        ) -> str:
+            """Maintenance KPIs: calendar availability, downtime hours, MTBF, MTTR and failures.
+
+            The same numbers as the KPI cards of Monitoreo > Mantenciones. `period` is a
+            month (AAAA-MM) and defaults to the latest complete month with data; `months`
+            widens the window backwards from it (up to 24). Also returns the previous months
+            as a baseline, a 12-month trend and, without `unit_id`, the units with the most
+            downtime. A value that cannot be computed comes back as null, never as zero.
+            """
+            return safe_data_call(
+                "query_maintenance_kpis",
+                repository.query_maintenance_kpis,
+                client,
+                period=period,
+                months=months,
+                unit_id=unit_id,
+                top_n=top_n,
+            )
+
+        @function_tool
         def query_predictive_risk(
             domain: str = "motor", unit_id: str = "", limit: int = 15
         ) -> str:
@@ -761,6 +821,7 @@ class CampbellAgentRuntime:
             query_alert_signals,
             query_maintenance,
             query_maintenance_summary,
+            query_maintenance_kpis,
             query_oil_status,
             query_oil_components,
             describe_oil_limits,
@@ -795,8 +856,12 @@ class CampbellAgentRuntime:
             start_date: str = "",
             end_date: str = "",
             top_n: int = 0,
+            period: str = "",
         ) -> str:
-            """Render a named dashboard chart, reproducing the dashboard's own visual."""
+            """Render a named dashboard chart, reproducing the dashboard's own visual.
+
+            `period` (AAAA-MM) selects the month of the maintenance charts.
+            """
             parameters = {
                 key: value
                 for key, value in (
@@ -807,6 +872,7 @@ class CampbellAgentRuntime:
                     ("start_date", start_date),
                     ("end_date", end_date),
                     ("top_n", top_n),
+                    ("period", period),
                 )
                 if value
             }
@@ -1003,10 +1069,7 @@ class CampbellAgentRuntime:
                 principal, session_id, message, response
             )
             return response, "blocked", message_id, [], GroundingReport()
-        if not os.getenv("OPENAI_API_KEY"):
-            raise CampbellConfigurationError(
-                "OPENAI_API_KEY no esta configurada en el servicio Campbell AI"
-            )
+        self._ensure_openai_api_key()
 
         key = self._session_key(principal, session_id)
         await self.initialize(principal, session_id)
@@ -1231,10 +1294,7 @@ class CampbellAgentRuntime:
                 response, "blocked", message_id, [], GroundingReport()
             )
             return
-        if not os.getenv("OPENAI_API_KEY"):
-            raise CampbellConfigurationError(
-                "OPENAI_API_KEY no esta configurada en el servicio Campbell AI"
-            )
+        self._ensure_openai_api_key()
 
         key = self._session_key(principal, session_id)
         await self.initialize(principal, session_id)

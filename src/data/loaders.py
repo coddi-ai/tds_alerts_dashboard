@@ -8,9 +8,11 @@ Load data from different layers:
 """
 
 import pandas as pd
+import contextvars
 import json
 import os
 import warnings
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -18,12 +20,18 @@ from typing import Dict, List, Optional
 from src.utils.logger import get_logger
 from src.utils.file_utils import list_excel_files, safe_read_excel, safe_read_parquet
 from src.utils.date_utils import to_utc_naive
-from src.data.alert_scope import scope_alerts
-from src.data.fast_io import (
-    read_csv as fast_read_csv,
-    read_csv_filtered as fast_read_csv_filtered,
-    read_parquet as fast_read_parquet,
+from src.data.emin_alert_evidence import (
+    enrich_emin_alert_evidence,
+    maintenance_files_for_alert,
+    prepare_emin_alert_sources,
+    resolve_emin_maintenance_evidence,
 )
+from src.data import alert_partitions as alert_store
+from src.data import telemetry_partitions as telemetry_store
+from src.data import unit_filter
+from src.data.alert_scope import scope_alerts
+from src.data.maintenance_fleet import rebuild_fleet_daily
+from src.data.fast_io import read_csv as fast_read_csv
 
 logger = get_logger(__name__)
 
@@ -134,7 +142,13 @@ def load_emin_data(file_path: str | Path) -> pd.DataFrame:
     return df
 
 
-def load_component_hours(file_path: str | Path) -> pd.DataFrame:
+def _client_of_golden_file(file_path: Path) -> str:
+    """``data/oil/golden/{client}/file`` -> ``client``: the client a golden file belongs to, for the
+    loaders that are handed a path instead of a client."""
+    return file_path.parent.name
+
+
+def load_component_hours(file_path: str | Path, client: Optional[str] = None) -> pd.DataFrame:
     """
     Load cleaned component hours (horómetro) from Parquet file.
     
@@ -143,6 +157,8 @@ def load_component_hours(file_path: str | Path) -> pd.DataFrame:
     
     Args:
         file_path: Path to cleaned_component_hours.parquet
+        client: Client the file belongs to, for the unit filter (`src/data/unit_filter.py`); by default
+            the folder the file is in (``golden/{client}/``)
     
     Returns:
         DataFrame with columns: client, unitId, componentName, sampleDate,
@@ -165,11 +181,12 @@ def load_component_hours(file_path: str | Path) -> pd.DataFrame:
     if 'sampleDate' in df.columns:
         df['sampleDate'] = pd.to_datetime(df['sampleDate'])
     
+    df = unit_filter.restrict_frame(df, client or _client_of_golden_file(file_path), 'unitId')
     logger.info(f"Loaded {len(df)} component hours records ({df['unitId'].nunique()} units, {df['componentName'].nunique()} components)")
     return df
 
 
-def get_latest_component_hours(file_path: str | Path) -> pd.DataFrame:
+def get_latest_component_hours(file_path: str | Path, client: Optional[str] = None) -> pd.DataFrame:
     """
     Get the most recent component hours for each unit+component combination.
     
@@ -179,7 +196,7 @@ def get_latest_component_hours(file_path: str | Path) -> pd.DataFrame:
     Returns:
         DataFrame with the latest horómetro reading per unit+component
     """
-    df = load_component_hours(file_path)
+    df = load_component_hours(file_path, client)
     
     if df.empty:
         return pd.DataFrame()
@@ -484,72 +501,326 @@ def load_silver_data(file_path: str | Path) -> pd.DataFrame:
 # ALERTS DASHBOARD LOADERS (CDA ONLY)
 # ========================================
 
-@lru_cache(maxsize=8)
-def _load_alerts_data_cached(client: str, path: str, mtime_ns: int, size: int) -> pd.DataFrame:
+def _normalize_alerts_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """The one post-read normalization of consolidated alerts, shared by every alert reader
+    (the full-CSV loader and the partitioned loaders) so both produce the same frame.
+
+    Adds the derived columns (has_telemetry, has_tribology, Month).
     """
-    Load consolidated alerts data for a specific client.
-    
-    Args:
-        client: Client identifier (e.g., 'cda', 'emin')
-    
-    Returns:
-        DataFrame with alerts data including derived columns (has_telemetry, has_tribology, Month)
-    """
-    file_path = Path(path)
-    logger.info(f"Loading alerts data from {file_path}")
-    
-    if not file_path.exists():
-        logger.warning(f"Alerts file not found: {file_path}")
-        return pd.DataFrame()
-    
+    # Normalize event timestamps to timezone-naive UTC (W34-06: the single
+    # normalization point — every comparison, window and filter downstream
+    # stays in this UTC-naive form; conversion to local time happens only
+    # at display time, via to_local_naive()/format_local()). Capstone
+    # emits ISO timestamps with offsets while the Dash date picker emits
+    # naive calendar dates; one representation avoids aware/naive
+    # comparisons.
+    df['Timestamp'] = to_utc_naive(df['Timestamp'])
+
+    # Fill sistema, subsistema and componente missing values
+    df['sistema'] = df['sistema'].fillna('Desconocido')
+    df['subsistema'] = df['subsistema'].fillna('Desconocido')
+    df['componente'] = df['componente'].fillna('Desconocido')
+    if 'TribologyID' in df.columns:
+        df['TribologyID'] = (
+            df['TribologyID']
+            .fillna('')
+            .astype(str)
+            .str.replace(r'\.0$', '', regex=True)
+        )
+
+    # Derive additional columns
+    df['has_telemetry'] = df['Trigger_type'].isin(['Telemetria', 'Mixto'])
+    df['has_tribology'] = df['Trigger_type'].isin(['Tribologia', 'Mixto'])
+    df['Month'] = df['Timestamp'].dt.to_period('M')
+    return df
+
+
+def _enrich_emin_alerts(df: pd.DataFrame) -> pd.DataFrame:
+    """EMIN's published-source flags and weekly maintenance evidence for the given alerts."""
+    df = prepare_emin_alert_sources(df)
+    weeks = {
+        week for timestamp in df['Timestamp'].unique()
+        for week in maintenance_files_for_alert(pd.Timestamp(timestamp))
+    }
+    # Evidence is resolved outside the alerts cache so updated or deleted
+    # weekly files change the displayed context without a restart.
+    weekly_data = {
+        week: load_maintenance_week('emin', week)
+        for week in sorted(weeks)
+    }
+    return enrich_emin_alert_evidence(df, weekly_data)
+
+
+# ----------------------------------------
+# Partitioned alerts: the only way the dashboard (every section) and the e-mail read alerts
+#
+# data/alerts/golden/{client}/{week}/file.parquet, written by
+# scripts/partition_alerts.py. Nothing in this module touches consolidated_alerts.csv. Layout and
+# the read mechanics live in src/data/alert_partitions.py; this module only turns the rows it
+# returns into the normalized alerts frame.
+# ----------------------------------------
+
+# Set by `v1_alerts_only()`: the readers below ignore the V2 switch and read today's (V1) partitions. A context
+# variable, so it holds for the code inside the `with` block only, in that thread, and never leaks to a page.
+_FORCE_V1_ALERTS = contextvars.ContextVar("force_v1_alerts", default=False)
+
+
+@contextmanager
+def v1_alerts_only():
+    """Inside this block every alert reader of this module reads the V1 partitions, whatever ``config/alerts_v2.yaml``
+    says. The alert e-mails use it (``src/mailing/alerts_v1.py``): until the decision D-14 is taken they keep the
+    V1 data they were validated on (mailing Spec 1, change 4)."""
+    token = _FORCE_V1_ALERTS.set(True)
     try:
-        df = scope_alerts(fast_read_csv(file_path), client)
-        
-        # Normalize event timestamps to timezone-naive UTC (W34-06: the single
-        # normalization point — every comparison, window and filter downstream
-        # stays in this UTC-naive form; conversion to local time happens only
-        # at display time, via to_local_naive()/format_local()). Capstone
-        # emits ISO timestamps with offsets while the Dash date picker emits
-        # naive calendar dates; one representation avoids aware/naive
-        # comparisons.
-        df['Timestamp'] = to_utc_naive(df['Timestamp'])
-        
-        # Fill sistema, subsistema and componente missing values
-        df['sistema'] = df['sistema'].fillna('Desconocido')
-        df['subsistema'] = df['subsistema'].fillna('Desconocido')
-        df['componente'] = df['componente'].fillna('Desconocido')
-        if 'TribologyID' in df.columns:
-            df['TribologyID'] = (
-                df['TribologyID']
-                .fillna('')
-                .astype(str)
-                .str.replace(r'\.0$', '', regex=True)
-            )
-        
-        # Derive additional columns
-        df['has_telemetry'] = df['Trigger_type'].isin(['Telemetria', 'Mixto'])
-        df['has_tribology'] = df['Trigger_type'].isin(['Tribologia', 'Mixto'])
-        df['Month'] = df['Timestamp'].dt.to_period('M')
-        
-        logger.info(f"Loaded {len(df)} alerts for client {client}")
-        return df
-    
-    except Exception as e:
-        logger.error(f"Error loading alerts data: {e}")
+        yield
+    finally:
+        _FORCE_V1_ALERTS.reset(token)
+
+
+def alerts_v2_switch_on(client: str) -> bool:
+    """Would ``client`` read the V2 alerts outside a `v1_alerts_only()` block? (For the warning the e-mails log.)"""
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    return alerts_v2_config.active(client)
+
+
+def _alerts_v2_active(client: str) -> bool:
+    """Does ``client`` read the V2 alerts? One question, answered by ``config/alerts_v2.yaml`` (the page
+    is released and the client has an alert set). While it is not released every reader below keeps
+    reading today's partitions, byte for byte. Inside `v1_alerts_only()` the answer is always no."""
+    if _FORCE_V1_ALERTS.get():
+        return False
+    from src.data.alerts_v2 import config as alerts_v2_config
+
+    return alerts_v2_config.active(client)
+
+
+def _alerts_v2():
+    from src.data.alerts_v2 import readers
+
+    return readers
+
+
+def _alert_client_dir(client: str) -> Path:
+    return alert_store.client_dir(client, os.getenv("DASHBOARD_DATA_ROOT", "data"))
+
+
+def _utc_bounds(start_date, end_date):
+    """``(lower, upper_exclusive)`` UTC-naive bounds of a Desde/Hasta pair (Chile calendar
+    days), ``None`` for an open or unusable side.
+
+    This is the arithmetic the exact row filters apply (`filter_prepared_rows`,
+    `_filter_alerts`), used here only to pick which weeks to open; the row filters then trim to
+    the exact range.
+    """
+    def bound(value):
+        if not value:
+            return None
+        try:
+            converted = to_utc_naive(pd.Timestamp(value), source_tz="America/Santiago")
+        except (ValueError, TypeError):
+            return None
+        return None if pd.isna(converted) else converted
+
+    lower, upper = bound(start_date), bound(end_date)
+    return lower, (upper + pd.Timedelta(days=1) if upper is not None else None)
+
+
+@unit_filter.scoped("UnitId")
+def load_alerts_for_scope(client: str, *, units=None, start_date=None, end_date=None) -> pd.DataFrame:
+    """Alerts of the ``{week}/file.parquet`` partitions a Desde/Hasta range touches.
+
+    The normalized alerts frame (timestamps, derived columns, EMIN evidence),
+    restricted to the weeks that overlap ``[start_date, end_date]`` and, when ``units`` is given,
+    to those units. A partition holds every unit of its week, so the unit selection is a row
+    filter on what was read. The weeks are whole: callers trim to the exact range with their
+    usual row filters. A week without a partition is simply absent.
+    """
+    if _alerts_v2_active(client):
+        return _alerts_v2().alerts_for_scope(client, units=units, start_date=start_date, end_date=end_date)
+    directory = _alert_client_dir(client)
+    lower, upper = _utc_bounds(start_date, end_date)
+    weeks = alert_store.select_weeks(directory, lower, upper)
+    logger.info("Reading alert partitions for %s: %d week(s)", client, len(weeks))
+    df = scope_alerts(alert_store.read_scope(directory, weeks), client)
+    if df.empty:
         return pd.DataFrame()
+    if units:
+        df = df[df['UnitId'].isin(list(units))].reset_index(drop=True)
+        if df.empty:
+            return pd.DataFrame()
+    df = _normalize_alerts_frame(df)
+    if (client or '').lower() == 'emin':
+        df = _enrich_emin_alerts(df)
+    return df
 
 
-def load_alerts_data(client: str) -> pd.DataFrame:
-    """Return alerts data cached by the current source generation."""
-    file_path = _data_path("alerts", "golden", (client or '').lower(), "consolidated_alerts.csv")
-    if not file_path.exists():
+@unit_filter.scoped("UnitId")
+def load_alerts_since(client: str, since_utc) -> pd.DataFrame:
+    """Alerts of the weeks that overlap ``[since_utc, +inf)``, for a trailing-window consumer.
+
+    ``since_utc`` is compared with the UTC-naive ``Timestamp`` column exactly as the consumer's
+    own ``Timestamp >= cutoff`` filter does, so every row that filter keeps is in the result. The
+    weeks are whole: the caller still applies its exact cutoff to the rows. Rows with an
+    unparseable timestamp (the ``undated`` partition) are never part of a dated window.
+
+    Same frame as `load_alerts_for_scope` (normalized, EMIN evidence). When the client has
+    partitions but none overlaps the window, the result is an *empty frame with the alert
+    columns*, not a bare ``DataFrame()``: "the window is empty" must stay distinguishable from
+    "the client has no alerts" (`client_has_alert_partitions`) and the caller's column
+    accesses must keep working. A client with no partitions at all gets ``DataFrame()``.
+    """
+    if _alerts_v2_active(client):
+        return _alerts_v2().alerts_since(client, since_utc)
+    directory = _alert_client_dir(client)
+    weeks = alert_store.select_weeks(directory, lower_utc=pd.Timestamp(since_utc))
+    logger.info("Reading alert partitions for %s since %s: %d week(s)", client, since_utc, len(weeks))
+    df = scope_alerts(alert_store.read_scope(directory, weeks), client)
+    if df.empty:
+        every_week = alert_store.list_weeks(directory)
+        if not every_week:
+            return pd.DataFrame()
+        # One partition is enough to learn the columns; keep none of its rows.
+        dated = [week for week in every_week if week != alert_store.UNDATED_WEEK]
+        schema = alert_store.read_scope(directory, (dated or every_week)[-1:])
+        return _normalize_alerts_frame(schema.iloc[0:0].copy())
+    df = _normalize_alerts_frame(df)
+    if (client or '').lower() == 'emin':
+        df = _enrich_emin_alerts(df)
+    return df
+
+
+def latest_alert_timestamp(client: str):
+    """The newest alert ``Timestamp`` of the whole history (UTC-naive), without reading it.
+
+    Weeks are cut on that same timestamp, so the newest dated week holds the maximum: only
+    that file's ``Timestamp`` column is read. ``None`` when the client has no partitions,
+    ``NaT`` when it has some but no alert has a parseable timestamp (what ``Series.max()`` of
+    the full frame would have returned in each case).
+    """
+    if str(client).strip().lower() == 'emin' and not _alerts_v2_active(client):
+        directory = _alert_client_dir(client)
+        weeks = alert_store.list_weeks(directory)
+        if not weeks:
+            return None
+        for week in reversed([w for w in weeks if w != alert_store.UNDATED_WEEK]):
+            rows = scope_alerts(alert_store.read_scope(directory, [week], columns=['Timestamp', 'UnitId', 'tipo_alerta']), client)
+            rows = unit_filter.restrict_frame(rows, client, 'UnitId')
+            if not rows.empty:
+                return to_utc_naive(rows['Timestamp']).max()
+        return pd.NaT
+    if _alerts_v2_active(client):
+        restricted = None
+        if unit_filter.is_restricted(client):
+            visible = unit_filter.restrict_frame(_alerts_v2().all_alerts(client), client, "UnitId")
+            restricted = visible["UnitId"].unique().tolist()
+        return _alerts_v2().latest_timestamp(client, restricted_to=restricted)
+    directory = _alert_client_dir(client)
+    weeks = alert_store.list_weeks(directory)
+    if not weeks:
+        return None
+    dated = [week for week in weeks if week != alert_store.UNDATED_WEEK]
+    if not dated:
+        return pd.NaT
+    if unit_filter.is_restricted(client):
+        # A viewer who only sees some units: the newest alert OF THOSE units, so the freshness it
+        # reads does not come from a hidden one. Newest week first; usually the first has one.
+        for week in reversed(dated):
+            stamps = alert_store.read_scope(directory, [week], columns=['Timestamp', 'UnitId'])
+            stamps = unit_filter.restrict_frame(stamps, client, 'UnitId')
+            if not stamps.empty and 'Timestamp' in stamps.columns:
+                return to_utc_naive(stamps['Timestamp']).max()
+        return pd.NaT
+    stamps = alert_store.read_scope(directory, dated[-1:], columns=['Timestamp'])
+    if stamps.empty or 'Timestamp' not in stamps.columns:
+        return pd.NaT
+    return to_utc_naive(stamps['Timestamp']).max()
+
+
+def load_alert_units(client: str, *, dated_only: bool = False) -> list:
+    """Every distinct ``UnitId`` of the whole alert history, sorted, from the alert index.
+
+    ``dated_only`` leaves out units whose every alert has an unparseable timestamp (the
+    ``undated`` week): the units a time-based count can see at all.
+    """
+    if str(client).strip().lower() == 'emin' and not _alerts_v2_active(client):
+        index = load_alert_index(client)
+        if index.empty:
+            return []
+        if dated_only:
+            index = index[index['week'] != alert_store.UNDATED_WEEK]
+        return unit_filter.filter_units(sorted(index['UnitId'].dropna().unique()), client)
+    if _alerts_v2_active(client):
+        return unit_filter.filter_units(_alerts_v2().alert_units(client), client)
+    index = alert_store.read_alert_index(_alert_client_dir(client))
+    if index.empty or 'UnitId' not in index.columns:
+        return []
+    if dated_only:
+        index = index[index['week'] != alert_store.UNDATED_WEEK]
+    return unit_filter.filter_units(sorted(index['UnitId'].dropna().unique()), client)
+
+
+@unit_filter.scoped("UnitId")
+def load_alert_by_id(client: str, fusion_id) -> pd.DataFrame:
+    """The one alert with this FusionID (a 0- or 1-row frame of normalized alert rows),
+    read from its single week partition, wherever it falls in the history."""
+    if _alerts_v2_active(client):
+        return _alerts_v2().alert_by_id(client, fusion_id)
+    directory = _alert_client_dir(client)
+    week = alert_store.locate_alert(directory, fusion_id)
+    if week is None:
         return pd.DataFrame()
-    stat = file_path.stat()
-    return _load_alerts_data_cached(
-        (client or '').lower(), str(file_path), stat.st_mtime_ns, stat.st_size
-    ).copy(deep=True)
+    df = scope_alerts(alert_store.read_scope(directory, [week]), client)
+    if df.empty:
+        return pd.DataFrame()
+    df = df[df['FusionID'] == fusion_id].head(1)
+    if df.empty:
+        return pd.DataFrame()
+    df = _normalize_alerts_frame(df.reset_index(drop=True))
+    if (client or '').lower() == 'emin':
+        df = _enrich_emin_alerts(df)
+    return df
 
 
+@unit_filter.scoped("UnitId")
+def load_alert_index(client: str) -> pd.DataFrame:
+    """One light row per alert of the whole history (UnitId, sistema, Trigger_Var, ...), the
+    source of the filter options. ``sistema`` is filled like `_normalize_alerts_frame`."""
+    if _alerts_v2_active(client):
+        return _alerts_v2().alert_index(client)
+    index = alert_store.read_alert_index(_alert_client_dir(client))
+    if str(client).strip().lower() == 'emin' and not index.empty:
+        directory = _alert_client_dir(client)
+        rows = scope_alerts(alert_store.read_scope(directory, alert_store.list_weeks(directory)), client)
+        index = index[index['FusionID'].isin(rows['FusionID'])] if not rows.empty else index.iloc[0:0]
+    if not index.empty:
+        index['sistema'] = index['sistema'].fillna('Desconocido')
+    return index
+
+
+def alert_index_signature(client: str):
+    """Changes whenever the partitions are regenerated; None when none exist."""
+    if _alerts_v2_active(client):
+        return _alerts_v2().index_signature(client)
+    return alert_store.index_signature(_alert_client_dir(client))
+
+
+def client_has_alert_partitions(client: str) -> bool:
+    if _alerts_v2_active(client):
+        return _alerts_v2().has_alerts(client)
+    return alert_store.has_partitions(_alert_client_dir(client))
+
+
+def load_emin_maintenance_evidence(alert_row):
+    """Read the four complete ISO weeks preceding this EMIN alert."""
+    weekly_data = {
+        week: load_maintenance_week('emin', week)
+        for week in maintenance_files_for_alert(alert_row.get('Timestamp'))
+    }
+    return resolve_emin_maintenance_evidence(alert_row, weekly_data)
+
+
+@unit_filter.scoped("Unit")
 def load_telemetry_values(client: str) -> pd.DataFrame:
     """
     Load telemetry values in wide format (one column per sensor).
@@ -578,6 +849,7 @@ def load_telemetry_values(client: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+@unit_filter.scoped("Unit")
 def load_telemetry_states(client: str) -> pd.DataFrame:
     """
     Load telemetry states (operational state, payload state).
@@ -633,6 +905,7 @@ def load_telemetry_limits(client: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+@unit_filter.scoped(("Unit", "UnitId", "unit", "unit_id"))
 def load_telemetry_alerts_metadata(client: str) -> pd.DataFrame:
     """
     Load telemetry alerts metadata (includes Trigger field).
@@ -717,119 +990,55 @@ def load_feature_names(client: str) -> Dict[str, str]:
         return {}
 
 
-@lru_cache(maxsize=8)
-def _load_telemetry_alerts_detail_golden_cached(
-    client: str, path: str, mtime_ns: int, size: int
-) -> pd.DataFrame:
-    """
-    Load pre-processed telemetry alert details from golden layer.
-    This file contains all signals, limits, and GPS data for alerts in wide format.
-    
-    Args:
-        client: Client identifier (e.g., 'cda')
-    
-    Returns:
-        DataFrame with columns:
-        - AlertID, Unit, TimeStart, Trigger: Alert metadata
-        - GPSLat, GPSLon, GPSElevation: GPS data
-        - State: Operational state
-        - {Feature}_Value: Sensor values
-        - {Feature}_{Kind}_Limit: Limit values (Upper/Lower)
-    """
-    file_path = Path(path)
-    logger.info(f"Loading telemetry alerts detail from golden layer: {file_path}")
-    
-    if not file_path.exists():
-        logger.warning(f"Telemetry alerts detail file not found: {file_path}")
-        return pd.DataFrame()
-    
-    try:
-        df = fast_read_csv(file_path)
-        # W34-06: same UTC-naive normalization point as consolidated_alerts's
-        # Timestamp column, so the alert instant and its telemetry evidence
-        # window compare against the same clock.
-        df['TimeStart'] = to_utc_naive(df['TimeStart'])
-        logger.info(f"Loaded {len(df)} telemetry alert detail records from golden layer")
-        return df
-    
-    except Exception as e:
-        logger.error(f"Error loading telemetry alerts detail: {e}")
-        return pd.DataFrame()
-
-
-def load_telemetry_alerts_detail_golden(client: str, *, copy: bool = True) -> pd.DataFrame:
-    """Return cached golden alert evidence with optional zero-copy access.
-
-    The detail callback only filters and reads the frame.  It can opt out of a
-    75MB defensive copy while callers that may mutate data retain the safe
-    default.
-    """
-    file_path = _data_path(
-        "telemetry", "golden", (client or '').lower(), "alerts_detail_wide_with_gps.csv"
-    )
-    if not file_path.exists():
-        return pd.DataFrame()
-    stat = file_path.stat()
-    frame = _load_telemetry_alerts_detail_golden_cached(
-        (client or '').lower(), str(file_path), stat.st_mtime_ns, stat.st_size
-    )
-    return frame.copy(deep=True) if copy else frame
-
-
 @lru_cache(maxsize=128)
 def _load_telemetry_alert_detail_for_alert_cached(
     client: str,
-    path: str,
-    mtime_ns: int,
-    size: int,
+    signature: tuple[int, int],
     identifiers: tuple[str, ...],
     unit_id: str,
 ) -> pd.DataFrame:
-    """Cache one filtered alert generation for fast back/forward navigation."""
-    file_path = Path(path)
-    try:
-        frame = fast_read_csv_filtered(
-            file_path,
-            {"AlertID": identifiers, "Unit": (unit_id,)},
-        )
-        if "TimeStart" in frame.columns:
-            frame["TimeStart"] = to_utc_naive(frame["TimeStart"])
-        return frame
-    except Exception as exc:
-        logger.warning("Filtered telemetry detail read failed; using cached source: %s", exc)
-        frame = load_telemetry_alerts_detail_golden(client, copy=False)
-        if frame.empty:
-            return frame
-        alert_keys = frame["AlertID"].astype(str).str.strip()
-        unit_keys = frame["Unit"].astype(str).str.strip()
-        return frame.loc[alert_keys.isin(identifiers) & unit_keys.eq(unit_id)]
+    """Cache one alert's telemetry for fast back/forward navigation.
+
+    ``signature`` is the telemetry index's (mtime, size): it changes whenever any telemetry
+    partition is regenerated, so a new weekly run is never answered from the previous one.
+    """
+    frame = telemetry_store.read_alert(_alert_client_dir(client), identifiers, unit_id)
+    if "TimeStart" in frame.columns:
+        # W34-06: same UTC-naive normalization point as consolidated_alerts's Timestamp
+        # column, so the alert instant and its telemetry evidence window compare against the
+        # same clock.
+        frame["TimeStart"] = to_utc_naive(frame["TimeStart"])
+    return frame
 
 
+@unit_filter.scoped("Unit")
 def load_telemetry_alert_detail_for_alert(
     client: str,
     alert_ids: list[str] | tuple[str, ...],
     unit_id: str,
 ) -> pd.DataFrame:
-    """Read only one alert/unit from the wide telemetry evidence CSV.
+    """The telemetry evidence (signals, limits, GPS) of one alert of one unit.
 
-    Polars can push these predicates into the CSV scan.  With pandas the
-    function falls back to the cached full reader and applies the same filter,
-    preserving behavior on installations that have not installed Polars yet.
+    Reads only the week partition that holds the alert, found through the telemetry index
+    (``data/alerts/golden/{client}/{week}/telemetry.parquet``, written by
+    ``scripts/partition_alerts.py``); no other week is opened and the source CSV is never read.
+    The rows are the source's, in source order, with the columns ``AlertID``, ``Unit``,
+    ``TimeStart``, ``Trigger``, ``GPSLat``/``GPSLon``/``GPSElevation``, ``State``,
+    ``{signal}_Value`` and ``{signal}_{Upper|Lower}_Limit``.
+
+    Telemetry is as fresh as the last weekly partition run. An alert without telemetry, a
+    week not partitioned yet and a client with no telemetry all give an empty frame.
     """
 
     identifiers = tuple(str(value).strip() for value in alert_ids if str(value).strip())
     unit_id = str(unit_id or "").strip()
     if not identifiers or not unit_id:
         return pd.DataFrame()
-    file_path = _data_path(
-        "telemetry", "golden", (client or '').lower(), "alerts_detail_wide_with_gps.csv"
-    )
-    if not file_path.exists():
+    signature = telemetry_store.index_signature(_alert_client_dir(client))
+    if signature is None:
         return pd.DataFrame()
-    stat = file_path.stat()
     return _load_telemetry_alert_detail_for_alert_cached(
-        (client or '').lower(), str(file_path), stat.st_mtime_ns, stat.st_size,
-        identifiers, unit_id,
+        (client or '').lower(), signature, identifiers, unit_id,
     )
 
 
@@ -866,8 +1075,12 @@ def _load_oil_classified_cached(
         return pd.DataFrame()
 
 
-def load_oil_classified(client: str) -> pd.DataFrame:
-    """Return the current classified oil generation as a defensive copy."""
+def load_oil_classified_unscoped(client: str) -> pd.DataFrame:
+    """The classified oil generation for every unit, whoever is looking.
+
+    For values derived once and cached for every viewer (the Alerts V2 frame names the oil
+    compartment of its oil alerts); anything shown to a person goes through `load_oil_classified`.
+    """
     client_key = (client or '').lower()
     file_path = _data_path("oil", "golden", client_key, "classified.parquet")
     if not file_path.exists():
@@ -878,111 +1091,27 @@ def load_oil_classified(client: str) -> pd.DataFrame:
     ).copy(deep=True)
 
 
-@lru_cache(maxsize=8)
-def _load_analisis_inteligente_cached(
-    client: str,
-    path: str,
-    mtime_ns: int,
-    size: int,
-) -> pd.DataFrame:
-    """
-    Load AI-generated risk analysis/recommendation for Predictivo -> Evidencia
-    (one row per Unit per Fecha). Callers filter to a single Unit and take the
-    most recent Fecha.
-
-    Args:
-        client: Client identifier (e.g., 'cda')
-
-    Returns:
-        DataFrame with columns including Unit, Fecha, diagnostico,
-        causa_probable, acciones. Empty DataFrame if the file is missing.
-    """
-    file_path = Path(path)
-    logger.info(f"Loading analisis inteligente data from {file_path}")
-
-    if not file_path.exists():
-        logger.warning(f"Analisis inteligente file not found: {file_path}")
-        return pd.DataFrame()
-
-    try:
-        df = safe_read_parquet(file_path)
-        if "Fecha" in df.columns:
-            df["Fecha"] = pd.to_datetime(df["Fecha"])
-        logger.info(f"Loaded {len(df)} analisis inteligente rows")
-        return df
-
-    except Exception as e:
-        logger.error(f"Error loading analisis inteligente data: {e}")
-        return pd.DataFrame()
-
-
-def load_analisis_inteligente(client: str) -> pd.DataFrame:
-    """Return the current AI analysis generation as a defensive copy."""
-    client_key = (client or '').lower()
-    file_path = _data_path(
-        "predictive", "golden", client_key, "analisis_inteligente.parquet"
-    )
-    if not file_path.exists():
-        return pd.DataFrame()
-    stat = file_path.stat()
-    return _load_analisis_inteligente_cached(
-        client_key, str(file_path), stat.st_mtime_ns, stat.st_size
-    ).copy(deep=True)
-
-
-def _filter_analisis_inteligente_component(df: pd.DataFrame, component: str = None) -> pd.DataFrame:
-    """Narrow analisis_inteligente rows to `component` when the column supports it.
-
-    Falls back to the unfiltered frame if `componente` is absent or the filter
-    would drop every row, so callers on clients/files without this column
-    keep working exactly as before.
-    """
-    if not component or "componente" not in df.columns:
-        return df
-    filtered = df[df["componente"].astype(str).str.lower() == str(component).lower()]
-    return filtered if not filtered.empty else df
-
-
-def get_latest_analisis_inteligente(client: str, component: str = None) -> pd.DataFrame:
-    """One row per Unit: the most recent analisis_inteligente.parquet row.
-
-    Used by Predictivo -> Estado de Flota (REQ-PR-04) to read `estado` per
-    unit instead of computing status from ranking thresholds, mirroring how
-    Evidencia (REQ-PR-03) already reads this file.
-    """
-    df = load_analisis_inteligente(client)
-    if df.empty or "Unit" not in df.columns:
-        return df
-    df = _filter_analisis_inteligente_component(df, component)
-    if "Fecha" in df.columns:
-        df = df.sort_values("Fecha")
-    return df.groupby("Unit", as_index=False).last()
+@unit_filter.scoped("unitId")
+def load_oil_classified(client: str) -> pd.DataFrame:
+    """Return the current classified oil generation as a defensive copy."""
+    return load_oil_classified_unscoped(client)
 
 
 def get_model_run_date(client: str, component: str = None):
-    """Latest `Fecha` in analisis_inteligente.parquet — the model's last run date.
+    """Latest `Fecha` of the component's `unit_status_summary` - the model's last run date.
 
     Shared by Estado de Flota and Evidencia (REQ-PR-08) so both tabs always
-    show the same date. Falls back to the Data Contract v2 `unit_status_summary`
-    partition when the legacy flat file doesn't exist for this client/component
-    (e.g. capstone/motor, which was migrated fully to v2). Returns None if
-    unavailable from either source.
+    show the same date. Returns None if unavailable.
     """
-    df = load_analisis_inteligente(client)
-    if not df.empty and "Fecha" in df.columns:
-        df = _filter_analisis_inteligente_component(df, component)
-        if not df.empty:
-            return df["Fecha"].max()
-
-    if component:
-        from src.data import predictive_v2
-        try:
-            df_v2 = predictive_v2.load_unit_status_summary(client, component)
-        except Exception:
-            return None
-        if not df_v2.empty and "Fecha" in df_v2.columns:
-            return df_v2["Fecha"].max()
-
+    if not component:
+        return None
+    from src.data import predictive_v2
+    try:
+        df_v2 = predictive_v2.load_unit_status_summary(client, component)
+    except Exception:
+        return None
+    if not df_v2.empty and "Fecha" in df_v2.columns:
+        return df_v2["Fecha"].max()
     return None
 
 
@@ -1020,6 +1149,7 @@ def _load_machine_status_cached(
         return pd.DataFrame()
 
 
+@unit_filter.scoped("unit_id")
 def load_machine_status_for_client(client: str) -> pd.DataFrame:
     """Return the current machine status generation as a defensive copy."""
     client_key = (client or '').lower()
@@ -1033,266 +1163,9 @@ def load_machine_status_for_client(client: str) -> pd.DataFrame:
 
 
 # ========================================
-# TELEMETRY HEALTH DASHBOARD LOADERS
+# TELEMETRY LIMITS (Alertas: evidence of an alert). Monitoreo: Telemetría reads
+# src/data/telemetry_health.py.
 # ========================================
-
-def _filter_latest_week(df: pd.DataFrame) -> pd.DataFrame:
-    """Filter DataFrame to only the latest year/week partition."""
-    if df.empty:
-        return df
-    if 'year' in df.columns and 'week' in df.columns:
-        # Convert categorical to numeric if needed (from Hive partitioning)
-        year_col = df['year'].astype(int)
-        week_col = df['week'].astype(int)
-        latest_year = year_col.max()
-        latest_week = week_col[year_col == latest_year].max()
-        df = df[(year_col == latest_year) & (week_col == latest_week)]
-    return df
-
-
-def _latest_telemetry_partition(base: Path) -> Path:
-    """Select one materialized year/week partition before reading parquet.
-
-    The S3 export can contain an older flat parquet tree alongside the newer
-    Spark-style ``year=YYYY/week=WW`` output.  Reading both trees at once can
-    fail when schemas evolved (for example, a list column becoming a string),
-    so the dashboard must select the latest partition first.
-    """
-    if not base.is_dir():
-        return base
-    partitions = []
-    for year_dir in base.glob("year=*"):
-        if not year_dir.is_dir():
-            continue
-        try:
-            year = int(year_dir.name.split("=", 1)[1])
-        except (IndexError, ValueError):
-            continue
-        for week_dir in year_dir.glob("week=*"):
-            if not week_dir.is_dir():
-                continue
-            try:
-                week = int(week_dir.name.split("=", 1)[1])
-            except (IndexError, ValueError):
-                continue
-            partitions.append((year, week, week_dir))
-    if not partitions:
-        return base
-    return max(partitions, key=lambda item: (item[0], item[1]))[2]
-
-
-def _telemetry_partition_generation(path: Path) -> tuple[int, int]:
-    """Return a lightweight generation key for a telemetry partition."""
-
-    files = tuple(item for item in path.rglob("*") if item.is_file()) if path.is_dir() else (path,)
-    if not files:
-        try:
-            stat = path.stat()
-            return stat.st_mtime_ns, stat.st_size
-        except OSError:
-            return 0, 0
-    stats = tuple(item.stat() for item in files)
-    return max(stat.st_mtime_ns for stat in stats), sum(stat.st_size for stat in stats)
-
-
-def _keep_latest_execution(df: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
-    """Keep one row per entity when a partition contains repeated runs."""
-    if df.empty or not keys:
-        return df
-    timestamp_col = next(
-        (column for column in ("execution_timestamp", "evaluation_timestamp") if column in df.columns),
-        None,
-    )
-    available_keys = [key for key in keys if key in df.columns]
-    if not timestamp_col or not available_keys:
-        return df
-    result = df.copy()
-    result["__telemetry_execution_ts"] = pd.to_datetime(result[timestamp_col], errors="coerce")
-    if result["__telemetry_execution_ts"].notna().any():
-        result = result.sort_values("__telemetry_execution_ts")
-        result = result.drop_duplicates(subset=available_keys, keep="last")
-    return result.drop(columns=["__telemetry_execution_ts"], errors="ignore")
-
-
-def _load_latest_telemetry_output(
-    paths: list[Path],
-    label: str,
-    dedupe_keys: list[str] | None = None,
-    columns: list[str] | None = None,
-) -> pd.DataFrame:
-    """Read the newest partition from the first available output location."""
-    base = next((path for path in paths if path.exists()), None)
-    if base is None:
-        logger.warning("%s path not found: %s", label, paths[0])
-        return pd.DataFrame()
-    target = _latest_telemetry_partition(base)
-    try:
-        # Event output can contain millions of rows.  Read only the fields
-        # consumed by the report and chart layer when a projection is given.
-        read_columns = columns
-        if columns:
-            try:
-                import pyarrow.parquet as pq
-                schema_path = target
-                if schema_path.is_dir():
-                    schema_path = next(schema_path.rglob("*.parquet"), schema_path)
-                available = set(pq.ParquetFile(schema_path).schema.names)
-                read_columns = [column for column in columns if column in available]
-            except Exception:
-                # Let pandas perform the read if schema inspection is not
-                # available (legacy parquet engines may not expose it).
-                read_columns = columns
-        df = safe_read_parquet(target, columns=read_columns) if read_columns else safe_read_parquet(target)
-        df = _filter_latest_week(df)
-        df = _keep_latest_execution(df, dedupe_keys or [])
-        logger.info("Loaded %s %s records from %s", len(df), label, target)
-        return df
-    except Exception as e:
-        logger.error("Error loading %s: %s", label, e)
-        return pd.DataFrame()
-
-
-@lru_cache(maxsize=8)
-def _load_telemetry_unit_health_cached(
-    client: str,
-    base_path: str,
-    target_path: str,
-    mtime_ns: int,
-    size: int,
-) -> pd.DataFrame:
-    """
-    Load unit health assessments from golden layer.
-
-    Args:
-        client: Client identifier (e.g., 'cda')
-
-    Returns:
-        DataFrame with unit-level health (overall_status, priority_score, executive_summary, etc.)
-    """
-    base = Path(base_path)
-    target = Path(target_path)
-    logger.info(f"Loading telemetry unit health from {base}")
-
-    if not base.exists():
-        logger.warning(f"Unit health path not found: {base}")
-        return pd.DataFrame()
-
-    try:
-        df = safe_read_parquet(target)
-        df = _filter_latest_week(df)
-        df = _keep_latest_execution(df, ["unit"])
-        logger.info(f"Loaded {len(df)} unit health records")
-        return df
-    except Exception as e:
-        logger.error(f"Error loading telemetry unit health: {e}")
-        return pd.DataFrame()
-
-
-def load_telemetry_unit_health(client: str) -> pd.DataFrame:
-    """Return cached telemetry unit health data as a defensive copy.
-
-    Cached because this is on the post-login critical path (Resumen ->
-    General's overview aggregator calls it on every page mount / client
-    switch) and involves a directory-partition scan plus a parquet read -
-    not something to repeat on every login. A caller mutating the returned
-    frame in place (e.g. reassigning a column) only affects its own copy.
-    """
-    client_key = (client or '').lower()
-    base = _data_path("telemetry", "golden", client_key, "unit_health")
-    if not base.exists():
-        return pd.DataFrame()
-    target = _latest_telemetry_partition(base)
-    mtime_ns, size = _telemetry_partition_generation(target)
-    return _load_telemetry_unit_health_cached(
-        client_key, str(base), str(target), mtime_ns, size
-    ).copy(deep=True)
-
-
-def load_telemetry_system_health(client: str) -> pd.DataFrame:
-    """
-    Load system health assessments from golden layer.
-    
-    Args:
-        client: Client identifier (e.g., 'cda')
-    
-    Returns:
-        DataFrame with system-level health (system_score, system_status, explanation, etc.)
-    """
-    base = _data_path("telemetry", "golden", client.lower(), "system_health")
-    logger.info(f"Loading telemetry system health from {base}")
-
-    if not base.exists():
-        logger.warning(f"System health path not found: {base}")
-        return pd.DataFrame()
-
-    try:
-        df = safe_read_parquet(_latest_telemetry_partition(base))
-        df = _filter_latest_week(df)
-        df = _keep_latest_execution(df, ["unit", "system"])
-        logger.info(f"Loaded {len(df)} system health records")
-        return df
-    except Exception as e:
-        logger.error(f"Error loading telemetry system health: {e}")
-        return pd.DataFrame()
-
-
-def load_telemetry_deviation_results(client: str) -> pd.DataFrame:
-    """
-    Load deviation analysis results from golden layer.
-    
-    Args:
-        client: Client identifier (e.g., 'cda')
-    
-    Returns:
-        DataFrame with per-signal deviation risk scores and abnormal percentages
-    """
-    root = _data_path("telemetry", "golden", client.lower())
-    return _load_latest_telemetry_output(
-        [root / "deviation_summary", root / "technique_results" / "deviation"],
-        "deviation results",
-        ["unit", "system", "signal"],
-    )
-
-
-def load_telemetry_events(client: str) -> pd.DataFrame:
-    """
-    Load event analysis results from golden layer.
-    
-    Args:
-        client: Client identifier (e.g., 'cda')
-    
-    Returns:
-        DataFrame with abnormal episodes (duration, severity, classification)
-    """
-    root = _data_path("telemetry", "golden", client.lower())
-    return _load_latest_telemetry_output(
-        [root / "event_results", root / "technique_results" / "events"],
-        "event records",
-        columns=[
-            "unit", "feature", "signal", "event_id", "event_group",
-            "start_time", "end_time", "duration_minutes",
-            "event_type_binary", "event_type_weighted", "execution_timestamp",
-        ],
-    )
-
-
-def load_telemetry_trends(client: str) -> pd.DataFrame:
-    """
-    Load trend analysis results from golden layer.
-    
-    Args:
-        client: Client identifier (e.g., 'cda')
-    
-    Returns:
-        DataFrame with trend significance, slopes, and interpretations
-    """
-    root = _data_path("telemetry", "golden", client.lower())
-    return _load_latest_telemetry_output(
-        [root / "trend_results", root / "technique_results" / "trend"],
-        "trend results",
-        ["unit", "system", "signal", "window_weeks"],
-    )
-
 
 def load_telemetry_baselines(client: str) -> pd.DataFrame:
     """
@@ -1323,29 +1196,6 @@ def load_telemetry_baselines(client: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def load_telemetry_manifest(client: str) -> dict:
-    """
-    Load pipeline manifest (latest.json) indicating the most recent evaluation.
-
-    Returns dict with keys: evaluation_week, evaluation_year, execution_timestamp,
-    silver_weeks_available, baseline_version. Returns empty dict if not found.
-    """
-    manifest_path = _data_path("telemetry", "golden", client.lower(), "latest.json")
-    if not manifest_path.exists():
-        logger.warning(f"Telemetry manifest not found: {manifest_path}")
-        return {}
-
-    try:
-        import json
-        with open(manifest_path, 'r', encoding='utf-8') as f:
-            manifest = json.load(f)
-        logger.info(f"Loaded manifest: week {manifest.get('evaluation_week')}/{manifest.get('evaluation_year')}")
-        return manifest
-    except Exception as e:
-        logger.error(f"Error loading telemetry manifest: {e}")
-        return {}
-
-
 def load_telemetry_limits(client: str) -> pd.DataFrame:
     """
     Load computed limits from silver layer, falling back to baselines.
@@ -1372,112 +1222,6 @@ def load_telemetry_limits(client: str) -> pd.DataFrame:
     return load_telemetry_baselines(client)
 
 
-def load_silver_telemetry_week(
-    client: str,
-    week: int,
-    year: int,
-    columns: Optional[List[str]] = None,
-) -> pd.DataFrame:
-    """
-    Load silver layer telemetry data for a specific week.
-    
-    Args:
-        client: Client identifier (e.g., 'cda')
-        week: Week number (1-53)
-        year: Year (e.g., 2026)
-    
-    Returns:
-        DataFrame with raw sensor data (wide format with states)
-    """
-    file_path = _data_path(
-        "telemetry", "silver", client.lower(), "Telemetry_Wide_With_States",
-        f"Week{week:02d}Year{year}.parquet",
-    )
-
-    if not file_path.exists():
-        return pd.DataFrame()
-
-    try:
-        read_columns = columns
-        if columns:
-            # Avoid loading the complete wide table for a single signal.  The
-            # schema check also handles weeks where a legacy signal is absent.
-            try:
-                import pyarrow.parquet as pq
-                available = set(pq.ParquetFile(file_path).schema.names)
-                read_columns = [column for column in columns if column in available]
-                if not {"Unit", "Fecha"}.issubset(read_columns):
-                    return pd.DataFrame()
-            except Exception:
-                read_columns = columns
-        df = fast_read_parquet(file_path, columns=read_columns) if read_columns else fast_read_parquet(file_path)
-        if 'Fecha' in df.columns:
-            df['Fecha'] = pd.to_datetime(df['Fecha'])
-        return df
-    except Exception as e:
-        logger.error(f"Error loading silver telemetry week: {e}")
-        return pd.DataFrame()
-
-
-def load_telemetry_ai_comments(client: str, level: str) -> pd.DataFrame:
-    """
-    Load AI diagnostic comments from golden layer.
-
-    Args:
-        client: Client identifier (e.g., 'cda')
-        level: One of 'signal', 'system', 'unit'
-
-    Returns:
-        DataFrame with AI comments for the specified level.
-        Returns empty DataFrame if data not available.
-    """
-    root = _data_path("telemetry", "golden", client.lower())
-    if level not in {"unit", "system", "signal"}:
-        logger.warning("Unknown telemetry AI comment level: %s", level)
-        return pd.DataFrame()
-
-    # The current pipeline writes one directory per level.  The legacy
-    # ``ai_comments/{level}_comments.parquet`` tree is kept only as fallback;
-    # otherwise a stale week-26 comment can be joined to a week-30 health row.
-    candidate_bases = [
-        root / f"ai_{level}_comments",
-        root / "ai_comments",
-    ]
-    dedupe_keys = {
-        "unit": ["unit"],
-        "system": ["unit", "system"],
-        "signal": ["unit", "system", "signal"],
-    }[level]
-
-    try:
-        for base in candidate_bases:
-            if not base.exists():
-                continue
-            target = _latest_telemetry_partition(base)
-            if target.is_file():
-                parquet_target = target
-            else:
-                parquet_files = sorted(target.rglob("*.parquet"))
-                parquet_target = target if parquet_files else None
-            if parquet_target is None:
-                continue
-
-            df = safe_read_parquet(parquet_target)
-            if df.empty:
-                continue
-            df = _filter_latest_week(df)
-            df = _keep_latest_execution(df, dedupe_keys)
-            logger.info(
-                "Loaded %s %s AI comments from %s",
-                len(df), level, target,
-            )
-            return df
-        return pd.DataFrame()
-    except Exception as e:
-        logger.error(f"Error loading {level} AI comments: {e}")
-        return pd.DataFrame()
-
-
 def list_maintenance_weeks(client: str = "cda") -> List[str]:
     """Return weekly maintenance snapshots available for a client."""
     root = _data_path("mantentions", "golden", client.lower())
@@ -1500,6 +1244,7 @@ def list_maintenance_weeks(client: str = "cda") -> List[str]:
     return sorted(weeks, key=_week_key)
 
 
+@unit_filter.scoped("UnitId")
 def load_maintenance_week(client: str, week: str, base_path: Optional[Path] = None) -> pd.DataFrame:
     """
     Load maintenance data for a specific week.
@@ -1570,6 +1315,7 @@ def _get_mantentions_data_path(client: str = "cda") -> Optional[Path]:
     return None
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_actions_all_equipment(client: str = "cda", base_path: Optional[Path] = None) -> pd.DataFrame:
     """
     Load detailed maintenance actions for all equipment from query_3_actions_all_equipment.parquet.
@@ -1619,6 +1365,7 @@ def load_maintenance_actions_all_equipment(client: str = "cda", base_path: Optio
         return pd.DataFrame()
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_unit_records_actions(client: str = "cda", base_path: Optional[Path] = None) -> pd.DataFrame:
     """Load maintenance record intervals from ``query_2``.
 
@@ -1657,6 +1404,7 @@ def load_maintenance_unit_records_actions(client: str = "cda", base_path: Option
         return pd.DataFrame()
 
 
+@unit_filter.scoped("machine_code")
 def load_business_kpis(client: str = "cda", base_path: Optional[Path] = None) -> pd.DataFrame:
     """
     Load pre-calculated monthly business KPIs from query_4_business_kpis.parquet.
@@ -1773,6 +1521,7 @@ def _normalize_maintenance_source_timestamps(
     return frame
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_component_maintenance(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1788,6 +1537,7 @@ def load_maintenance_component_maintenance(
     return frame
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_intervention_hours_daily(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1802,6 +1552,7 @@ def load_maintenance_intervention_hours_daily(
     )
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_intervention_hours_monthly(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1818,8 +1569,13 @@ def load_maintenance_intervention_hours_monthly(
 def load_maintenance_fleet_intervention_daily(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
-    """Load canonical fleet-day hours and equipment counts from query 9."""
-    return _normalize_maintenance_calendar_view(
+    """Load canonical fleet-day hours and equipment counts from query 9.
+
+    Query 9 is a fleet-wide aggregate with no unit column. For a viewer who only sees some units of the
+    client (`src/data/unit_filter.py`) it is rebuilt from their equipment-day rows (query 7) so that no
+    hidden unit contributes to a total, a count or a percentage.
+    """
+    observed = _normalize_maintenance_calendar_view(
         _load_maintenance_view(
             client,
             "query_9_fleet_intervention_daily.parquet",
@@ -1827,8 +1583,18 @@ def load_maintenance_fleet_intervention_daily(
         ),
         date_columns=("day",),
     )
+    if observed.empty or not unit_filter.is_restricted(client):
+        return observed
+    # Both loaders below are scoped to the viewer's units.
+    hours_daily = load_maintenance_intervention_hours_daily(client, base_path=base_path)
+    status = load_maintenance_equipment_status(client, base_path=base_path)
+    roster = status["machine_code"] if "machine_code" in status.columns else pd.Series(dtype=object)
+    if roster.dropna().empty and "machine_code" in hours_daily.columns:
+        roster = hours_daily["machine_code"]
+    return rebuild_fleet_daily(observed, hours_daily, int(roster.dropna().nunique()))
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_equipment_status(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1849,6 +1615,7 @@ def load_maintenance_equipment_status(
     )
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_reliability_monthly(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:
@@ -1865,6 +1632,7 @@ def load_maintenance_reliability_monthly(
     )
 
 
+@unit_filter.scoped("machine_code")
 def load_maintenance_component_failure_ranking(
     client: str = "cda", base_path: Optional[Path] = None
 ) -> pd.DataFrame:

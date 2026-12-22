@@ -1,0 +1,54 @@
+# Seguimiento de alertas (alert follow-up): what the data pipeline reads for each client.
+# Specs: documentation/Seguimiento de alertas - spec/.../spec_seguimiento_alertas.md (the view) and
+#        spec_seguimiento_alertas_data_pipeline.md (the pipeline that creates the items).
+#
+# Adding a client or a source is a change in this file, never an `if client == ...` in code.
+# The file is re-read when its mtime changes.
+
+# Sources an adapter exists for (src/data/alert_followup_pipeline.py::ADAPTERS):
+#   alerts         alerts of the client (last ALERTS_WINDOW_DAYS days, config/estado_rules.py). One item per (unit, sistema);
+#                  its classification is the UNIT's alerts status (the General tab's criticality score), not a severity.
+#   fleet_history  Histórico de flota (EMIN condition model): units whose current level is critical (Anormal) or alert (Alerta)
+#   predictive     Modelo Predictivo: units whose latest `estado` is anormal / alerta, per enabled component
+#
+# Independent of the `monitoring-alert-followup` display flag (config/client_services.json): the data exists before a client
+# is switched on.
+#
+# One entry per client (UI spec v2, section C). The three screens never change per client: a client differs only by this
+# configuration plus the source adapters.
+#   sources         ordered list of the sources the client's alertas come from (also the "Fuente" filter; hidden with one)
+#   status_source   where the UNIT status shown on cards / lists / filters / ordering comes from, read when the page is drawn:
+#                     fleet_history  the unit status of the Histórico de flota tab (EMIN)
+#                     general        the unit status of the General tab (clients without Histórico de flota, until the owner
+#                                    decides otherwise: spec v2 §6, decision 1)
+#   kpis.informed   show the "Informadas" tile and the "No informada" exception: only for a client that has units that were
+#                   not shown to it (Capstone shows only the approved units through the unit filter)
+#   system_aliases  raw system name (case-insensitive) -> canonical name; also feeds the "Sistema" filter
+#   pipeline        included in the hourly job and in the default backfill (ALERT_FOLLOWUP_CLIENTS overrides)
+clients:
+  emin:
+    sources: [alerts, fleet_history]
+    status_source: fleet_history
+    kpis: {informed: false}
+    system_aliases: {}
+    pipeline: true
+  capstone:
+    sources: [alerts, predictive]
+    status_source: general
+    kpis: {informed: true}
+    system_aliases: {}
+    pipeline: true
+  cda:
+    sources: [alerts, predictive]
+    status_source: general
+    kpis: {informed: false}
+    system_aliases: {}
+    pipeline: true
+
+# Preflight of a backfill: a source whose newest data is older than this many days (or is missing) stops the run, unless
+# --allow-stale. The spec sets 3 days; fleet_history and predictive are WEEKLY deliveries, so a limit of 3 days would stop
+# every backfill from Thursday to Sunday for a source that is exactly as fresh as it ever is: they get 10.
+preflight_max_age_days:
+  default: 3
+  fleet_history: 10
+  predictive: 10

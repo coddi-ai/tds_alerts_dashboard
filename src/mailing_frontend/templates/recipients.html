@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Destinatarios</h2>
+<form method="get"><select name="list" onchange="this.form.submit()">
+{% for name in lists %}<option value="{{ name }}" {% if name == selected %}selected{% endif %}>{{ name }}</option>{% endfor %}
+</select></form>
+<p class="muted">Versión {{ doc.version }}. Los cambios aplican al próximo envío que no haya comenzado.</p>
+<table>
+<tr><th>Nombre</th><th>Correo</th><th>Grupo</th><th>Activo</th><th></th></tr>
+{% for c in contacts %}
+<tr>
+ <td><form method="post" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ doc.version }}"><input type="hidden" name="list" value="{{ selected }}">
+  <input type="hidden" name="email" value="{{ c.email }}"><input type="hidden" name="action" value="rename">
+  <input name="name" value="{{ c.name }}"><button type="submit">Renombrar</button></form></td>
+ <td>{{ c.email }}</td><td>{{ groups.get(c.group, c.group) }}</td><td>{{ "Sí" if c.enabled else "No" }}</td>
+ <td>{% if not c.locked %}
+  {% for action, label in [("disable" if c.enabled else "enable", "Desactivar" if c.enabled else "Activar"), ("remove", "Quitar")] %}
+  <form method="post" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+   <input type="hidden" name="version" value="{{ doc.version }}"><input type="hidden" name="list" value="{{ selected }}">
+   <input type="hidden" name="email" value="{{ c.email }}"><input type="hidden" name="action" value="{{ action }}">
+   <button type="submit">{{ label }}</button></form>
+  {% endfor %}
+ {% else %}<span class="muted">Fijo</span>{% endif %}</td>
+</tr>
+{% endfor %}
+</table>
+<h3>Agregar contacto</h3>
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+ <input type="hidden" name="version" value="{{ doc.version }}"><input type="hidden" name="list" value="{{ selected }}">
+ <input type="hidden" name="action" value="add">
+ <input name="name" placeholder="Nombre" required> <input name="email" type="email" placeholder="Correo" required>
+ <select name="group">{% for key, label in groups.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+ <button type="submit">Agregar</button></form>
+{% endblock %}

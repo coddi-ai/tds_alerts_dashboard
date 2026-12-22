@@ -1,8 +1,9 @@
 """
 Predictive Evidence Tab - Per-unit detailed evidence with oil and telemetry.
-Supports multi-component model: auto-discovers component CSVs (motor, transmision, etc.)
+Supports multi-component model: auto-discovers the partitioned components (motor, transmision, etc.)
 """
 
+from src.i18n import t
 from dash import html, dcc
 import pandas as pd
 import re
@@ -14,24 +15,37 @@ from dashboard.components.predictive_config import (
     get_oil_variables_for_mode,
     get_telemetry_signals_for_mode,
     resolve_failure_modes,
+    resolve_failure_mode_options,
     humanize_mode_key,
     OIL_LABELS,
     TELEMETRY_LABELS,
     load_predictive_oil_limits_four,
     load_real_oil_samples,
 )
+from dashboard.components.labels import status_label
 from dashboard.components.predictive_kpis import create_kpi_card, create_kpi_row
+from dashboard.components.predictive_state import (
+    RISK_LEVELS,
+    RISK_LEVEL_STYLE,
+    RISK_LEVEL_NO_DATA_COLOR,
+    normalize_risk_level,
+    normalize_state,
+    risk_level_label,
+)
 from dashboard.components.predictive_charts import (
-    create_fleet_scatter,
     create_comparative_bars,
+    create_mode_status_calendar,
+    create_accumulated_wear_chart,
     create_oil_timeseries_90d,
     create_telemetry_signal_chart,
     create_telemetry_signal_chart_from_long,
 )
 from dashboard.components.predictive_tables import create_oil_variables_table
+from dashboard.components.predictive_evidence_export import telemetry_window
+from dashboard.components.predictive_downloads_ui import failure_mode_selector_card
 from dashboard.components.oil_charts import get_essay_limits_four, classify_four_limit_value
 from dashboard.components.ai_analysis_panel import create_ai_analysis_panel
-from src.data.loaders import load_analisis_inteligente
+from src.i18n.data_text import localized_value
 from src.data import predictive_v2
 from dashboard.tabs.tab_predictive_overview import (
     attach_status,
@@ -41,6 +55,14 @@ from dashboard.tabs.tab_predictive_overview import (
 from src.charts.signals import SIGNAL_LABELS
 
 logger = get_logger(__name__)
+
+# Scored like any other mode (it lives in risk_scores/modos_ordenados), but its
+# evidence is the cumulative wear curve from oil_meter_history rather than the
+# oil/telemetry charts, so render_detailed_evidence routes it separately.
+ACCUMULATED_WEAR_MODE = "accumulated_wear_risk"
+
+# Window, in days, of Comparación Modo de Falla's calendar chart
+CALENDAR_DAYS = 90
 
 
 # ── Client-scoped label/threshold resolution ──────────────────────────────────
@@ -85,29 +107,180 @@ def _load_component_data(filepath: Path, component: str, client: str = "cda"):
 
 # ── Helper functions ──────────────────────────────────────────────────────────
 
-def _ranking_color(val):
-    if val >= 70:
-        return "#e24b4a"
-    if val >= 40:
-        return "#ef9f27"
-    return "#1d9e75"
+def _fmt_ranking(val):
+    return "—" if pd.isna(val) else f"{val:.1f}"
 
 
-def _kpi_card(label, value, color, sub):
+# ── Unit status banner ────────────────────────────────────────────────────────
+
+# The banner is styled from one value per unit: `status` as attach_status() sets it
+# (unit_status_summary.estado). That status maps to one of three banner tiers, and
+# each tier to one style, so no caller picks a banner color on its own. `Alerta`
+# keeps today's amber and `Anormal` today's red; `Normal` loses its alarm color.
+BANNER_TIER_BY_STATUS = {"Normal": "normal", "Alerta": "anormal", "Anormal": "critico"}
+
+UNIT_BANNER_STYLES = {
+    "normal": {
+        "banner": {"background": "#F3F4F6", "color": "#1F2937", "boxShadow": "0 4px 12px rgba(15,17,23,0.08)",
+                   "border": "1px solid #D1D5DB"},
+        "badge": {"background": "#FFFFFF", "border": "1px solid #9CA3AF"},
+    },
+    "anormal": {
+        "banner": {"background": "linear-gradient(135deg, #b45309 0%, #b45309dd 100%)", "color": "white",
+                   "boxShadow": "0 4px 12px #b4530944", "border": "1px solid transparent"},
+        "badge": {"background": "rgba(255,255,255,0.2)", "border": "1px solid rgba(255,255,255,0.4)"},
+    },
+    "critico": {
+        "banner": {"background": "linear-gradient(135deg, #e24b4a 0%, #e24b4add 100%)", "color": "white",
+                   "boxShadow": "0 4px 12px #e24b4a44", "border": "1px solid transparent"},
+        "badge": {"background": "rgba(255,255,255,0.2)", "border": "1px solid rgba(255,255,255,0.4)"},
+    },
+}
+
+# A unit with no usable status ("Sin Datos") is not one of the three tiers: it must
+# not borrow the light "normal" look and read as healthy.
+_UNIT_BANNER_NO_STATUS = {
+    "banner": {"background": "linear-gradient(135deg, #64748b 0%, #64748bdd 100%)", "color": "white",
+               "boxShadow": "0 4px 12px #64748b44", "border": "1px solid transparent"},
+    "badge": {"background": "rgba(255,255,255,0.2)", "border": "1px solid rgba(255,255,255,0.4)"},
+}
+
+
+def banner_tier(status):
+    """'normal' / 'anormal' / 'critico' for a unit's `status`, or None without a usable one."""
+    return BANNER_TIER_BY_STATUS.get(normalize_state(status))
+
+
+def unit_banner_style(status):
+    """{'tier', 'banner', 'badge'}: the colors of the Evidencia unit banner and its
+    Estado badge for a unit's `status`."""
+    tier = banner_tier(status)
+    return {"tier": tier, **UNIT_BANNER_STYLES.get(tier, _UNIT_BANNER_NO_STATUS)}
+
+
+# ── Shared 0-100 risk scale (Riesgo Acumulado 90d and Ranking 7 Días) ─────────
+
+# (lower bound, chip label, gauge fill, chip background, chip text), highest band
+# first. Provisional: the 40 / 70 cut-offs are the ones the ranking colors and score
+# cells already use (see tab_predictive_overview._score_cell_style); the team has not
+# confirmed them for the chips. Both tiles read this one table.
+RISK_SCALE_BANDS = (
+    (70, "Crítico", "#e24b4a", "#fcebeb", "#a32d2d"),
+    (40, "Atención", "#ef9f27", "#faeeda", "#854f0b"),
+    (0, "Normal", "#1d9e75", "#eaf3de", "#3b6d11"),
+)
+_RISK_SCALE_TICKS = (40, 70)
+_NO_DATA_CHIP = ("#E5E7EB", "#4B5563")
+
+
+def risk_band(value):
+    """The RISK_SCALE_BANDS row for a 0-100 score, or None when it is missing."""
+    if pd.isna(value):
+        return None
+    return next(band for band in RISK_SCALE_BANDS if value >= band[0])
+
+
+def _risk_tile(label, value, sub):
+    """KPI tile for a score on the shared 0-100 risk scale: value, severity chip and
+    a gauge whose ticks mark the chip thresholds."""
+    band = risk_band(value)
+    if band is None:
+        fill, chip_bg, chip_text, chip_label, pct = "#9CA3AF", *_NO_DATA_CHIP, status_label("Sin Datos"), 0.0
+    else:
+        _, chip_label, fill, chip_bg, chip_text = band
+        chip_label, pct = status_label(chip_label), max(0.0, min(100.0, float(value)))
+    meter = {"role": "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-label": label}
+    if band is not None:
+        meter["aria-valuenow"] = round(pct, 1)
     return html.Div([
-        html.Div(className="kpi-accent", style={"background": color}),
-        html.Div(label, className="kpi-label"),
-        html.Div(str(value), className="kpi-value"),
+        html.Div(label, className="kpi-title"),
+        html.Div([
+            html.Div(_fmt_ranking(value), className="kpi-value"),
+            html.Span(chip_label, className="ev-chip", style={"background": chip_bg, "color": chip_text}),
+        ], className="ev-tile-main"),
+        html.Div([
+            html.Div(className="ev-gauge-fill", style={"width": f"{pct}%", "background": fill}),
+            *[html.Span(className="ev-gauge-tick", style={"left": f"{tick}%"}) for tick in _RISK_SCALE_TICKS],
+        ], className="ev-gauge", **meter),
+        html.Div([html.Span("0"), html.Span("100")], className="ev-gauge-scale"),
         html.Div(sub, className="kpi-sub"),
-    ], className="kpi-card")
+    ], className="kpi-card ev-tile")
 
 
-def _status_colors(status):
-    return {
-        "Crítica":   {"border": "#e24b4a", "bg": "#fcebeb", "text": "#a32d2d"},
-        "Alerta":    {"border": "#ef9f27", "bg": "#faeeda", "text": "#854f0b"},
-        "Saludable": {"border": "#1d9e75", "bg": "#eaf3de", "text": "#3b6d11"},
-    }.get(status, {"border": "#888", "bg": "#f0f0f0", "text": "#444"})
+# ── Risk trend (ranking_7d vs ranking_90d) ───────────────────────────────────
+
+# Points of 7d-minus-90d difference tolerated before a trend is flagged
+RISK_TREND_TOLERANCE = 5.0
+
+# trend -> (word i18n key, text color, arrow); same direction convention as Short View's
+# "Peor / Mejor en la última semana" quadrants. The word carries the meaning, so it
+# never depends on the color alone.
+_RISK_TREND_STYLE = {
+    "increasing": ("tab_predictive_evidence.tendencia_empeorando", "#a32d2d", "▲"),
+    "decreasing": ("tab_predictive_evidence.tendencia_mejorando", "#3b6d11", "▼"),
+    "stable": ("tab_predictive_evidence.tendencia_estable", "#4B5563", "●"),
+}
+
+
+def risk_trend(ranking_7d, ranking_90d, tolerance=RISK_TREND_TOLERANCE):
+    """'increasing' / 'decreasing' / 'stable' from the 7-day vs 90-day ranking, or
+    None when either is missing. `diff = 7d - 90d`: beyond +tolerance the recent
+    window is worse than the baseline, beyond -tolerance it is better, and a
+    difference within +-tolerance (inclusive) is stable."""
+    if pd.isna(ranking_7d) or pd.isna(ranking_90d):
+        return None
+    diff = float(ranking_7d) - float(ranking_90d)
+    if diff > tolerance:
+        return "increasing"
+    if diff < -tolerance:
+        return "decreasing"
+    return "stable"
+
+
+def _risk_trend_card(ranking_7d, ranking_90d):
+    label = t("tab_predictive_evidence.tendencia_de_riesgo")
+    trend = risk_trend(ranking_7d, ranking_90d)
+    if trend is None:
+        return html.Div([
+            html.Div(label, className="kpi-title"),
+            html.Div("—", className="kpi-value"),
+            html.Div(t("tab_predictive_evidence.tendencia_sin_datos"), className="kpi-sub"),
+        ], className="kpi-card ev-tile")
+    key, color, arrow = _RISK_TREND_STYLE[trend]
+    return html.Div([
+        html.Div(label, className="kpi-title"),
+        html.Div([
+            html.Span(arrow, className="ev-trend-arrow"),
+            html.Span(t(key)),
+        ], className="kpi-value ev-trend-value", style={"color": color}),
+        html.Div(t("tab_predictive_evidence.tendencia_detalle", diff=float(ranking_7d) - float(ranking_90d)),
+                 className="kpi-sub"),
+    ], className="kpi-card ev-tile")
+
+
+def _risk_level_chip(level):
+    """Badge of a failure mode's `risk_level` (`risk_scores`), in the tone every
+    Predictivo surface gives that level. No level -> neutral "Sin datos" chip."""
+    normalized = normalize_risk_level(level)
+    if normalized is None:
+        bg, text = RISK_LEVEL_NO_DATA_COLOR, "#4B5563"
+    else:
+        bg, text = RISK_LEVEL_STYLE[normalized]["cell_bg"], RISK_LEVEL_STYLE[normalized]["cell_text"]
+    return html.Span(risk_level_label(normalized), className="ev-chip", style={"background": bg, "color": text})
+
+
+def _dominant_mode_card(label, mode_score, risk_level=None):
+    """Not a risk-severity tile: no gauge, red/amber/green or own thresholds. The badge
+    is the dominant mode's `risk_level` as `risk_scores` delivers it; the score beside
+    it is only displayed, it never picks the badge."""
+    return html.Div([
+        html.Div(t("tab_predictive_evidence.modo_dominante"), className="kpi-title"),
+        html.Div([
+            html.Div(label, className="kpi-value ev-mode-value"),
+            _risk_level_chip(risk_level),
+        ], className="ev-tile-main"),
+        html.Div(t("tab_predictive_evidence.score", fm_scores_dominant=mode_score), className="kpi-sub"),
+    ], className="kpi-card ev-tile ev-tile--mode")
 
 
 # ── Insight generation (AI-style explanations) ────────────────────────────────
@@ -163,31 +336,31 @@ def _analyze_oil_observations(df_unit, oil_vars, df_latest, oil_labels, oil_limi
                 observations.append({
                     "type": "critical",
                     "icon": "fas fa-exclamation-triangle",
-                    "text": f"{label} está en **{current_val:.1f}**, superando el límite superior condenatorio ({essay_limits['LSC']:.0f})"
+                    "text": t("tab_predictive_evidence.esta_en_superando_el_limite_superior", label=label, current_val=current_val, essay_limits_lsc=essay_limits['LSC'])
                 })
             elif status == 'Superior Marginal':
                 observations.append({
                     "type": "warning",
                     "icon": "fas fa-exclamation-circle",
-                    "text": f"{label} está en **{current_val:.1f}**, en zona de alerta (límite superior marginal: {essay_limits['LSM']:.0f})"
+                    "text": t("tab_predictive_evidence.esta_en_en_zona_de_alerta", label=label, current_val=current_val, essay_limits_lsm=essay_limits['LSM'])
                 })
             elif status == 'Inferior Condenatorio':
                 observations.append({
                     "type": "critical",
                     "icon": "fas fa-exclamation-triangle",
-                    "text": f"{label} está en **{current_val:.1f}**, por debajo del límite inferior condenatorio ({essay_limits['LIC']:.0f})"
+                    "text": t("tab_predictive_evidence.esta_en_por_debajo_del_limite", label=label, current_val=current_val, essay_limits_lic=essay_limits['LIC'])
                 })
             elif status == 'Inferior Marginal':
                 observations.append({
                     "type": "warning",
                     "icon": "fas fa-exclamation-circle",
-                    "text": f"{label} está en **{current_val:.1f}**, en zona de alerta (límite inferior marginal: {essay_limits['LIM']:.0f})"
+                    "text": t("tab_predictive_evidence.esta_en_en_zona_de_alerta_2", label=label, current_val=current_val, essay_limits_lim=essay_limits['LIM'])
                 })
             elif status == 'Normal':
                 observations.append({
                     "type": "ok",
                     "icon": "fas fa-check-circle",
-                    "text": f"{label} está en **{current_val:.1f}**, dentro de rango normal"
+                    "text": t("tab_predictive_evidence.esta_en_dentro_de_rango_normal", label=label, current_val=current_val)
                 })
 
         # 2. Trend analysis (unique oil samples)
@@ -203,13 +376,13 @@ def _analyze_oil_observations(df_unit, oil_vars, df_latest, oil_labels, oil_limi
                     observations.append({
                         "type": "warning",
                         "icon": "fas fa-arrow-up",
-                        "text": f"{label} muestra tendencia al alza (**{change_pct:+.0f}%** en las últimas {n_samples} muestras)"
+                        "text": t("tab_predictive_evidence.muestra_tendencia_al_alza_en_las", label=label, change_pct=change_pct, n_samples=n_samples)
                     })
                 elif change_pct < -25:
                     observations.append({
                         "type": "ok",
                         "icon": "fas fa-arrow-down",
-                        "text": f"{label} muestra tendencia a la baja (**{change_pct:+.0f}%** en las últimas {n_samples} muestras)"
+                        "text": t("tab_predictive_evidence.muestra_tendencia_a_la_baja_en", label=label, change_pct=change_pct, n_samples=n_samples)
                     })
 
         # 3. Fleet comparison
@@ -221,7 +394,7 @@ def _analyze_oil_observations(df_unit, oil_vars, df_latest, oil_labels, oil_limi
                     observations.append({
                         "type": "warning",
                         "icon": "fas fa-users",
-                        "text": f"{label} está un **{ratio:.0f}%** por encima del promedio de la flota ({fleet_avg:.1f})"
+                        "text": t("tab_predictive_evidence.esta_un_por_encima_del_promedio", label=label, ratio=ratio, fleet_avg=fleet_avg)
                     })
 
     return observations
@@ -252,13 +425,13 @@ def _analyze_telemetry_observations(df_unit, telem_vars, telem_labels, days=90):
                 observations.append({
                     "type": "critical",
                     "icon": "fas fa-exclamation-triangle",
-                    "text": f"{signal_label} presenta tasa crítica promedio de **{avg_critic:.1%}** en los últimos {days} días"
+                    "text": t("tab_predictive_evidence.presenta_tasa_critica_promedio_de_en", signal_label=signal_label, avg_critic=avg_critic, days=days)
                 })
             elif avg_critic > 0.05:
                 observations.append({
                     "type": "warning",
                     "icon": "fas fa-exclamation-circle",
-                    "text": f"{signal_label} presenta tasa crítica de **{avg_critic:.1%}** en los últimos {days} días"
+                    "text": t("tab_predictive_evidence.presenta_tasa_critica_de_en_los", signal_label=signal_label, avg_critic=avg_critic, days=days)
                 })
 
             # Recent spike detection (last 7 days vs prior)
@@ -271,7 +444,7 @@ def _analyze_telemetry_observations(df_unit, telem_vars, telem_labels, days=90):
                     observations.append({
                         "type": "critical",
                         "icon": "fas fa-bolt",
-                        "text": f"{signal_label} muestra un **aumento reciente** en tasa crítica (última semana vs promedio previo)"
+                        "text": t("tab_predictive_evidence.muestra_un_aumento_reciente_en_tasa", signal_label=signal_label)
                     })
 
         # Alert rate analysis
@@ -281,7 +454,7 @@ def _analyze_telemetry_observations(df_unit, telem_vars, telem_labels, days=90):
                 observations.append({
                     "type": "warning",
                     "icon": "fas fa-bell",
-                    "text": f"{signal_label} presenta tasa de alerta promedio de **{avg_alert:.1%}** en los últimos {days} días"
+                    "text": t("tab_predictive_evidence.presenta_tasa_de_alerta_promedio_de", signal_label=signal_label, avg_alert=avg_alert, days=days)
                 })
 
         # If no alerts at all → positive observation
@@ -291,10 +464,67 @@ def _analyze_telemetry_observations(df_unit, telem_vars, telem_labels, days=90):
                 observations.append({
                     "type": "ok",
                     "icon": "fas fa-check-circle",
-                    "text": f"{signal_label} sin alertas significativas en los últimos {days} días"
+                    "text": t("tab_predictive_evidence.sin_alertas_significativas_en_los_ultimos", signal_label=signal_label, days=days)
                 })
 
     return observations
+
+
+def _unit_risk_levels(client, component, unit):
+    """One unit's wide `risk_level` frame (Fecha + one column per mode) from the same
+    `risk_scores` window as the rest of the page; empty when there is none."""
+    if not client:
+        return pd.DataFrame()
+    levels = predictive_v2.load_risk_levels(client, component)
+    if levels.empty or "Unit" not in levels.columns:
+        return pd.DataFrame()
+    return levels[levels["Unit"] == unit]
+
+
+def _latest_mode_level(unit_levels, mode):
+    """`risk_level` of `mode` on the latest day the unit has a row for it, or None."""
+    if unit_levels is None or unit_levels.empty or mode not in unit_levels.columns:
+        return None
+    series = unit_levels.sort_values("Fecha")[mode].dropna()
+    return normalize_risk_level(series.iloc[-1]) if not series.empty else None
+
+
+def _dominant_mode(fm_keys, fm_scores, unit_levels):
+    """El modo con el PEOR `risk_level` del ultimo dia; a igual nivel, el de mayor numero
+    (`risk_level_value`). Un modo sin nivel queda por debajo de cualquier nivel."""
+    if not fm_keys:
+        return None
+    sev = {lvl: i for i, lvl in enumerate(RISK_LEVELS)}
+    return max(fm_keys, key=lambda k: (sev.get(_latest_mode_level(unit_levels, k), -1),
+                                       fm_scores.get(k, 0.0)))
+
+
+def _aviso_textos_desfasados(client, component, unit, unit_levels):
+    """Aviso si la `criticidad` del analisis inteligente no coincide con el `risk_level`
+    actual de algun modo de la unidad (None si coinciden o no hay con que comparar).
+
+    Pasa cuando upstream reescribe una semana DESPUES de publicado el analisis: sus
+    textos hablan de otros niveles que los que muestran el calendario y el badge. Los
+    niveles siempre salen de `risk_level`; esto solo avisa (volver a correr el analisis).
+    """
+    if not client or unit_levels is None or unit_levels.empty:
+        return None
+    try:
+        mfa = predictive_v2.read_latest_partition(
+            predictive_v2.mode_failure_analisis_base_path(client, component))
+    except Exception:
+        return None
+    if mfa is None or mfa.empty or not {"Unit", "failure_mode", "criticidad"} <= set(mfa.columns):
+        return None
+    distintos = []
+    for modo, crit in zip(*mfa.loc[mfa["Unit"] == unit, ["failure_mode", "criticidad"]].T.values):
+        nivel = _latest_mode_level(unit_levels, modo)
+        crit_n = normalize_risk_level(crit)
+        if nivel and crit_n and nivel != crit_n:
+            distintos.append(str(modo))
+    if not distintos:
+        return None
+    return t("tab_predictive_evidence.aviso_textos_desfasados", n=len(distintos))
 
 
 def _generate_insight_data(unit, df_unit, df_latest, failure_mode, component="motor", client="cda"):
@@ -342,7 +572,7 @@ def _generate_insight_data(unit, df_unit, df_latest, failure_mode, component="mo
             observations.insert(0, {
                 "type": "warning",
                 "icon": "fas fa-chart-line",
-                "text": f"El puntaje de esta unidad (**{score:.0f}**) está por encima del percentil 80 de la flota ({fleet_p80:.0f})"
+                "text": t("tab_predictive_evidence.el_puntaje_de_esta_unidad_esta", score=score, fleet_p80=fleet_p80)
             })
     else:
         fleet_avg = 0.0
@@ -361,6 +591,9 @@ def _generate_insight_data(unit, df_unit, df_latest, failure_mode, component="mo
     return {
         "unit": unit,
         "score": score,
+        # The status of this mode: the `risk_level` `risk_scores` delivers, not a
+        # reading of `score`.
+        "risk_level": _latest_mode_level(_unit_risk_levels(client, component, unit), failure_mode),
         "label": label,
         "var_names": var_names,
         "methodology": methodology,
@@ -371,10 +604,8 @@ def _generate_insight_data(unit, df_unit, df_latest, failure_mode, component="mo
 
 
 def _get_unit_ai_analysis(df_analisis, unit):
-    """
-    Return the most recent analisis_inteligente.parquet row for `unit`
-    (one row per Unit per Fecha), or None if there's no AI analysis on file.
-    """
+    """Return the most recent `unit_failure_analisis` row for `unit`, or None if
+    there is no AI analysis on file."""
     if df_analisis is None or df_analisis.empty or not unit or "Unit" not in df_analisis.columns:
         return None
     rows = df_analisis[df_analisis["Unit"] == unit]
@@ -383,6 +614,49 @@ def _get_unit_ai_analysis(df_analisis, unit):
     if "Fecha" in rows.columns:
         rows = rows.sort_values("Fecha")
     return rows.iloc[-1]
+
+
+_AI_NARRATIVE_COLS = ("diagnostico", "causa_probable", "acciones")
+_EMPTY_AI_PANEL = {"diagnostico": None, "causa_probable": None, "acciones": None}
+
+
+def _unit_narrative_panel(ai_row):
+    """Panel kwargs from a `unit_failure_analisis` row, or None when the row
+    carries no narrative (`analisis_fuente == "omitida"`: the upstream LLM pass
+    is skipped for `normal` units; or the three columns are null/empty)."""
+    if ai_row is None or not all(col in ai_row.index for col in _AI_NARRATIVE_COLS):
+        return None
+    if str(ai_row.get("analisis_fuente", "")).strip().lower() == "omitida":
+        return None
+    if not any(pd.notna(ai_row.get(col)) and str(ai_row.get(col)).strip() for col in _AI_NARRATIVE_COLS):
+        return None
+    return {
+        "diagnostico": localized_value(ai_row, "diagnostico"),
+        "causa_probable": localized_value(ai_row, "causa_probable"),
+        "acciones": localized_value(ai_row, "acciones"),
+        "header_text": t("tab_predictive_evidence.analisis_inteligente_2"),
+    }
+
+
+def _resolve_unit_ai_panel(client, component, unit):
+    """`create_ai_analysis_panel` kwargs for the unit-level Analisis Inteligente.
+
+    Diagnóstico, Causa probable and Acciones come from `unit_failure_analisis`
+    (`diagnostico`, `causa_probable`, `acciones`) and from nothing else: no other table
+    or file stands in for it. The partition read is the same `(year, week)` run as
+    the page's `risk_scores`, so the narrative never comes from a different run than
+    the scores beside it; if that run has no row for the unit (or the row carries no
+    narrative - `analisis_fuente == "omitida"`, null or empty text) the panel's own
+    "No disponible" layout is shown, so the card's shape never changes across units.
+    """
+    if not client:
+        return dict(_EMPTY_AI_PANEL)
+
+    run = predictive_v2.latest_risk_scores_run(client, component)
+    if run is None:
+        return dict(_EMPTY_AI_PANEL)
+    df_unit_analisis = predictive_v2.load_unit_failure_analisis(client, component, run=run)
+    return _unit_narrative_panel(_get_unit_ai_analysis(df_unit_analisis, unit)) or dict(_EMPTY_AI_PANEL)
 
 
 def _build_insight_panel(insight):
@@ -398,13 +672,13 @@ def _build_insight_panel(insight):
     observations = insight.get("observations", [])
     n_days = insight.get("n_days", 90)
 
-    # Score styling
-    if score >= 70:
-        score_color, score_level = "#e24b4a", "alto"
-    elif score >= 40:
-        score_color, score_level = "#ef9f27", "medio"
+    # Status styling: the mode's `risk_level`. The score is displayed, never read for a tone.
+    level = normalize_risk_level(insight.get("risk_level"))
+    score_level = risk_level_label(level)
+    if level is None:
+        score_color = score_text_color = "#6B7280"
     else:
-        score_color, score_level = "#1d9e75", "bajo"
+        score_color, score_text_color = RISK_LEVEL_STYLE[level]["color"], RISK_LEVEL_STYLE[level]["cell_text"]
 
     vars_text = ", ".join(var_names) if var_names else "—"
 
@@ -434,7 +708,7 @@ def _build_insight_panel(insight):
             html.I(className="fas fa-check-circle", style={
                 "color": "#3b6d11", "fontSize": "12px", "marginTop": "2px", "flexShrink": "0"
             }),
-            html.Span("No se detectaron anomalías significativas para este modo de falla.",
+            html.Span(t("tab_predictive_evidence.no_se_detectaron_anomalias_significativas"),
                        style={"fontSize": "12px", "color": "#374151"}),
         ], className="insight-obs-item", style={
             "background": "#eaf3de", "borderLeft": "3px solid #1d9e75",
@@ -447,7 +721,7 @@ def _build_insight_panel(insight):
                 html.I(className="fas fa-robot", style={"fontSize": "18px", "color": "#7C3AED"}),
             ], className="insight-icon-wrapper"),
             html.Div([
-                html.Span("Análisis Inteligente", style={
+                html.Span(t("tab_predictive_evidence.analisis_inteligente"), style={
                     "fontSize": "14px", "fontWeight": "600", "color": "#374151"
                 }),
                 html.Span(f" — {label}", style={
@@ -460,11 +734,11 @@ def _build_insight_panel(insight):
         html.Div([
             html.Div([
                 html.I(className="fas fa-search", style={"color": "#7C3AED", "fontSize": "11px"}),
-                html.Span("¿Qué se analiza?", className="insight-section-label",
+                html.Span(t("tab_predictive_evidence.que_se_analiza"), className="insight-section-label",
                            style={"color": "#7C3AED"}),
             ], style={"display": "flex", "alignItems": "center", "gap": "6px", "marginBottom": "6px"}),
             html.P([
-                f"Este modo de falla se detecta monitoreando: ",
+                t("tab_predictive_evidence.este_modo_de_falla_se_detecta"),
                 html.Strong(vars_text), "."
             ], style={"fontSize": "12px", "color": "#4B5563", "lineHeight": "1.5", "margin": "0 0 4px 0"}),
             html.P(methodology, style={
@@ -479,15 +753,15 @@ def _build_insight_panel(insight):
         html.Div([
             html.Div([
                 html.I(className="fas fa-gauge-high", style={"color": score_color, "fontSize": "11px"}),
-                html.Span("Resultado", className="insight-section-label",
+                html.Span(t("tab_predictive_evidence.resultado"), className="insight-section-label",
                            style={"color": score_color}),
             ], style={"display": "flex", "alignItems": "center", "gap": "6px", "marginBottom": "6px"}),
             html.P([
-                "La unidad ",
+                t("tab_predictive_evidence.la_unidad"),
                 html.Strong(unit),
-                " tiene un puntaje de ",
-                html.Strong(f"{score:.1f}/100", style={"color": score_color}),
-                f" (riesgo {score_level}) para {label}."
+                t("tab_predictive_evidence.tiene_un_puntaje_de"),
+                html.Strong(f"{score:.1f}/100", style={"color": score_text_color}),
+                t("tab_predictive_evidence.nivel_riesgo_para", score_level=score_level, label=label)
             ], style={"fontSize": "12px", "color": "#374151", "lineHeight": "1.5", "margin": "0"}),
         ], className="insight-section", style={
             "background": "#F9FAFB", "borderLeft": f"3px solid {score_color}"
@@ -497,7 +771,7 @@ def _build_insight_panel(insight):
         html.Div([
             html.Div([
                 html.I(className="fas fa-clipboard-list", style={"color": "#374151", "fontSize": "11px"}),
-                html.Span(f"Observaciones — últimos {n_days} días", className="insight-section-label",
+                html.Span(t("tab_predictive_evidence.observaciones_ultimos_dias", n_days=n_days), className="insight-section-label",
                            style={"color": "#374151"}),
             ], style={"display": "flex", "alignItems": "center", "gap": "6px", "marginBottom": "10px"}),
             html.Div(obs_items),
@@ -512,30 +786,36 @@ def render_initial_content(unit, df, df_latest, component="motor", client=None):
     """Render KPIs and fleet comparison for a unit."""
     failure_modes = resolve_failure_modes(component, client)
 
-    # Status - unit_status_summary when it exists for this client/component,
-    # else analisis_inteligente.parquet (Change 4) - so the fleet scatter
+    # Status - unit_status_summary.estado (Change 4) - so the fleet scatter
     # never disagrees with the priority cards for the same unit.
     latest = attach_status(df_latest, client, component)
 
-    STATUS_COLORS = {"Anormal": "#e24b4a", "Alerta": "#ef9f27", "Normal": "#1d9e75"}
-
     if not unit or unit not in df["Unit"].values:
-        return html.Div(html.P("No hay datos disponibles.", className="text-muted text-center", style={"padding": "40px"}))
+        return html.Div(html.P(t("tab_predictive_evidence.no_hay_datos_disponibles"), className="text-muted text-center", style={"padding": "40px"}))
 
     row = latest[latest["Unit"] == unit]
     if row.empty:
-        return html.Div(html.P("No hay datos disponibles.", className="text-muted text-center", style={"padding": "40px"}))
+        return html.Div(html.P(t("tab_predictive_evidence.no_hay_datos_disponibles"), className="text-muted text-center", style={"padding": "40px"}))
     row = row.iloc[0]
 
-    # Dominant failure mode (use 30d averages for consistency)
+    # `risk_level` per day and mode (`risk_scores`): the status the badge and the
+    # calendar show, read as delivered.
+    unit_levels = _unit_risk_levels(client, component, unit)
+    # A unit without data shows no current mode level (D3); its calendar keeps the
+    # history, which is real.
+    sin_datos = unit in predictive_v2.units_without_data(client, component) if client else False
+
+    # Dominant failure mode: the worst `risk_level` on the unit's latest day, ties broken
+    # by the mode's number (`risk_level_value`, the value behind that level) - the same
+    # order as the PDF and the mailing. The number is displayed; the badge is its level.
     fm_keys = list(failure_modes.keys())
-    fm_scores = {k: float(row[f"{k}_30d"]) if f"{k}_30d" in row.index and pd.notna(row[f"{k}_30d"]) else 0.0 for k in fm_keys}
-    dominant_mode = max(fm_scores, key=fm_scores.get) if fm_scores else fm_keys[0]
+    fm_scores = {k: float(row[k]) if k in row.index and pd.notna(row[k]) else 0.0 for k in fm_keys}
+    dominant_mode = _dominant_mode(fm_keys, fm_scores, unit_levels)
     dominant_label = failure_modes[dominant_mode]
 
     # KPIs
-    ranking_val = float(row["ranking"])
-    ranking_30d_val = float(row.get("avg_ranking_30d", 0))
+    ranking_7d_val = float(row.get("avg_ranking_7d", float("nan")))
+    ranking_90d_val = float(row.get("ranking_acum_90d", float("nan")))
 
     df_unit = df[df["Unit"] == unit].sort_values("Fecha")
     last_evidence_date = df_unit["Fecha"].max() if not df_unit.empty else None
@@ -545,138 +825,117 @@ def render_initial_content(unit, df, df_latest, component="motor", client=None):
     # subview (dashboard/callbacks/predictive_callbacks.py's
     # update_unit_banner) — not repeated here as a KPI.
     kpis = [
-        _kpi_card("Ranking actual", f"{ranking_val:.0f}", _ranking_color(ranking_val), "escala 0-100"),
-        _kpi_card("Riesgo acum. 30d", f"{ranking_30d_val:.1f}", _ranking_color(ranking_30d_val), "índice histórico"),
-        _kpi_card("Modo dominante", dominant_label, "#7C3AED", f"Score: {fm_scores[dominant_mode]:.1f}"),
-        _kpi_card("Última evidencia", last_date_str, "#6B7280", "fecha más reciente"),
+        _risk_tile(t("tab_predictive_evidence.riesgo_acum_90d"), ranking_90d_val, t("tab_predictive_evidence.indice_historico")),
+        _risk_tile(t("tab_predictive_evidence.ranking_7_dias"), ranking_7d_val, t("tab_predictive_evidence.escala_0_100")),
+        _risk_trend_card(ranking_7d_val, ranking_90d_val),
+        _dominant_mode_card(dominant_label, fm_scores[dominant_mode],
+                            None if sin_datos else _latest_mode_level(unit_levels, dominant_mode)),
     ]
 
     # Fleet charts
-    scatter_fig = create_fleet_scatter(latest, unit, STATUS_COLORS, 30.0)
+    # Left: daily status calendar of every mode this unit has data for
+    # (`failure_modes` is data-driven). The window ends at the component's
+    # latest date, not the unit's, so a unit that stopped reporting shows
+    # trailing "Sin datos" instead of looking current.
+    calendar_fig = create_mode_status_calendar(
+        df_unit, failure_modes, df["Fecha"].max(), CALENDAR_DAYS, risk_levels=unit_levels,
+    )
     bar_fig = create_comparative_bars(row, latest, failure_modes)
 
-    # AI analysis: `mode_failure_analisis` (Data Contract v2.3, formerly
-    # `failure_mode_diagnosis`) is the published contract - one row per unit x
-    # flagged mode, worst mode first via the modos_ordenados join (see
-    # predictive_v2.get_unit_mode_failure_analisis and
-    # documentation/predictive/predictive_data_contracts.md §3). Falls back to
-    # `unit_failure_analisis` (formerly `analisis_inteligente`, now live and
-    # partitioned rather than a frozen flat file) for units with no flagged
-    # mode this week, then to the deprecated flat `analisis_inteligente.parquet`
-    # for clients/components not yet on the new layout, then to the rule-based
-    # insight engine when none of those has narrative content.
-    diag_rows = predictive_v2.get_unit_mode_failure_analisis(client, component, unit) if client else pd.DataFrame()
-    diag_row = diag_rows.iloc[0] if not diag_rows.empty else None
-
-    ai_section = None
-    if diag_row is not None:
-        analysis_status = str(diag_row.get("analysis_status", "")).strip().lower()
-        if analysis_status == "error":
-            # Never surface raw exception text to the user - documented
-            # incident: a BadRequestError string once ended up rendered in a
-            # unit's report. Show a generic interface message instead of
-            # trusting probable_cause/recommended_actions' contents.
-            ai_section = html.Div(
-                create_ai_analysis_panel(
-                    None,
-                    "El analisis para este modo no pudo generarse esta semana.",
-                    None,
-                ),
-                style={"marginBottom": "1.5rem"},
-            )
-        else:
-            header_text = "Analisis Inteligente"
-            if analysis_status == "fallback_rules":
-                # Model was unavailable upstream and this came from fixed
-                # rules instead - flag it visually so it doesn't read as more
-                # precise than it is.
-                header_text = "Analisis Inteligente (basado en reglas)"
-            ai_section = html.Div(
-                create_ai_analysis_panel(
-                    diag_row.get("diagnostico"),
-                    diag_row.get("probable_cause"),
-                    diag_row.get("recommended_actions"),
-                    header_text=header_text,
-                ),
-                style={"marginBottom": "1.5rem"},
-            )
-    else:
-        df_unit_analisis = predictive_v2.load_unit_failure_analisis(client, component) if client else pd.DataFrame()
-        if df_unit_analisis.empty:
-            # Not on the new layout yet for this client/component - last
-            # resort is the deprecated frozen snapshot.
-            df_unit_analisis = load_analisis_inteligente(client) if client else pd.DataFrame()
-        ai_row = _get_unit_ai_analysis(df_unit_analisis, unit) if client else None
-        _narrative_cols = ("diagnostico", "causa_probable", "acciones")
-        has_narrative = (
-            ai_row is not None
-            and all(col in ai_row.index for col in _narrative_cols)
-            and str(ai_row.get("analisis_fuente", "")).strip().lower() != "omitida"
-            and any(pd.notna(ai_row.get(col)) and str(ai_row.get(col)).strip() for col in _narrative_cols)
-        )
-        if has_narrative:
-            ai_section = html.Div(
-                create_ai_analysis_panel(
-                    ai_row.get("diagnostico"),
-                    ai_row.get("causa_probable"),
-                    ai_row.get("acciones"),
-                ),
-                style={"marginBottom": "1.5rem"},
-            )
-
-    if ai_section is None:
-        # No narrative diagnosis on file for this unit in either the current
-        # contract or the legacy table (source 1/2 both empty) - show the
-        # same Diagnostico/Causa probable/Acciones layout as source 1 rather
-        # than the rule-based insight panel, so the card's shape never
-        # changes across units; create_ai_analysis_panel already renders
-        # "No disponible" for each column when passed None.
-        ai_section = html.Div(
-            create_ai_analysis_panel(None, None, None),
-            style={"marginBottom": "1.5rem"},
-        )
+    aviso = None # _aviso_textos_desfasados(client, component, unit, unit_levels)
+    ai_section = html.Div(
+        [create_ai_analysis_panel(**_resolve_unit_ai_panel(client, component, unit))]
+        + ([html.P([html.I(className="fas fa-exclamation-triangle me-1"), aviso],
+                   className="text-warning small mt-2 mb-0")] if aviso else []),
+        style={"marginBottom": "1.5rem"},
+    )
 
     return html.Div([
         # KPIs
         html.Div([
             html.Div([
-                html.H4([html.I(className="fas fa-tachometer-alt me-2"), "Resumen de Condición"],
+                html.H4([html.I(className="fas fa-tachometer-alt me-2"), t("tab_predictive_evidence.resumen_de_condicion")],
                         className="text-primary mb-2"),
-                html.P(f"Indicadores principales de riesgo de la unidad {unit}", className="text-muted mb-3"),
+                html.Div([
+                    html.P(t("tab_predictive_evidence.indicadores_principales_de_riesgo_de_la", unit=unit), className="text-muted mb-0"),
+                    html.Span([
+                        html.I(className="far fa-clock me-1"),
+                        t("tab_predictive_evidence.ultima_evidencia") + ": ",
+                        html.Strong(last_date_str),
+                    ], className="ev-meta"),
+                ], className="ev-subtitle-row mb-3"),
             ]),
-            html.Div(kpis, className="kpi-row"),
+            html.Div(kpis, className="kpi-row ev-kpi-row"),
         ], className="card shadow-sm", style={"marginBottom": "1.5rem"}),
 
         # AI analysis
         ai_section,
 
-        # Fleet comparison
+        # Failure mode comparison
         html.Div([
             html.Div([
-                html.H4([html.I(className="fas fa-chart-line me-2"), "Comparación Flota"],
+                html.H4([html.I(className="fas fa-chart-line me-2"), t("tab_predictive_evidence.comparacion_modo_de_falla")],
                         className="text-primary mb-3 mt-4 pb-2 border-bottom"),
-                html.P("Análisis de posición de la unidad respecto al resto de equipos", className="text-muted mb-3"),
+                html.P(t("tab_predictive_evidence.estado_de_cada_modo_de_falla_de"), className="text-muted mb-3"),
             ]),
             html.Div([
                 html.Div([
                     html.Div([
-                        html.Span([html.I(className="fas fa-dot-circle me-1"), "Posición en la flota"],
+                        html.Span([html.I(className="fas fa-calendar-alt me-1"), t("tab_predictive_evidence.calendario_de_estado")],
                                   className="card-subtitle fw-500"),
-                        html.Span("Ranking actual vs riesgo acumulado 30 días",
+                        html.Span(t("tab_predictive_evidence.estado_diario_por_modo_de_falla", days=CALENDAR_DAYS),
                                   style={"fontSize": "11px", "color": "var(--text-light)"}),
                     ], style={"marginBottom": "8px"}),
-                    dcc.Graph(figure=scatter_fig, config={"displayModeBar": False}),
+                    dcc.Graph(figure=calendar_fig, config={"displayModeBar": False})
+                    if calendar_fig is not None else
+                    # Scores without `risk_level` (a run that predates it) are not a calendar:
+                    # the status is never rebuilt from the numbers, and the message says why.
+                    html.P(t("tab_predictive_evidence.no_hay_datos_de_riesgo_para_esta_unidad"
+                             if df_unit.empty or not unit_levels.empty else
+                             "tab_predictive_evidence.sin_nivel_de_riesgo_publicado"),
+                           className="text-muted text-center", style={"padding": "40px"}),
                 ], className="card shadow-sm", style={"padding": "16px"}),
                 html.Div([
                     html.Div([
-                        html.Span([html.I(className="fas fa-chart-bar me-1"), "Perfil de riesgo"],
+                        html.Span([html.I(className="fas fa-chart-bar me-1"), t("tab_predictive_evidence.perfil_de_riesgo")],
                                   className="card-subtitle fw-500"),
-                        html.Span("Comparación por modo de falla vs promedio de la flota",
+                        html.Span(t("tab_predictive_evidence.comparacion_por_modo_de_falla_vs"),
                                   style={"fontSize": "11px", "color": "var(--text-light)"}),
                     ], style={"marginBottom": "8px"}),
                     dcc.Graph(figure=bar_fig, config={"displayModeBar": False}),
                 ], className="card shadow-sm", style={"padding": "16px"}),
             ], className="ev-two-col"),
+        ], className="card shadow-sm", style={"marginBottom": "1.5rem", "padding": "20px"}),
+    ])
+
+
+def _render_accumulated_wear_evidence(unit, label, score, component, client):
+    """Evidence panel for `accumulated_wear_risk`: the cumulative wear-metal
+    curves from `oil_meter_history`, per component life (`ciclo_motor`). None
+    of the oil/telemetry sections apply to this mode, so none are rendered."""
+    df_meter = predictive_v2.load_latest_cycle_oil_meter_history(client, component, unit) if client else pd.DataFrame()
+    fig = create_accumulated_wear_chart(df_meter, predictive_v2.WEAR_METAL_SUFFIX)
+
+    if fig is not None:
+        body = dcc.Graph(figure=fig, config={"displayModeBar": False})
+    else:
+        body = html.P(t("tab_predictive_evidence.no_hay_historial_de_desgaste_acumulado"),
+                      className="text-muted text-center", style={"padding": "40px"})
+
+    score_text = (t("tab_predictive_evidence.puntaje_actual", score=f"{score:.1f}") if score is not None
+                  else t("tab_predictive_evidence.puntaje_actual_sin_datos"))
+    return html.Div([
+        html.Div([
+            html.Div([
+                html.H4([html.I(className="fas fa-chart-line me-2"), t("tab_predictive_evidence.evidencia_de_desgaste_acumulado")],
+                        className="text-primary mb-3 mt-4 pb-2 border-bottom"),
+                html.P(f"{label} — {score_text}", className="text-muted mb-2"),
+            ]),
+            html.Div([
+                html.I(className="fas fa-info-circle me-1"),
+                t("tab_predictive_evidence.totales_acumulados_de_metales_de_desgaste"),
+            ], className="text-muted", style={"fontSize": "11px", "fontStyle": "italic", "marginBottom": "12px"}),
+            body,
         ], className="card shadow-sm", style={"marginBottom": "1.5rem", "padding": "20px"}),
     ])
 
@@ -687,13 +946,17 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
     failure_modes = resolve_failure_modes(component, client)
 
     if not failure_mode or failure_mode not in failure_modes:
-        return html.Div(html.P("Seleccione un modo de falla válido.", className="text-muted text-center", style={"padding": "40px"}))
+        return html.Div(html.P(t("tab_predictive_evidence.seleccione_un_modo_de_falla_valido"), className="text-muted text-center", style={"padding": "40px"}))
 
     selected_label = failure_modes[failure_mode]
     row = df_latest[df_latest["Unit"] == unit]
     if row.empty:
-        return html.Div(html.P("No hay datos disponibles.", className="text-muted text-center", style={"padding": "40px"}))
+        return html.Div(html.P(t("tab_predictive_evidence.no_hay_datos_disponibles"), className="text-muted text-center", style={"padding": "40px"}))
     row = row.iloc[0]
+
+    if failure_mode == ACCUMULATED_WEAR_MODE:
+        score = float(row[failure_mode]) if failure_mode in row.index and pd.notna(row[failure_mode]) else None
+        return _render_accumulated_wear_evidence(unit, selected_label, score, component, client)
 
     fm_keys = list(failure_modes.keys())
     fm_scores = {k: float(row[k]) if k in row.index and pd.notna(row[k]) else 0.0 for k in fm_keys}
@@ -702,7 +965,7 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
 
     # Oil evidence
     oil_vars = get_oil_variables_for_mode(failure_mode, component, client)
-    oil_subtitle = f"Variables asociadas a {selected_label}"
+    oil_subtitle = t("tab_predictive_evidence.variables_asociadas_a", selected_label=selected_label)
 
     # df_unit is the risk-scores-derived wide frame shared with Predictivo >
     # Resumen: components still on the legacy CSV format carry forward-filled
@@ -736,13 +999,13 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
 
     # Telemetry evidence
     telem_signals = get_telemetry_signals_for_mode(failure_mode, component, client)
-    telem_subtitle = f"Alertas operacionales asociadas a {selected_label}"
+    telem_subtitle = t("tab_predictive_evidence.alertas_operacionales_asociadas_a", selected_label=selected_label)
 
     if not df_unit.empty:
         fecha_fin = df_unit["Fecha"].max()
         fecha_inicio = fecha_fin - pd.Timedelta(days=90)
         df_unit_90d = df_unit[df_unit["Fecha"] >= fecha_inicio]
-        window_text = f"⏱️ Ventana: {fecha_inicio.strftime('%d %b %Y')} – {fecha_fin.strftime('%d %b %Y')}"
+        window_text = t("tab_predictive_evidence.ventana", fecha_inicio_strft=fecha_inicio.strftime('%d %b %Y'), fecha_fin_strftime=fecha_fin.strftime('%d %b %Y'))
     else:
         df_unit_90d = df_unit
         window_text = ""
@@ -759,12 +1022,8 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
         if use_long_signal:
             df_signal_all = predictive_v2.load_signal_daily_status(client, component)
             if not df_signal_all.empty and "Unit" in df_signal_all.columns:
-                df_signal_unit = df_signal_all[df_signal_all["Unit"] == unit]
-                if not df_signal_unit.empty:
-                    fecha_fin_sig = df_signal_unit["Fecha"].max()
-                    df_signal_unit = df_signal_unit[
-                        df_signal_unit["Fecha"] >= fecha_fin_sig - pd.Timedelta(days=90)
-                    ]
+                # the same window the raw-evidence export reads (predictive_evidence_export)
+                df_signal_unit = telemetry_window(df_signal_all[df_signal_all["Unit"] == unit])
 
         charts = []
         for signal in telem_signals:
@@ -775,9 +1034,9 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
             if fig:
                 charts.append(html.Div([dcc.Graph(figure=fig, config={"displayModeBar": False})], style={"marginBottom": "20px"}))
         telem_charts = html.Div(charts) if charts else html.P(
-            "No hay alertas registradas en los últimos 90 días.", style={"color": "var(--text-muted)", "fontSize": "13px"})
+            t("tab_predictive_evidence.no_hay_alertas_registradas_en_los"), style={"color": "var(--text-muted)", "fontSize": "13px"})
     else:
-        telem_charts = html.P("Este modo de falla no tiene señales de telemetría asociadas.",
+        telem_charts = html.P(t("tab_predictive_evidence.este_modo_de_falla_no_tiene"),
                               style={"color": "var(--text-muted)", "fontSize": "13px"})
         window_text = ""
 
@@ -791,7 +1050,7 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
         # Oil evidence
         html.Div([
             html.Div([
-                html.H4([html.I(className="fas fa-oil-can me-2"), "Evidencia Tribológica"],
+                html.H4([html.I(className="fas fa-oil-can me-2"), t("tab_alerts_detail.evidencia_tribologica")],
                         className="text-primary mb-3 mt-4 pb-2 border-bottom"),
                 html.P(oil_subtitle, className="text-muted mb-3"),
             ]),
@@ -799,30 +1058,30 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
             html.Div([
                 html.Div([
                     html.I(className="fas fa-filter me-2", style={"color": "#0891B2"}),
-                    html.Span("Variables de aceite:", className="fw-500", style={"fontSize": "13px"}),
+                    html.Span(t("tab_predictive_evidence.variables_de_aceite"), className="fw-500", style={"fontSize": "13px"}),
                 ], style={"display": "flex", "alignItems": "center", "marginBottom": "8px"}),
                 dcc.Dropdown(
                     id="predictive-oil-var-selector",
                     options=oil_var_options,
                     value=oil_var_defaults,
                     multi=True,
-                    placeholder="Seleccionar variables de aceite...",
+                    placeholder=t("tab_predictive_evidence.seleccionar_variables_de_aceite"),
                     className="mb-3",
                     style={"fontSize": "13px"},
                 ),
                 html.P([
                     html.I(className="fas fa-info-circle me-1"),
-                    "Si seleccionas 1 sola variable, se muestran sus límites disponibles."
+                    t("tab_predictive_evidence.si_seleccionas_1_sola_variable_se")
                 ], className="text-muted", style={"fontSize": "11px", "fontStyle": "italic", "marginBottom": "12px"}),
             ], style={"marginBottom": "8px"}),
             # Hidden stores for oil chart callback
             dcc.Store(id="predictive-oil-range-store", data=oil_range_val),
-            html.Span([html.I(className="fas fa-calendar-alt me-1"), "Ventana: últimos 90 días"],
+            html.Span([html.I(className="fas fa-calendar-alt me-1"), t("tab_predictive_evidence.ventana_ultimos_90_dias")],
                       className="text-muted", style={"fontSize": "11px", "display": "inline-block", "marginBottom": "8px"}),
             # Dynamic oil chart (updated by callback)
             html.Div(id="predictive-oil-chart-container", style={"marginBottom": "24px"}),
             html.Div([
-                html.Span([html.I(className="fas fa-table me-1"), "Resumen de variables"],
+                html.Span([html.I(className="fas fa-table me-1"), t("tab_predictive_evidence.resumen_de_variables")],
                           className="fw-500", style={"fontSize": "13px", "display": "block", "marginBottom": "8px"}),
                 oil_table,
             ]),
@@ -831,7 +1090,7 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
         # Telemetry evidence
         html.Div([
             html.Div([
-                html.H4([html.I(className="fas fa-signal me-2"), "Evidencia de Telemetría"],
+                html.H4([html.I(className="fas fa-signal me-2"), t("tab_alerts_detail.evidencia_de_telemetria")],
                         className="text-primary mb-3 mt-4 pb-2 border-bottom"),
                 html.P(telem_subtitle, className="text-muted mb-2"),
             ]),
@@ -839,7 +1098,7 @@ def render_detailed_evidence(unit, df, df_latest, failure_mode, component="motor
                 html.Div(window_text, style={"fontSize": "11px", "color": "var(--text-muted)", "marginBottom": "4px"}),
                 html.Div([
                     html.I(className="fas fa-info-circle me-1"),
-                    "Las tasas representan el porcentaje del tiempo en alerta dentro de cada estado operacional"
+                    t("tab_predictive_evidence.las_tasas_representan_el_porcentaje_del")
                 ], className="text-muted", style={"fontSize": "11px", "fontStyle": "italic", "marginBottom": "12px"}),
             ]),
             telem_charts,
@@ -861,25 +1120,25 @@ def layout(client: str, component: str):
         return html.Div([
             html.Div([
                 html.I(className="fas fa-microscope me-3"),
-                f"Predictivo — {component.title()} — Evidencia"
+                t("tab_predictive_evidence.predictivo_evidencia", component_title=component.title())
             ], className="page-title", style={"display": "flex", "alignItems": "center"}),
-            html.P(f"No hay datos predictivos disponibles para {component}.",
+            html.P(t("tab_predictive_component.no_hay_datos_predictivos_disponibles_para", component=component),
                    className="text-muted", style={"padding": "40px", "textAlign": "center"})
         ])
 
     # Load component data
     df, df_latest = _load_component_data(filepath, component, client)
     units = sorted(df["Unit"].unique()) if df is not None else []
-    failure_mode_options = get_failure_mode_options(component, client)
+    failure_mode_options = resolve_failure_mode_options(component, client)
 
     return html.Div([
         # Page header
         html.Div([
             html.Div([
                 html.I(className="fas fa-microscope me-2"),
-                f"Evidencia por Unidad — {component.title()}"
+                t("tab_predictive_evidence.evidencia_por_unidad", component_title=component.title())
             ], className="page-title", style={"display": "flex", "alignItems": "center"}),
-            html.Div(f"Análisis detallado de riesgo, aceite y telemetría — {component}", className="page-subtitle"),
+            html.Div(t("tab_predictive_evidence.analisis_detallado_de_riesgo_aceite_y", component=component), className="page-subtitle"),
         ], style={"marginBottom": "16px"}),
 
         # Header with unit selector
@@ -901,22 +1160,8 @@ def layout(client: str, component: str):
         # KPIs and fleet (updated by callback)
         html.Div(id="predictive-ev-initial-content", className="mt-4"),
 
-        # Failure mode selector
-        html.Div([
-            html.Div([
-                html.H5([html.I(className="fas fa-cogs me-2"), "Seleccionar Modo de Falla"], className="mb-2"),
-                html.P("Elige un modo de falla para ver evidencia detallada de aceite y telemetría",
-                       className="text-muted mb-2", style={"fontSize": "12px"}),
-            ]),
-            dcc.Dropdown(
-                id="predictive-ev-failure-mode",
-                options=failure_mode_options,
-                value=None,
-                clearable=False,
-                className="ev-unit-dropdown",
-                style={"marginTop": "8px"}
-            ),
-        ], className="card shadow-sm", style={"marginBottom": "1.5rem", "padding": "16px"}),
+        # Failure mode selector, with the raw-evidence (.xlsx) downloads beside it
+        failure_mode_selector_card(failure_mode_options, units[0] if units else None),
 
         # Detailed evidence (updated by callback)
         html.Div(id="predictive-ev-detailed-content"),

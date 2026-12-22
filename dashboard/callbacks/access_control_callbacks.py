@@ -9,6 +9,8 @@ navigation, whether the requested page can be shown:
 
 - "/" (root) resolves to the client's first enabled service (spec 2.7).
 - "/admin/*" requires the admin role, independent of client services.
+- "/evaluation/*" (Evaluación IA) requires a role allowed by src/data/ai_evaluation_access.py (admin today), checked on the server from
+  the verified session, independent of client services. Without this branch an unknown route is let through (see below).
 - any other known service route requires the currently selected client to
   have that service enabled (config/client_services.py::is_service_enabled).
 - a service enabled but marked "dummy" for the client redirects to the
@@ -23,8 +25,11 @@ import dash
 from dash import Input, Output, State
 from dash.exceptions import PreventUpdate
 
-from dashboard.auth import is_admin
-from dashboard.services_registry import first_enabled_service_path, resolve_service_id_for_pathname
+from dashboard.auth import allowed_clients, is_admin
+from dashboard.services_registry import (
+    EVALUATION_ROUTE_PREFIX, LEGACY_USER_ACTIVITY_PATH, NAV_PATHS, first_enabled_service_path, resolve_service_id_for_pathname,
+)
+from src.data.ai_evaluation_access import can_evaluate
 from config.client_services import is_service_dummy, is_service_enabled
 from src.utils.logger import get_logger
 
@@ -45,8 +50,12 @@ def register_access_control_callbacks(app: dash.Dash) -> None:
             raise PreventUpdate
 
         rel_path = dash.strip_relative_path(pathname) or ""
-        user_clients = user_data.get("clients", [])
-        effective_client = selected_client or (user_clients[0] if user_clients else None)
+        # The selector is admin-only in the UI, but the value it carries comes from the
+        # browser: only honour a client the user is actually granted.
+        user_clients = allowed_clients(user_data)
+        effective_client = selected_client if selected_client in user_clients else (
+            user_clients[0] if user_clients else None
+        )
 
         def _fallback():
             target = first_enabled_service_path(effective_client)
@@ -60,6 +69,16 @@ def register_access_control_callbacks(app: dash.Dash) -> None:
 
         if rel_path.startswith("admin"):
             if not is_admin(user_data):
+                logger.warning(f"Blocked non-admin access to '{rel_path}' for user {user_data.get('username')}")
+                return _fallback()
+            if rel_path == LEGACY_USER_ACTIVITY_PATH.strip("/"):
+                # Renamed section: only the pathname changes, so the Location keeps its
+                # `search` and bookmarks such as ?client=cda&period=7 survive the redirect.
+                return dash.get_relative_path(NAV_PATHS["admin-user-registry"])
+            raise PreventUpdate
+
+        if rel_path == EVALUATION_ROUTE_PREFIX or rel_path.startswith(EVALUATION_ROUTE_PREFIX + "/"):
+            if not can_evaluate(user_data):
                 logger.warning(f"Blocked non-admin access to '{rel_path}' for user {user_data.get('username')}")
                 return _fallback()
             raise PreventUpdate

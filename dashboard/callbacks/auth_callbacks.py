@@ -2,6 +2,7 @@
 Authentication callbacks for Multi-Technical-Alerts dashboard.
 """
 
+from src.i18n import t
 from dash import Input, Output, State, html
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
@@ -14,7 +15,7 @@ from dashboard.auth import (
     resolve_authenticated_username,
     should_process_login,
 )
-from src.utils.auth_event_logger import log_authentication_event
+from src.auth_events.writer import record_login
 import logging
 
 logger = logging.getLogger(__name__)
@@ -52,20 +53,19 @@ def register_auth_callbacks(app):
         
         if not username or not password:
             logger.warning("Login attempt with empty username or password")
-            return None, "Por favor ingrese usuario y contraseña", True
+            return None, t("login.error_empty"), True
         
         user = authenticate_user(username, password)
         
         if user:
             logger.info(f"Login successful for user: {username}")
-            user_clients = user.get('clients') or []
-            log_authentication_event(username, client_id=user_clients[0] if user_clients else None)
+            record_login(username)  # one login event; fire-and-forget, never raises (TR-1)
             flask_session["dashboard_user"] = username
             return add_identity_proof(user), "", False
         else:
             logger.warning(f"Login failed for user: {username}")
             flask_session.pop("dashboard_user", None)
-            return None, "Usuario o contraseña inválidos", True
+            return None, t("login.error_invalid"), True
     
     
     @app.callback(

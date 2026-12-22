@@ -6,6 +6,7 @@ to the local data folder.
 """
 
 import os
+import re
 import boto3
 from pathlib import Path
 from typing import Optional
@@ -16,6 +17,16 @@ from dotenv import load_dotenv
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Keys the dashboard never reads and the mirror skips (and removes if a copy is already local).
+# signals_minute: the minute-level telemetry the telemetry ETL publishes for the alerts flow (evidence of
+# its pre-alerts, D-97). It is by far the heaviest folder of a telemetry root; the health views read
+# signal_daily instead.
+EXCLUDED_KEYS = (re.compile(r"(^|/)telemetry/[^/]+/silver/signals_minute/"),)
+
+
+def is_excluded(relative_path: str) -> bool:
+    return any(pattern.search(relative_path) for pattern in EXCLUDED_KEYS)
 
 
 class S3Downloader:
@@ -59,7 +70,7 @@ class S3Downloader:
             prefix: S3 prefix (folder path)
 
         Returns:
-            List of dicts with 'Key' and 'Size' for each object
+            List of dicts with the key, size and S3 modification time for each object
         """
         try:
             objects = []
@@ -70,7 +81,11 @@ class S3Downloader:
                     for obj in page['Contents']:
                         # Skip folders (objects ending with /)
                         if not obj['Key'].endswith('/'):
-                            objects.append({'Key': obj['Key'], 'Size': obj['Size']})
+                            objects.append({
+                                'Key': obj['Key'],
+                                'Size': obj['Size'],
+                                'LastModified': obj.get('LastModified'),
+                            })
 
             logger.info(f"Found {len(objects)} objects with prefix '{prefix}'")
             return objects
@@ -82,7 +97,7 @@ class S3Downloader:
             logger.error(f"Error listing objects: {e}")
             raise
     
-    def download_file(self, s3_key: str, local_path: Path) -> bool:
+    def download_file(self, s3_key: str, local_path: Path, modified_at=None) -> bool:
         """
         Download a single file from S3.
         
@@ -122,6 +137,13 @@ class S3Downloader:
                 s3_key, 
                 local_path_str
             )
+
+            # Preserve the source object's timestamp. The folder sync uses it
+            # alongside the size so same-size objects (such as latest.json
+            # pointers) are refreshed when S3 has a newer version.
+            if modified_at is not None:
+                modified_timestamp = modified_at.timestamp()
+                os.utime(local_path_str, (modified_timestamp, modified_timestamp))
             
             logger.debug(f"Downloaded: {s3_key} -> {local_path}")
             return True
@@ -143,7 +165,8 @@ class S3Downloader:
         preserve_structure: bool = True
     ) -> dict:
         """
-        Sync all files from an S3 folder to local directory, based on file size.
+        Sync all files from an S3 folder to local directory, based on file size
+        and the remote modification time when available.
 
         Downloads new files, re-downloads files whose size differs from the
         local copy, skips files whose size matches, and deletes local files
@@ -172,6 +195,7 @@ class S3Downloader:
         downloaded_count = 0
         skipped_count = 0
         failed_count = 0
+        excluded_count = 0
         remote_local_paths = set()
 
         for obj in tqdm(objects, desc="Syncing files"):
@@ -185,16 +209,23 @@ class S3Downloader:
                 # Flatten the structure (extract just the filename)
                 relative_path = os.path.basename(s3_key)
 
+            if is_excluded(relative_path):
+                excluded_count += 1
+                continue
+
             local_path = local_dir / relative_path
             remote_local_paths.add(local_path.resolve())
 
             needs_download = True
             if local_path.exists():
-                if local_path.stat().st_size == s3_size:
-                    needs_download = False
+                local_stat = local_path.stat()
+                if local_stat.st_size == s3_size:
+                    modified_at = obj.get('LastModified')
+                    if modified_at is None or local_stat.st_mtime >= modified_at.timestamp():
+                        needs_download = False
 
             if needs_download:
-                if self.download_file(s3_key, local_path):
+                if self.download_file(s3_key, local_path, obj.get('LastModified')):
                     downloaded_count += 1
                 else:
                     failed_count += 1
@@ -218,7 +249,8 @@ class S3Downloader:
             "downloaded": downloaded_count,
             "skipped": skipped_count,
             "deleted": deleted_count,
-            "failed": failed_count
+            "failed": failed_count,
+            "excluded": excluded_count,
         }
 
         logger.info(
@@ -242,13 +274,12 @@ def main():
     BUCKET_NAME = os.getenv("BUCKET_NAME")
     ACCESS_KEY = os.getenv("ACCESS_KEY")
     SECRET_KEY = os.getenv("SECRET_KEY")
-    STAGE_NAME = os.getenv("STAGE_NAME") # Only defined when deployed to the cloud
     S3_PREFIX = "MultiTechnique Alerts/"
     
     if not BUCKET_NAME:
         raise ValueError("BUCKET_NAME not found in .env file")
-    if not STAGE_NAME and (not ACCESS_KEY or not SECRET_KEY):
-        raise ValueError("ACCESS_KEY and SECRET_KEY not found in .env file")
+    # ACCESS_KEY/SECRET_KEY are optional: on AWS the task role provides credentials
+    # through boto3's default chain; locally they come from .env.
     
     local_data_dir = project_root / "data"
     

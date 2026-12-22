@@ -48,6 +48,24 @@ dashboard/callbacks/*.py  →  dashboard/components/*.py (charts/tables)  →  d
 Browser (Dash/React runtime)
 ```
 
+**Alerts are the one technique that is re-shaped on the way in.** `scripts/partition_alerts.py`
+splits `consolidated_alerts.csv` into Parquet partitions
+(`data/alerts/golden/{client}/{week}/file.parquet`), syncs them to S3, and every dashboard section
+that shows alerts (Alertas Vista General / Vista Detallada, Hot Sheet, Menace Control, Fleet
+overview, Unit summary), the alert-summary e-mail, the data-source chips, the source catalog probe and
+the Campbell AI assistant reads the partitions (only the weeks its filters or time window touch, except
+Campbell AI, which loads the whole history from them). See §5 ("Partitioned alerts") for the layout,
+the schedule and the sync. **The CSV is read only by the partitioner** (`scripts/partition_alerts.py`
+with its builders). `scripts/translate_text_fields.py` is a producer of the CSV (it rewrites it upstream),
+not a reader.
+
+**The per-alert telemetry is partitioned the same way.** The wide telemetry CSV of each client
+(`data/telemetry/golden/{client}/`, sensor readings, limits and GPS around every alert) is read **only
+by `scripts/partition_alerts.py`**, which writes `data/alerts/golden/{client}/{week}/telemetry.parquet`
+(+ `_telemetry_index.parquet`) in the same weekly run. The dashboard (*Evidencia de Telemetría*, the
+data-source chip and catalog probe) and the Campbell AI assistant read those partitions and never the
+CSV. See §5, "Partitioned alert telemetry".
+
 If a page shows no data, the first two questions are always: (1) does `data/{technique}/golden/{client}/`
 actually contain the expected file, and (2) does the logged-in user's client list include that client.
 
@@ -61,6 +79,7 @@ actually contain the expected file, and (2) does the logged-in user's client lis
 | `config/` | Runtime settings (`settings.py`) and user accounts (`users.py`) | Yes, for config/access changes |
 | `src/` | Data access layer: loaders, transformers, schemas, S3 sync, logging | Yes, when data-loading logic needs to change |
 | `data/` | Local copy of Gold/Silver-layer files, organized by technique/layer/client | Usually not — this is synced/mounted data, not source |
+| `scripts/` | Operational scripts. `partition_alerts.py` builds the partitioned alerts and the partitioned alert telemetry (§5); it is a manual tool, the app schedules it (`src/data/partition_scheduler.py`) | Yes, when the partitioning/schedule changes |
 | `documentation/` | Per-technique data contracts and design docs (source of truth for data shape) | Read frequently, edit when contracts/features change |
 | `ai_docs/` | Dev-authored implementation notes/specs from past feature work | Read for historical context; treat as informal, may be stale |
 | `notebooks/` | Jupyter notebooks used for one-off data exploration | Don't treat as production code; not imported by the app |
@@ -106,8 +125,26 @@ the actual `dash_table.DataTable` for each feature's main "general table" is bui
 the callback file, not in the sibling `_tables.py`:
 - Oil's fleet heatmap table (`fleet-heatmap-table`) is built in
   `dashboard/callbacks/machines_callbacks.py` (`update_fleet_heatmap_table`)
-- Telemetría's fleet status table (`telemetry-fleet-status-table`) is built in
-  `dashboard/callbacks/telemetry_callbacks.py` (`_fleet_status_table` / `update_fleet_overview`)
+- Monitor de Telemetría (2026-12 redesign) no longer uses a `dash_table.DataTable`: the fleet tiles and the
+  "Requieren Atención" table are plain HTML built in `dashboard/components/telemetry_health_ui.py` from the
+  pure view model `telemetry_health_view.fleet_model`; `update_fleet_overview` in
+  `dashboard/callbacks/telemetry_callbacks.py` only wires them
+- Monitor de Telemetría, Detalle de Unidad, evidence v2 (spec `telemetry_health_redesign_spec/req2`): the group card
+  (signal list + 14-day matrix) and the three evidence tabs (Tendencia, % Fuera del Límite, Distribución) are pure
+  functions in `dashboard/components/telemetry_health_evidence.py`, drawn by `telemetry_health_ui.py` and wired by
+  `render_group_and_verdict` / `update_evidence`. Zone percentages come only from `signal_daily` (D1, total over
+  total); the readings (D6: 10-minute medians of the weekly silver files
+  `telemetry/silver/{client}/Telemetry_Wide_With_States/Week{ww}Year{yyyy}.parquet`, read lazily for one unit and
+  one signal by `load_signal_series`) feed only the readings, the rolling median and the weekly ridgeline. Without D6 the
+  Tendencia tab is the v1.0 daily chart and Distribución is not offered
+- Evidence v3 (spec `telemetry_health_redesign_spec/telemetry_evidence_v3_spec`) corrects v2: there is no operating
+  state control. `fixed_state` (`src/data/telemetry_health.py`, priority `OPERATIONAL` then `POTENCIA`, never `ALL`)
+  picks the one state whose readings, limits and zones are drawn, because limits exist only on per-state
+  `signal_daily` rows. The `ALL` rows feed the percentages, the 14-day matrix, the strip, the "Datos recibidos" badge
+  and the right-hand columns of Distribución. Colours have two levels (Alerta = marginal only; Crítico = condemning +
+  critical). A day without minutes is never a zero: `dashboard/components/telemetry_health_nodata.py` turns runs of
+  such days into grey bands, the completeness row and the badge. Windows are 14/30/60/90 days; Distribución has a row
+  per day for 14 days and per week otherwise
 
 `dashboard/components/telemetry_tables.py` is dead code as of 2026-08 — its functions
 (`build_fleet_priority_table`, `build_system_risk_table`, `build_signal_overview_table`,
@@ -120,6 +157,70 @@ convention — header color, cell padding/font-size, status color palette, toolt
 tabs read as one system. If you touch one, check whether the other should be mirrored too. See
 [documentation/telemetry/dashboard_proposal.md](telemetry/dashboard_proposal.md) for the as-built
 notes on this.
+
+### Alertas → Vista General / Vista Detallada: the partitioned read path
+
+Both views read **only the `{week}/file.parquet` partitions their filters touch** and never open
+`consolidated_alerts.csv` (see §5, "Partitioned alerts"). The callbacks are in
+`dashboard/callbacks/alerts_callbacks.py`; the readers are `load_alerts_for_scope`,
+`load_alert_by_id` and `load_alert_index` in `src/data/loaders.py`.
+
+- **Vista General** — `Desde`/`Hasta` choose the weeks (every week that overlaps the range; the
+  row filters then trim to the exact range). A week file holds every unit, so `Unidad`, Sistema,
+  Señal-Trigger and the week click are all row filters on what was read. **Distribución por unidad**
+  and the Evolución temporal axis cover every unit even while some are selected (the selection is
+  only marked), so they are drawn from all the loaded rows (`prepare_scope_rows`, the light
+  preparation) while the KPIs, table, treemap and week chart use only the selected units' rows
+  (`prepare_alert_rows`, the per-row IA/evidence work).
+- **Vista Detallada** — opens with `Fecha desde` = the start of Vista General's "Últimas 4
+  semanas" window (`default_alert_dates()[0]`, same calculation), so opening it reads about five
+  weekly files. Clearing it ("Sin límite") reads the complete history. `Unidad`, `Sistema` and
+  `Con Tribología` are row filters on the loaded weeks; the *Buscar alerta* selector lists only the
+  loaded scope. A selected alert is read from its single week file, found through the index; an
+  alert reached from Vista General that lies outside the loaded weeks is fetched the same way, so it
+  stays selectable.
+- **Evidencia de Telemetría** (inside Vista Detallada) reads the selected alert's telemetry from
+  **its week's `telemetry.parquet`**, found through `_telemetry_index.parquet`
+  (`loaders.load_telemetry_alert_detail_for_alert` → `src/data/telemetry_partitions.py`): the index
+  and one week file are opened, never another week, and the original CSV is never read. Telemetry is
+  as fresh as the last weekly partition run; an alert (or week) without telemetry shows the same
+  "no hay datos de telemetría" message as before. See §5, "Partitioned alert telemetry".
+- **Filter options** (Unidad roster, Sistema list, Señal/Trigger list) are offered from the
+  *whole history*, as before, but read from `_alert_index.parquet` (one light row per alert)
+  instead of a partition scan. The catalog is cached by the index's mtime/size.
+- **Nothing is cached by the new read path.** Every filter change re-reads its week files (a few
+  milliseconds for the default window).
+### Hot Sheet, Menace Control, Fleet overview, Unit summary, e-mail, chips, Campbell AI: the same read path
+
+These consumers also read the partitions, through `src/data/alert_partitions.py` (by way of
+`src/data/loaders.py`), and never open the CSV. Each reads only the weeks its trailing window
+touches; the section's own `Timestamp >= cutoff` filter then trims to the exact range, so a
+window that starts mid-week gives the same rows the whole-history read gave.
+
+| Section | Reads | Loader calls |
+|---|---|---|
+| **Hot Sheet** (`hot_sheet_callbacks.py`) | the last 14 days (the widest window of the status rule: weeks that overlap it); the unit list is every unit of the history, from the index | `load_alerts_since`, `load_alert_units` |
+| **Menace Control** (`menace_control_callbacks.py`) | the trailing `days` chosen in the selector (30 / 60 / 90 / 180 / 365) | `load_alerts_since` |
+| **Fleet overview** (`fleet_overview.py`) | status: last 30 days; window counts: last 56 days, with every unit of the history listed (zeros when it has no recent alert); feed freshness: the newest week's `Timestamp` column only | `load_alerts_since`, `load_alert_units(dated_only=True)`, `latest_alert_timestamp` |
+| **Unit summary** (`unit_summary_content.py`) | the 30 days before the feed's newest alert (or before today, whichever `_reference_time` picks); the data date is the newest week's `Timestamp` column | `latest_alert_timestamp`, `load_alerts_since` |
+| **Alert-summary e-mail** (`src/mailing/alert_summary.py`) | the weeks its period touches, then the same slice and exact Chile-day filter as before | `load_alerts_for_scope` |
+| **Data-source chips / catalog probe** (`source_freshness.py`, `catalog.py`) | one column of the newest dated week's file (`alerts_consolidated` source); "missing" until the partitioner has run | `alert_partitions.newest_partition` |
+| **Campbell AI** (`src/campbell_ai/data.py`, dataset `alerts`) | every week (the whole history); the dataset path is `_alert_index.parquet`; cached by the newest mtime among index and partitions | `alert_partitions.read_scope`, `schema_columns`, `generation_ns` |
+
+`load_alerts_since` returns whole weeks of the same normalized frame as the Alertas loaders (EMIN
+evidence included). When the client has partitions but none overlaps the window it returns an
+*empty frame with the alert columns*, so "nothing in the window" (the section's "no alerts in N
+days" message) stays distinct from "the client has no alert data" (`client_has_alert_partitions`).
+
+**Freshness change.** These consumers used to show the CSV as it was at that moment; they now show
+the data of the last partition run: **every day at 08:00, 12:00, 16:00 and 20:00 for every client**
+(each run reconciles the CSV with the partitions; the alert-summary e-mails go out on Wednesday, Capstone 08:30 and EMIN 12:30; the app runs the partitioner itself, see §5). This was accepted as a decision (see
+`change_summary.md`). A running dashboard also needs the new partitions on its disk (shared data
+volume or the next startup sync, §2); the scheduled e-mail gets them from its pre-send S3 sync.
+
+The whole-CSV loader (`load_alerts_data`) no longer exists: every reader goes through the partition
+loaders. Tests that need "the history as the CSV had it" use `csv_history` in
+`tests/alert_partition_support.py`.
 
 ### Alertas → Detalle specifics: the sensor trends chart isn't shared with Telemetría
 
@@ -305,6 +406,181 @@ dashboard logic reads; the older `get_stewart_limits_path`/`get_stewart_limits_i
 (legacy three-limit `threshold_normal`/`threshold_alert`/`threshold_critic` shape) remain for
 backward compatibility only — see [documentation/oil/dashboard_documentation.md](oil/dashboard_documentation.md#-current-classification-behavior-v28).
 
+### Partitioned alerts (`data/alerts/golden/{client}/`)
+
+```
+consolidated_alerts.csv                     source; read by the partitioner (see change_summary.md for the other readers still open)
+{week}/file.parquet                         one file per Monday-week (all units), same columns as the CSV
+_alert_index.parquet                        one light row per alert: FusionID, UnitId, sistema, Trigger_Var, week, row_id
+_backfill_complete.json                     (S3 only) written when the full history was synced; gates the weekly sync
+backtest/, state/, other *.csv              untouched by the partitioner
+```
+
+- **`{week}`** is the ISO date of the **Monday** that starts the alert's week, computed on the
+  UTC-naive `Timestamp` with the `W-SUN` period the *Evolución temporal* chart uses
+  (`alert_partitions.week_starts`), e.g. `2026-10-19`, `2026-10-26`. A partition is exactly one bar
+  of that chart. Alerts with an unparseable timestamp go to `undated/`, read only when no date
+  bound is set.
+- **No unit level.** A week file holds every unit: a week is small (~90 alerts for capstone), so unit
+  folders only multiplied files and S3 requests (1,227 files / 17 MB vs 69 files / 1.75 MB) without
+  saving reads. `Unidad` is a row filter. If a client ever reaches tens of thousands of alerts a week,
+  the layout is confined to `alert_partitions.py` and the builder.
+- **Parquet content**: the CSV's columns, in order, with the dtypes the dashboard's own CSV reader
+  infers (`fast_io.read_csv`, so Polars in production); `Timestamp` stays the CSV's text and is
+  normalized by the same `to_utc_naive` as before. The source row numbers travel in the file's
+  key-value metadata (`alerts.source_row_ids`), so the reader restores the CSV's row order — and
+  with it the order of alerts that share a timestamp — without an extra column.
+- **Code**: `src/data/alert_partitions.py` (layout + read; no S3 imports),
+  `src/data/alert_partition_builder.py` (build, validation), `src/data/alert_partition_s3.py`
+  (sync), `scripts/partition_alerts.py` (manual CLI, **no schedule**), `src/data/partition_scheduler.py`
+  (the in-app schedule that runs the script, below).
+
+**The script — `python scripts/partition_alerts.py`**
+
+| Mode | What it does |
+|---|---|
+| *(default)* weekly run | For every client under `data/alerts/golden/` regenerates each partition whose content changed (including the in-progress week), removes partitions the CSV no longer yields, then **syncs to S3**. Exit 0 ok · 1 build/validation error · 2 S3 error. |
+| `--backfill` | The first execution, over all history. **Local only**; S3 sync is **off unless `--sync-s3`** is passed. `--validate` runs by default: row totals, column names, dtypes, values and week/unit placement are compared with the CSV before anything is pushed. |
+| `--backfill --sync-s3` | After validating locally: pushes the full history and writes `_backfill_complete.json`. |
+| `--verify-s3` | Read-only: compares S3 with the local partitions (keys, sizes, hashes, row counts). |
+
+- **Where it runs — inside the app, not in a container.** The partitioner is an internal job of the
+  dashboard process (`src/data/partition_scheduler.py`, started from `dashboard/app.py` right after the
+  mailing scheduler and with the same rules: **production only** — `DEPLOY_STATUS` = POC/production —,
+  a daemon thread polling every 30 s, `ALERT_PARTITIONS_SCHEDULER_ENABLED=false` switches it off). It is
+  **not** scheduled anywhere else: the `alerts-partitioner` service was removed from `docker-compose.yml`
+  (the Dockerfiles never carried a partitioner entry point) and the ECS/EventBridge rules
+  `cron(0 4 ? * WED *)` and `cron(30 10 ? * * *)` must not exist (they are AWS-side; nothing in the repo
+  creates them). `scripts/partition_alerts.py` has no `--schedule` any more: it is **only the manual
+  tool** (`--backfill`, `--validate`, `--sync-s3`, `--verify-s3`, `--client`, `--dataset`, or one run now).
+- **Schedule** (`America/Santiago`, every value an environment variable of the app):
+
+  | Job | When | Clients | Variables (default) |
+  |---|---|---|---|
+  | partition | **every day 08:00, 12:00, 16:00 and 20:00** (each slot is its own run, with its own marker `partitions_partition_HHMM_<date>.json`) | every client with a `consolidated_alerts.csv` (no client list: a new folder is picked up) | `ALERT_PARTITIONS_TIMES` (`08:00,12:00,16:00,20:00`), `ALERT_PARTITIONS_TIMEZONE`, `ALERT_PARTITIONS_REFRESH_SOURCE` (`true`) |
+
+  A run is due from its scheduled moment until `ALERT_PARTITIONS_GRACE_MINUTES` (15) later (a quick
+  restart still runs it; a longer outage is a missed run, never a catch-up). Also:
+  `ALERT_PARTITIONS_TIMEOUT_SECONDS` (3600), `ALERT_PARTITIONS_STATE_DIR` (`logs/partitions`).
+- **How a run happens.** The job starts `python scripts/partition_alerts.py` (the normal run: `--refresh-source` makes the local CSV the one S3 holds; each client is reconciled — the CSV against
+  the partitions and the index, by content — and only what differs is rebuilt; then the changes go to S3 and S3 is verified against
+  the local output; `--result-file` leaves the per-client outcome the e-mail gate reads) **in a subprocess**, so the heavy CSV
+  rebuild neither holds the GIL nor adds memory to the process serving requests: a dashboard request is never
+  blocked. Its log lines go into the app log (`partitioner | …`; `ERROR` lines as errors) and its exit status
+  (0 ok · 1 build/validation/incomplete client · 2 S3 sync or verification) is the outcome. S3 credentials/bucket/prefix come from the app's
+  environment (`BUCKET_NAME`, `ACCESS_KEY`/`SECRET_KEY` or the task role, `ALERT_PARTITIONS_S3_*`); the task
+  needs write access to the data volume and S3 `List/Get/Put/DeleteObject` on the prefix. The script's own
+  per-client lock file also keeps a manual run from overlapping a scheduled one.
+- **Exactly once, and the run status.** Each run claims a marker file
+  `logs/partitions/partitions_partition_{HHMM}_{date}.json` (one per slot; `O_CREAT | O_EXCL`, like the mailer's): whichever
+  worker/thread creates it runs the job, the others skip. The marker is then updated to `ok` / `failed`
+  (+ exit code, + how each client ended: `complete` / `repaired` / `incomplete`, and whether S3 matched) — this is the **run status** the e-mail reads. It protects workers and restarts that share
+  the `logs/` volume (one gunicorn process with 8 threads today); app tasks that do **not** share it would
+  each run the job (and each send the mailer's e-mail, which has the same limit).
+- **The e-mail waits for it.** The scheduled alert-summary e-mail (**capstone Wednesday 08:30**; **EMIN Wednesday
+  12:30**) checks, before building anything, the newest partitioner run scheduled at or before its send time that day
+  (08:00 for capstone, 12:00 for EMIN): it must have finished `ok` AND found that client complete
+  (`config.MAILING_PARTITION_DEPENDENCY` lists the clients; the run is chosen by the clock) — it does not rely on the
+  time gap. If the run failed, is still running (or was interrupted), never ran or the client was not complete in it, the e-mail is **not sent**, the reason is logged as an ERROR and recorded in the mailer's marker; no
+  retry, no alternative path. **Capstone's e-mail also needs alerts** (`config.MAILING_REQUIRE_ALERTS`): after that check and
+  the pre-send sync it counts the alerts of its period in the partitions and, if there are none, is not built or sent (ERROR
+  `… no alerts generated …`; also when the data cannot be read). EMIN is exempt: it generates alerts daily and not every day
+  has alerts. After a failed run, fix the cause and re-run `partition_alerts.py` by hand; the
+  missed e-mail is a manual send from the Mailing admin page.
+- **Reconciliation in every run** (`reconcile_client`): the alerts of the CSV are compared with the partitions and the index by *content* (same
+  FusionIDs, same rows, same order), not by bytes — a Parquet file's bytes depend on the pyarrow that wrote it. A match writes and uploads
+  nothing; otherwise only the affected partitions and the index are rebuilt, everything is read back and compared again, and the client
+  is logged `COMPLETE`, `REPAIRED` (how many alerts) or `INCOMPLETE` (the counts; nothing of it is pushed). The run ends by verifying S3
+  against the local output; a mismatch is exit status 2. `--refresh-source` first downloads the CSV when S3 holds a newer one.
+- **Idempotent and atomic**: a partition is rewritten only if its content differs; it is written to
+  a temp name and swapped in with `os.replace`, and the reader opens exactly
+  `{week}/file.parquet` (never a glob), so a dashboard sees a whole old file or a whole new
+  one, never a half-written one. A per-client lock file keeps two runs from overlapping.
+- **S3 layout and config**: `s3://{bucket}/{prefix}/{client}/{week}/file.parquet` with
+  `prefix` = `MultiTechnique Alerts/alerts/golden` (the medallion path the S3 downloader already
+  maps to `data/alerts/golden/`). Bucket: `ALERT_PARTITIONS_S3_BUCKET` (falls back to
+  `BUCKET_NAME`); prefix: `ALERT_PARTITIONS_S3_PREFIX`; credentials as the other S3 scripts
+  (`ACCESS_KEY`/`SECRET_KEY` or the task role). Backfill and weekly run share this configuration.
+- **The sync is stateless and re-runnable**: it lists the client's keys once and compares each local
+  file by size + ETag (or the `sha256` object metadata), uploads only what is missing or different
+  with one `PutObject` under its final key (overwrite, never a duplicate), then deletes layout keys
+  (or that belong to the previous `{week}/{unit}/` layout) that are no longer produced locally. A failed upload is logged, the run exits 2, local partitions
+  stay valid, and the next run finds the same partition still different and retries it.
+- **Sequencing**: the weekly sync **refuses** (error, exit 2) for a client whose
+  `_backfill_complete.json` is not in S3. Order of operations: backfill locally → validate → backfill
+  with `--sync-s3` → the schedule can go live.
+- **Freshness**: the views change only when the script runs. An alert added to the CSV appears after
+  the next run (08:00, 12:00, 16:00 or 20:00). And the dashboard mirrors S3 into `data/` only at startup (§2), so a
+  running dashboard picks up new partitions when the script shares its data volume, or on its next
+  start.
+
+### Partitioned alert telemetry (`data/alerts/golden/{client}/`)
+
+The per-alert telemetry (one row per sample around each alert: `{signal}_Value`,
+`{signal}_Upper_Limit`/`_Lower_Limit`, `State`, `GPSLat`/`GPSLon`/`GPSElevation`, ~120 columns for
+capstone) is published as one wide CSV per client under `data/telemetry/golden/{client}/`. It is
+**read only by `scripts/partition_alerts.py`**, which splits it beside the alerts partitions:
+
+```
+{week}/telemetry.parquet                    one file per Monday-week of the telemetry's ALERT (all units), the CSV's columns/dtypes/values/row order
+undated/telemetry.parquet                   telemetry of alerts whose Timestamp cannot be parsed
+unmatched/telemetry.parquet                 telemetry rows that belong to NO alert (never dropped; counted and logged on every run)
+_telemetry_index.parquet                    one light row per (AlertID, Unit, Trigger, Alert_TimeStart): week, rows, first_row, part_sha
+_telemetry_backfill_complete.json           (S3 only) written when the telemetry history was synced; gates the weekly telemetry sync
+```
+
+- **The week is the alert's, not the row's.** Each telemetry row is placed in the Monday-week of the
+  `Timestamp` of the alert it belongs to (same `week_starts` as the alerts), so an event that crosses
+  a Sunday/Monday boundary stays whole in one file (on capstone 2,240 of 366,749 rows would have
+  landed in another week by their own `TimeStart`).
+- **The key that links telemetry to alerts**: `telemetry.AlertID` = the alert's `TelemetryID` **or**
+  `FusionID` (capstone keys on the FusionID, CDA on the per-unit `TelemetryID`) **and**
+  `telemetry.Unit` = the alert's `UnitId`, compared as stripped text (`AlertID` is only unique within a
+  unit). Resolved against `consolidated_alerts.csv` by `telemetry_partition_builder.assign_weeks`.
+- **Layout: one file per week (not per unit).** Measured on capstone, `{week}` gives 24 files / 53 MB
+  and `{week}/{unit}` 315 files / 72 MB, with the same time to read one alert (5.6–9.9 ms vs
+  5.8–7.4 ms) and a 7× slower full-history read for the unit layout; the numbers are in
+  `change_summary.md`. The layout lives only in `src/data/telemetry_partitions.py`, shared by the
+  script and every reader.
+- **Code**: `src/data/telemetry_partitions.py` (layout + every read; no S3 imports, no source name),
+  `src/data/telemetry_partition_builder.py` (build, validation; the script passes it the source file
+  name), `src/data/alert_partition_s3.py` (`TELEMETRY_DATASET`: same sync/verify code, own marker and
+  keys), `scripts/partition_alerts.py` (one run for both datasets).
+- **Script behaviour** (same run, schedule and time zone as the alerts: 08:00, 12:00, 16:00 and 20:00
+  `America/Santiago`, started by the app): per client the alerts half runs first and the telemetry half second, each
+  with its own build, validation, S3 sync and exit-status contribution (a failure of one never stops
+  the other). Only partitions whose bytes changed are rewritten (the in-progress week included),
+  partitions the source no longer yields are removed, files are swapped in with `os.replace`, a
+  per-client lock keeps runs from overlapping. `--dataset alerts|telemetry|all` (default `all`) picks
+  the half; `--backfill` builds the whole telemetry history locally; `--validate` (default for the
+  backfill) compares row totals, columns, dtypes, values and **that every row sits in the week of its
+  alert** with the source; `--verify-s3` also compares the telemetry objects (keys, sizes, hashes,
+  row counts). A client with no telemetry source (**EMIN publishes none**) has no telemetry
+  partitions and is not an error; a source that disappears while partitions exist *is* an error and
+  deletes nothing.
+- **S3**: `s3://{bucket}/MultiTechnique Alerts/alerts/golden/{client}/{week}/telemetry.parquet`
+  (+ `_telemetry_index.parquet`), same bucket/prefix configuration as the alerts. **Sequencing**:
+  the weekly telemetry sync refuses (exit 2) for a client whose `_telemetry_backfill_complete.json`
+  is not in S3 — the alerts marker does not satisfy it. Order: `--backfill --dataset telemetry`
+  → validate → `--backfill --sync-s3 --dataset telemetry` → the weekly run syncs the regenerated
+  telemetry partitions. A failed upload is logged, the run exits 2, local files stay valid, the next
+  run retries. Each dataset deletes only its own stale keys (`telemetry.parquet` vs `file.parquet`).
+- **Read path** (`src/data/telemetry_partitions.py`): `read_alert(directory, alert_ids, unit)` finds the
+  alert's week in the index (no partition scan), opens that one file and returns the source's rows for
+  the alert in source order; `read_weeks(directory, weeks, columns)` serves the full-history readers
+  with column projection. Missing week, alert without telemetry, client without partitions → empty,
+  never an error. The readers: `loaders.load_telemetry_alert_detail_for_alert` (Evidencia de Telemetría;
+  cached per alert and index generation), `catalog.build_client_availability` /
+  `source_freshness.latest_data_date` (the chip reads the index's `Alert_TimeStart`), and the Campbell AI
+  `DashboardDataRepository.alerts_detail_rows` / `alerts_detail_index` (`query_alert_detail`,
+  `alert_signal_series`, `telemetry_signal_limits`, the context chart, vocabularies — the index narrows
+  the weeks, then the original row filters run unchanged).
+- **The original CSV is read only by the partitioning script.** No other code names it, a test
+  scans for that, and another deletes it and runs every reader.
+- **Freshness**: telemetry is as fresh as the last weekly run, like the alerts partitions. The alerts
+  and telemetry partitions are swapped separately; between the two swaps an alert can briefly have no
+  telemetry, which renders as the usual "no telemetry" message.
+
 ---
 
 ## 6. `config/` and `src/`
@@ -324,8 +600,10 @@ backward compatibility only — see [documentation/oil/dashboard_documentation.m
 - **`src/data/`** — loaders (`loaders.py`, `maintenance_loaders.py`), a repository layer for
   maintenance data (`maintenance_repository.py`), Pydantic schemas mirroring the data contracts
   (`schemas.py`), transformers/validators (used by the upstream pipeline more than the
-  dashboard), a view-model layer for oil data (`oil_view_models.py`), and the S3
-  downloader/uploader scripts.
+  dashboard), a view-model layer for oil data (`oil_view_models.py`), the S3
+  downloader/uploader scripts, and the partitioned-alerts and partitioned-telemetry modules
+  (`alert_partitions.py`, `alert_partition_builder.py`, `alert_partition_s3.py`,
+  `telemetry_partitions.py`, `telemetry_partition_builder.py`; §5).
 - **`src/utils/`** — logging setup, safe file-reading helpers (`file_utils.py`), date helpers,
   and `auth_logger.py` (appends login attempts to a parquet file and re-uploads it to S3 so the
   audit log survives data resyncs).
@@ -399,6 +677,16 @@ plus live-reload mounts for `./dashboard`, `./config`, `./src`).
   logged-in user is `admin` or `client`.
 - **`new_dashboard/dashboard-ers/` is a different app.** It's a submodule, not a folder of this
   app's code.
+- **No dashboard section, e-mail or assistant reads `consolidated_alerts.csv`.** If an Alertas, Hot Sheet, Menace Control,
+  Fleet overview or Unit summary page looks stale after the CSV changed, the partitions haven't been
+  regenerated (`scripts/partition_alerts.py`, started by the app: every day 08:00, 12:00, 16:00 and 20:00; look for `partitioner |` lines and the `logs/partitions/` status); if it shows nothing, check
+  `data/alerts/golden/{client}/{week}/file.parquet` and `_alert_index.parquet`, not the CSV. Tests
+  that feed alerts to the sections must build partitions (`tests/alert_partition_support.py`).
+- **No runtime code reads the wide telemetry CSV either.** If *Evidencia de Telemetría* says there is
+  no telemetry for an alert that has some, the telemetry partitions have not been (re)generated or
+  synced yet: check `data/alerts/golden/{client}/{week}/telemetry.parquet` and
+  `_telemetry_index.parquet`, not `data/telemetry/golden/`. Tests that feed telemetry to a reader must
+  build partitions (`tests/telemetry_partition_support.py::install_telemetry`).
 - **Golden layer is king.** If you're adding a dashboard feature, read from `golden/`, not
   `bronze/`/`silver/`, unless there's a specific reason not to.
 - **This repo doesn't process data.** If a bug looks like "the classification/AI output is

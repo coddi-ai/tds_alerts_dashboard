@@ -17,6 +17,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
+from src.data import alert_partitions as alert_store
+from src.data.telemetry_partitions import INDEX_FILE as TELEMETRY_INDEX_FILE
+
 
 CLIENTS = ("CDA", "EMIN", "ENEX", "CAPSTONE")
 _CATALOG_CACHE_TTL_SECONDS = 15
@@ -144,6 +147,78 @@ def _probe_partitioned(
     )
 
 
+def _dir_has_files(path: Path) -> bool:
+    return path.is_dir() and any(item.is_file() for item in path.rglob("*"))
+
+
+def _with_data_first(candidates: Iterable[Path]) -> tuple[Path, ...]:
+    """The candidate folders that hold data come first, so a loader's fallback location
+    (an empty primary folder, a populated legacy one) is the one probed."""
+    candidates = tuple(candidates)
+    return tuple(sorted(candidates, key=lambda path: not _dir_has_files(path)))
+
+
+def telemetry_health_root_name() -> str:
+    """TELEMETRY_HEALTH_ROOT as src/data/telemetry_health.py reads it (imported here, not at the top:
+    that module imports src/data/loaders.py, which imports this one)."""
+    from src.data.telemetry_health import root_name
+
+    return root_name()
+
+
+def _probe_maintenance_weekly(client: str, root: Path) -> SourceProbe:
+    """Weekly maintenance snapshots `<WW-YYYY>.csv` next to the Parquet contract folder."""
+    files = (
+        sorted(path for path in root.glob("*.csv") if path.stem != "Resumen_Semanal_Completo" and path.stem[:2].isdigit())
+        if root.is_dir() else []
+    )
+    base = dict(client=client.upper(), technique="mantentions", source="maintenance_weekly", candidates=(str(root),))
+    if not files:
+        return SourceProbe(**base, status="missing", path=None, note="No hay snapshots semanales de mantención.")
+    return SourceProbe(
+        **base, status="available", path=str(root),
+        size_bytes=sum(path.stat().st_size for path in files),
+        modified_utc=datetime.fromtimestamp(max(path.stat().st_mtime for path in files), tz=timezone.utc).isoformat(),
+        note=f"{len(files)} snapshots semanales.",
+    )
+
+
+# Reliability report (Informe de Confiabilidad): one Parquet per query of the maintenance contract.
+MAINTENANCE_QUERY_FILES = {
+    "maintenance_query_1": "query_1_component_maintenance.parquet",
+    "maintenance_query_2": "query_2_unit_records_actions.parquet",
+    "maintenance_query_3": "query_3_actions_all_equipment.parquet",
+    "maintenance_query_4": "query_4_business_kpis.parquet",
+    "maintenance_query_5": "query_5_reliability_monthly.parquet",
+    "maintenance_query_6": "query_6_component_failure_ranking.parquet",
+    "maintenance_query_7": "query_7_intervention_hours_daily.parquet",
+    "maintenance_query_8": "query_8_intervention_hours_monthly.parquet",
+    "maintenance_query_9": "query_9_fleet_intervention_daily.parquet",
+    "maintenance_query_10": "query_10_equipment_status.parquet",
+}
+
+# Conexión ERP keeps one Parquet per lifecycle state: data/warnings/<client>/<state>.parquet.
+ERP_WARNING_STATES = ("pending", "validated", "rejected", "sent")
+
+
+def _probe_erp_warnings(client: str, root: Path) -> SourceProbe:
+    """The warning store of one client: available when it holds at least one state file."""
+    candidates = tuple(root / "warnings" / client.lower() / f"{state}.parquet" for state in ERP_WARNING_STATES)
+    present = [path for path in candidates if path.is_file()]
+    base = dict(
+        client=client.upper(), technique="warnings", source="erp_warnings",
+        candidates=tuple(str(path) for path in candidates),
+    )
+    if not present:
+        return SourceProbe(**base, status="missing", path=None, note="No hay avisos del ERP para este cliente.")
+    return SourceProbe(
+        **base, status="available", path=str(present[0].parent),
+        size_bytes=sum(path.stat().st_size for path in present),
+        modified_utc=datetime.fromtimestamp(max(path.stat().st_mtime for path in present), tz=timezone.utc).isoformat(),
+        note=f"Estados con datos: {', '.join(path.stem for path in present)}.",
+    )
+
+
 def _build_client_availability_uncached(
     client: str,
     root: str | os.PathLike[str] | Path | None = None,
@@ -166,25 +241,51 @@ def _build_client_availability_uncached(
     file_probe("oil", "oil_limits", "stewart_limits.parquet")
     file_probe("oil", "oil_limits_four", "stewart_limits_four.parquet")
     file_probe("oil", "oil_component_hours", "cleaned_component_hours.parquet")
-    file_probe("alerts", "alerts_consolidated", "consolidated_alerts.csv")
-    file_probe("telemetry", "telemetry_alert_detail", "alerts_detail_wide_with_gps.csv")
+    # The alerts are read from weekly partitions (src/data/alert_partitions.py). The probe is the
+    # newest dated week's file: it exists once the weekly run has partitioned the client, and its
+    # Timestamp column dates the feed (the newest week holds the newest alert).
+    alerts_dir = root_path / "alerts" / "golden" / client_lower
+    alerts_candidates = (alert_store.newest_partition(alerts_dir) or alert_store.index_path(alerts_dir),)
+    from src.data.alerts_v2 import config as alerts_v2_config, store as alerts_v2_store
+
+    if alerts_v2_config.active(client_lower):
+        # Alerts V2 (config/alerts_v2.yaml): the alerts are the V2 table; its newest file dates the feed.
+        v2_files = sorted(alerts_v2_store.alert_files(client_lower, alerts_v2_store.ALERTS), key=str)
+        alerts_candidates = (v2_files[-1],) if v2_files else (alerts_v2_config.alerts_dir(client_lower) / "alerts.parquet",)
+    result["alerts_consolidated"] = _probe_file(client, "alerts", "alerts_consolidated", alerts_candidates)
+    # The telemetry of each alert is read from weekly partitions beside the alerts ones
+    # (src/data/telemetry_partitions.py); their index is the probe: it exists once the weekly run
+    # has partitioned the client's telemetry, and its Alert_TimeStart column dates the data.
+    result["telemetry_alert_detail"] = _probe_file(
+        client, "telemetry", "telemetry_alert_detail",
+        (root_path / "alerts" / "golden" / client_lower / TELEMETRY_INDEX_FILE,),
+    )
+    if alerts_v2_config.active(client_lower):
+        # Alerts V2: the telemetry behind an alert is the V2 telemetry tables, not the per-alert wide partitions.
+        telemetry_v2 = alerts_v2_config.telemetry_root(client_lower)
+        result["telemetry_alert_detail"] = _probe_partitioned(
+            client, "telemetry", "telemetry_alert_detail",
+            (telemetry_v2 / "gold" / "component_status",) if telemetry_v2 is not None else (),
+            note="Tablas de telemetría de Alertas V2 (estado de componente, resúmenes diarios, eventos, minutos).",
+        )
     file_probe("auxiliar", "data_freshness", "Data_Date_Last_Update.csv")
     file_probe("predictive", "predictive_ai", "analisis_inteligente.parquet")
 
-    telemetry_root = root_path / "telemetry" / "golden" / client_lower
-    result["telemetry_unit_health"] = _probe_partitioned(
-        client, "telemetry", "telemetry_unit_health",
-        (telemetry_root / "unit_health",),
-        note="Materialización requerida por Telemetría > Vista de Flota.",
+    # Monitoreo: Telemetría reads the telemetry health views below TELEMETRY_HEALTH_ROOT
+    # (src/data/telemetry_health.py): the snapshot of one day and the daily signal history.
+    health_name = telemetry_health_root_name()
+    health_gold = (root_path / health_name if health_name else root_path) / "telemetry" / client_lower / "gold"
+    result["telemetry_health_snapshot"] = _probe_partitioned(
+        client, "telemetry", "telemetry_health_snapshot", (health_gold / "health_snapshot",),
+        note="Vista de Flota y Detalle de Unidad de Telemetría; estado de Telemetría en Resumen.",
     )
-    result["telemetry_system_health"] = _probe_partitioned(
-        client, "telemetry", "telemetry_system_health",
-        (telemetry_root / "system_health",),
-        note="Materialización requerida por Telemetría > Vista de Flota.",
+    result["telemetry_signal_daily"] = _probe_partitioned(
+        client, "telemetry", "telemetry_signal_daily", (health_gold / "signal_daily",),
+        note="Gráfico de evidencia de Telemetría.",
     )
-    result["telemetry_manifest"] = _probe_file(
-        client, "telemetry", "telemetry_manifest",
-        (telemetry_root / "latest.json",),
+
+    result["maintenance_weekly"] = _probe_maintenance_weekly(
+        client, root_path / "mantentions" / "golden" / client_lower,
     )
 
     predictive_root = root_path / "predictive" / "golden" / client_lower
@@ -220,6 +321,38 @@ def _build_client_availability_uncached(
             }
         )
 
+    # Sources of the pages added to the popover later (data_sources_documentation_dashboard.md):
+    # Informe de Confiabilidad, Campbell AI, Conexión ERP and Administración > Mailing.
+    for source, filename in MAINTENANCE_QUERY_FILES.items():
+        views = (
+            root_path / "mantentions" / "golden" / client_lower / "Maintance_Labeler_Views",
+            root_path / "mantentions" / "golden" / client / "Maintance_Labeler_Views",
+        )
+        result[source] = _probe_file(
+            client, "mantentions", source, tuple(view / filename for view in views),
+        )
+    file_probe("mantentions", "maintenance_summary", "Resumen_Semanal_Completo.csv")
+    file_probe("telemetry", "telemetry_machine_status", "machine_status.parquet")
+    file_probe("telemetry", "telemetry_classified", "classified.parquet")
+    file_probe("predictive", "predictive_legacy_motor", "motor.csv")
+    file_probe("predictive", "predictive_legacy_transmision", "transmision.csv")
+    result["campbell_manifest"] = _probe_file(
+        client, "auxiliar", "campbell_manifest", (root_path / "auxiliar" / "manifest.json",),
+    )
+    result["erp_warnings"] = _probe_erp_warnings(client, root_path)
+
+    # Operación y rendimiento (OP-PE): the weekly gold tables of the panels and the silver data
+    # quality, one folder per week (src/data/operation_performance.py).
+    op_pe_root = root_path / "operation-performance" / client_lower
+    result["op_pe_gold"] = _probe_partitioned(
+        client, "operation-performance", "op_pe_gold", (op_pe_root / "gold",),
+        note="Tablas oro semanales de Operación y rendimiento.",
+    )
+    result["op_pe_quality"] = _probe_partitioned(
+        client, "operation-performance", "op_pe_quality", (op_pe_root / "silver",),
+        note="Calidad de datos semanal (capa plata).",
+    )
+
     return result
 
 
@@ -228,13 +361,15 @@ def _build_client_availability_cached(
     client: str,
     root: str,
     refresh_bucket: int,
+    health_root: str = "",
 ) -> dict[str, SourceProbe]:
     """Cache immutable source probes for a short refresh window.
 
     The catalog is rendered by several callbacks during a single client
     switch.  A bounded time bucket prevents each callback from recursively
     scanning EFS partitions while still making source changes visible without
-    restarting the process.
+    restarting the process. ``health_root`` (TELEMETRY_HEALTH_ROOT) is part of the key: it changes
+    where the telemetry health views are probed.
     """
 
     return _build_client_availability_uncached(client, root)
@@ -249,7 +384,7 @@ def build_client_availability(
     root_path = dashboard_data_root(root)
     refresh_bucket = int(time.monotonic() // _CATALOG_CACHE_TTL_SECONDS)
     return _build_client_availability_cached(
-        (client or "").upper(), str(root_path), refresh_bucket
+        (client or "").upper(), str(root_path), refresh_bucket, telemetry_health_root_name()
     )
 
 

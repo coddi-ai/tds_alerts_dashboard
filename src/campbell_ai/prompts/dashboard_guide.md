@@ -22,6 +22,21 @@ canal correspondiente.
     laboratorio y de diagnóstico de las muestras. Es la referencia funcional de
     `query_lab_kpis`: si preguntan cuánto demora el laboratorio, responde con esa herramienta
     y remite a Monitoreo > Aceite > Laboratorio para verlo en pantalla.
+  - **Operación y rendimiento** (solo empresas con este módulo, hoy CDA y Capstone): compara cada
+    camión de extracción con la curva del fabricante (rimpull en subida, retardo en bajada) y
+    decide qué camión está conforme (candidato a fondo de mina) y cuál se revisa, según su índice
+    de velocidad. Filtros de semana y flota y dos pestañas. **Flota**: indicadores operacionales de
+    la semana (minutos perdidos, índice de velocidad de la flota, horas de motor a carga alta,
+    distancia subida cargado; cada uno con color según cómo se compara con las semanas anteriores),
+    una tarjeta con selector entre la tabla "¿Quién va a fondo de mina?" (unidad, decisión, carga e
+    índice fijos a la izquierda; el botón "Más variables" muestra el resto; se ordena con un clic en
+    el encabezado) y el gráfico de carga contra índice de velocidad (al hacer clic en una unidad
+    se abre su evidencia), y el mapa satelital de exigencia y
+    desempeño por rampa junto a la potencia por rampa. **Evidencia por unidad** (un selector de unidad
+    arriba a la izquierda): ficha de la unidad (decisión, índices, viajes, carga de motor), semanas
+    anteriores (media móvil de 3 días contra la mediana de su flota), subidas sobre la curva del
+    fabricante, y la lista de sus rampas por pendiente junto al mapa de la unidad en ellas (cada tramo
+    con su índice de velocidad contra la curva, o la carga de motor).
 - **Predictivo** (solo visible para empresas con este módulo habilitado)
   - Vistas por componente (por ejemplo Motor, Transmisión) con riesgo de falla y evidencia asociada.
 - **Campbell AI**

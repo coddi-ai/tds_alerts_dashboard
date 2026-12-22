@@ -1,0 +1,28 @@
+# Mailing container (mailing Spec 3): the mail schedulers + the management frontend (/ , /recipients, /settings, ...).
+# Same code and requirements as the dashboard image; only the entry point and the process role differ.
+# Cut-over and rollback: documentation/mailling/mailing_container_runbook.md.
+FROM public.ecr.aws/docker/library/python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y gcc curl && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . ./
+
+RUN mkdir -p logs
+
+ENV PYTHONUNBUFFERED=1
+# This process is the mailing process. Whether it schedules mails is decided by MAILING_SCHEDULER_HOST
+# (set to the same value in the dashboard and mailing services; default "dashboard" = today).
+ENV MAILING_PROCESS_ROLE=mailing
+
+EXPOSE 8060
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS http://localhost:8060/health || exit 1
+
+# One worker on purpose: one scheduler thread, one log stream.
+CMD ["gunicorn", "--bind", "0.0.0.0:8060", "--workers", "1", "--threads", "4", "--timeout", "120", "src.mailing_frontend.wsgi:app"]

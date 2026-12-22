@@ -1,72 +1,54 @@
-# Standard color mapping for sistema
-SISTEMA_COLORS = {
-    'Tren de Fuerza': '#4f8a8b',
-    'Tren de fuerza': '#4f8a8b',
-    'Motor': '#355c7d',
-    'Frenos': '#d08c60',
-    'Direccion': '#7c6a9a',
-    'Dirección': '#7c6a9a',
-    'Dirección': '#7c6a9a',
-}
 """
 Chart components for Alerts Dashboard.
 
 Functions to create Plotly figures for alerts analytics.
 """
 
+from src.i18n import t, t_or
 import ast
 import math
 import re
-from functools import lru_cache
-from pathlib import Path
+import textwrap
+import unicodedata
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import yaml
 from plotly.subplots import make_subplots
-from typing import List, Dict, Optional
+from typing import Dict, Iterable, List, Optional
 from datetime import datetime, timedelta
 import dash_bootstrap_components as dbc
 from dash import html
-import plotly.colors
 
+from dashboard.components.labels import light_tint
 from src.utils.logger import get_logger
+from src.utils.pareto import split_pareto, summary_text, with_others
 from src.utils.date_utils import to_local_naive
 
 logger = get_logger(__name__)
 
-# Keep raw values for filtering, but use one client-facing label in every
-# alert chart. Capstone publishes ``motor`` while the dashboard presents it
-# as ``Motor``.
-SYSTEM_TRANSLATION = {
-    'Tren de Fuerza': 'Tren de fuerza',
-    'Tren de fuerza': 'Tren de fuerza',
-    'tren de fuerza': 'Tren de fuerza',
-    'Motor': 'Motor',
-    'motor': 'Motor',
-    'Frenos': 'Frenos',
-    'frenos': 'Frenos',
-    'Direccion': 'Dirección',
-    'Dirección': 'Dirección',
-}
-
-
-def translate_system_label(value) -> str:
-    """Return the display label for a raw alert system value."""
-    if value is None or (not isinstance(value, (list, tuple, dict)) and pd.isna(value)):
-        return 'Sin sistema'
-    raw = str(value).strip()
-    if not raw:
-        return 'Sin sistema'
-    translated = SYSTEM_TRANSLATION.get(raw)
-    if translated is not None:
-        return translated
-    folded = raw.casefold()
-    for key, label in SYSTEM_TRANSLATION.items():
-        if key.casefold() == folded:
-            return label
-    return raw
+# Moved to src/alerts_display/systems.py (mailing Spec 3, change 1.2); re-exported here for the pages.
+from src.alerts_display.systems import (  # noqa: F401
+    SYSTEM_TRANSLATION,
+    translate_system_label,
+    _SYSTEM_LABEL_KEYS,
+    _localized_system,
+    SYSTEM_COLOR_TABLE,
+    SISTEMA_COLORS,
+    UNMAPPED_SYSTEM_COLOR,
+    _fold_system,
+    _SYSTEM_SLOTS,
+    _UNMAPPED_SYSTEMS_LOGGED,
+    _is_missing,
+    system_color,
+    system_position,
+    _stored_systems,
+    system_display_colors,
+    system_display_order,
+    first_signal_key,
+    _first_signal_display,
+    NO_SIGNAL_KEY,
+)
 
 # Operational state color mapping
 STATE_COLORS = {
@@ -144,9 +126,21 @@ def _state_color(value, default='#95a5a6'):
     return _state_lookup(value, STATE_COLORS, default)
 
 
+_STATE_LABEL_KEYS = {
+    'Operacional': 'alerts_charts.state_operational',
+    'Potencia': 'alerts_charts.state_power',
+    'Preparación': 'alerts_charts.state_preparation',
+    'Ralentí': 'alerts_charts.state_idle',
+    'Ralentí / RPM baja': 'alerts_charts.state_idle_low_rpm',
+    'Transición': 'alerts_charts.state_transition',
+}
+
+
 def _state_label(value):
     fallback = str(value).strip() if value is not None else ''
-    return _state_lookup(value, STATE_LABELS, fallback)
+    label = _state_lookup(value, STATE_LABELS, fallback)
+    key = _STATE_LABEL_KEYS.get(label)
+    return t(key) if key else label
 
 # Spanish feature names mapping
 # Signal labels live in src/charts/signals.py so the dashboard and Campbell AI use
@@ -208,18 +202,46 @@ def select_plottable_signals(feature_names: List[str]) -> tuple[List[str], List[
 # cards render at the same height regardless of fleet size.
 ALERTS_CHART_HEIGHT = 400
 
-# Pareto chart (Distribución por unidad) styling: bars are not segmented by
-# system, so a single accent color is used for the count bars and a
-# contrasting color for the cumulative-percentage line.
-PARETO_BAR_COLOR = '#355c7d'
+# Pareto chart (Distribución por unidad) styling: bars are colored per system (see
+# SYSTEM_COLOR_TABLE); the cumulative-percentage line gets a contrasting color.
 PARETO_LINE_COLOR = '#d08c60'
+# The "Otras (n)" bar stands for several units, so it is drawn neutral instead of
+# looking like one more unit.
+PARETO_OTHERS_COLOR = '#9aa5b1'
+# Outline drawn around the bars of the units currently filtered on.
+PARETO_SELECTED_OUTLINE = '#1a252f'
+# Weeks other than the filtered one fade to this opacity in the weekly chart.
+WEEK_FADED_OPACITY = 0.3
+# Distribución por unidad draws units individually until their running total reaches
+# UNIT_CHART_TARGET_PCT of all alerts (at most UNIT_CHART_MAX_BARS bars) and folds the
+# rest into "Otras (n)"; the live values come from Settings.alert_unit_chart_*. The
+# rule itself is src/utils/pareto.py, shared with Informe de Confiabilidad.
+UNIT_CHART_TARGET_PCT = 80.0
+UNIT_CHART_MAX_BARS = 15
 
-def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
+
+def create_alerts_per_unit_chart(
+    alerts_df: pd.DataFrame,
+    target_pct: float = UNIT_CHART_TARGET_PCT,
+    max_bars: int = UNIT_CHART_MAX_BARS,
+    selected_units: Iterable[str] = (),
+) -> go.Figure:
     """
     Create a Pareto chart of alerts per unit: units on the X-axis sorted by
     descending alert count (bars, primary Y-axis) with a cumulative-percentage
-    line (secondary Y-axis, fixed 0-100%). Units are not segmented/colored by
-    system and no legend is shown - the axes and hover text carry that.
+    line (secondary Y-axis, fixed 0-100%). Each bar is stacked by system, colored
+    with the fixed system colours (so its height is still the unit's alert count);
+    the count above it is the unit's total. The chart has no legend: the treemap is
+    the colour reference and the hover names the system and its count.
+
+    Progressive disclosure: the busiest units get their own bar until their running
+    total reaches ``target_pct`` of all alerts (never more than ``max_bars`` bars);
+    the rest are summed into a single hatched, neutral "Otras (n)" bar so the axis
+    stays legible on large fleets. The cumulative line still runs across every bar,
+    "Otras" included, ending at 100%. A sentence above the plot states how many
+    units concentrate that share (the share actually reached when the cap, not the
+    target, stopped the bars). Bars carry the unit id in ``customdata`` (None for
+    "Otras") so clicks can filter by unit.
 
     The two Y-axes scale independently: the primary axis fits the largest
     unit's count (not the total alert count), so bars stay readable instead
@@ -228,11 +250,16 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
     Renders responsively (no fixed pixel width) so the whole Pareto - every
     bar plus the secondary axis - fits inside the fixed-height card without
     horizontal scrolling; tick/label density and on-bar text shrink or drop
-    as the fleet grows so labels stay readable instead of overlapping - full
-    per-unit detail (count + cumulative %) is always available on hover.
+    as the bar count grows (only reachable with a large ``max_bars``) so labels
+    stay readable instead of overlapping - full per-unit detail (count +
+    cumulative %) is always available on hover.
 
     Args:
-        alerts_df: DataFrame with column ['UnitId']
+        alerts_df: DataFrame with columns ['UnitId', 'sistema']
+        target_pct: Share of all alerts the individual bars should reach.
+        max_bars: Most individual bars, whether or not ``target_pct`` was reached.
+        selected_units: Units currently filtered on. They always get their own bar and
+            are drawn at full strength while the other bars fade back.
 
     Returns:
         Plotly Figure with a bar + line combo chart
@@ -240,20 +267,33 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
     if alerts_df.empty:
         logger.warning("Cannot create alerts per unit chart: empty dataframe")
         return go.Figure().add_annotation(
-            text="No data available",
+            text=t("alerts_callbacks.no_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
 
     try:
         counts = alerts_df.groupby('UnitId').size().reset_index(name='Count')
-        counts = counts.sort_values('Count', ascending=False).reset_index(drop=True)
+        # UnitId as tie-break so equal counts keep a stable order between renders.
+        present_units = set(counts['UnitId'])
+        selected_units = [unit for unit in selected_units if unit in present_units]
+        split = split_pareto(counts, 'Count', 'UnitId', target_pct=target_pct, max_bars=max_bars, keep=selected_units)
+        counts = with_others(split, 'Count', 'UnitId', t("alerts_charts.otras_unidades", count=split.others_count))
+        counts['Count'] = counts['Count'].astype(int)
+        # ``Unit`` is None on the aggregate: it stands for several units, so a click on
+        # it must not resolve to any one of them.
+        counts['Unit'] = counts['UnitId']
+        has_others = split.has_others
+        if has_others:
+            counts.loc[counts.index[-1], 'Unit'] = None
 
         total = int(counts['Count'].sum())
         counts['CumulativePct'] = (counts['Count'].cumsum() / total * 100) if total else 0.0
         # Guard against float drift so the last point always reads exactly 100%.
         if len(counts):
             counts.loc[counts.index[-1], 'CumulativePct'] = 100.0
+        # One unit id per bar for click-to-filter; None (JSON null) on "Otras".
+        unit_customdata = [[unit if pd.notna(unit) else None] for unit in counts['Unit']]
 
         unit_count = len(counts)
         max_count = int(counts['Count'].max()) if unit_count else 0
@@ -261,13 +301,13 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
         # grows, so labels keep fitting the fixed card width without
         # overlapping - unit-level detail is still always available on hover.
         if unit_count <= 12:
-            tick_font_size, value_font_size, value_angle = 11, 11, 0
+            tick_font_size, value_font_size = 11, 11
         elif unit_count <= 25:
-            tick_font_size, value_font_size, value_angle = 10, 9, 0
+            tick_font_size, value_font_size = 10, 9
         elif unit_count <= 45:
-            tick_font_size, value_font_size, value_angle = 8, 8, -90
+            tick_font_size, value_font_size = 8, 8
         else:
-            tick_font_size, value_font_size, value_angle = 7, 7, -90
+            tick_font_size, value_font_size = 7, 7
 
         # Above this many units, on-bar count labels start to overlap - drop
         # them and lean on hover instead of forcing every label into view.
@@ -288,20 +328,79 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
         # of compressing toward the bottom as total alert count grows.
         axis_max = (max_count * 1.15) if max_count else 1
 
+        # Each unit's bar is stacked by system, in the fixed colours every system chart
+        # uses, so a unit's total height is still its alert count. The "Otras (n)"
+        # aggregate spans several units and stays one neutral, hatched bar.
+        unit_labels = counts['UnitId'].tolist()
+        drawn_units = unit_labels[:-1] if has_others else unit_labels
+        by_system = alerts_df[alerts_df['UnitId'].isin(drawn_units)]
+        stored_systems = _stored_systems(by_system)
+        per_system = (
+            by_system.assign(_system_display=stored_systems.map(translate_system_label))
+            .groupby(['UnitId', '_system_display']).size().unstack(fill_value=0)
+            .reindex(drawn_units, fill_value=0)
+        )
+        # Stacked in the colour table's order, each in its fixed colour (see SYSTEM_COLOR_TABLE).
+        systems = [label for label in system_display_order(stored_systems) if label in per_system.columns]
+        system_colors = system_display_colors(stored_systems)
+        drawn_customdata = unit_customdata[:len(drawn_units)]
+        selected = set(selected_units)
+
         fig = make_subplots(specs=[[{"secondary_y": True}]])
+        for system in systems:
+            base_color = system_colors[system]
+            if selected:
+                # Selected bars keep the full color and an outline; the rest fade back.
+                faded = light_tint(base_color, 0.6)
+                marker_color = [base_color if unit in selected else faded for unit in drawn_units]
+                marker_line = dict(width=[2.5 if unit in selected else 0 for unit in drawn_units], color=PARETO_SELECTED_OUTLINE)
+            else:
+                marker_color, marker_line = base_color, None
+            fig.add_trace(
+                go.Bar(
+                    x=drawn_units,
+                    y=per_system[system].astype(int),
+                    name=system,
+                    legendgroup=system,
+                    marker_color=marker_color,
+                    marker_line=marker_line,
+                    customdata=drawn_customdata,
+                    cliponaxis=False,
+                    hovertemplate=t("alerts_charts.unit_system_hover"),
+                ),
+                secondary_y=False,
+            )
+        if has_others:
+            # Hatched and outlined so it cannot pass for one more unit (Plotly bars
+            # cannot take a dashed border).
+            fig.add_trace(
+                go.Bar(
+                    x=[unit_labels[-1]],
+                    y=[int(counts['Count'].iloc[-1])],
+                    name=unit_labels[-1],
+                    showlegend=False,
+                    marker_color=PARETO_OTHERS_COLOR,
+                    marker_line=dict(width=1.5, color=PARETO_SELECTED_OUTLINE),
+                    marker_pattern=dict(shape='/', fgcolor=PARETO_OTHERS_COLOR, bgcolor='white', size=7, solidity=0.4),
+                    customdata=[[None]],
+                    cliponaxis=False,
+                    hovertemplate=t("alerts_charts.alertas_extra_extra"),
+                ),
+                secondary_y=False,
+            )
+        # Stacked segments cannot carry an outside label, so each bar's total is a
+        # text-only trace sitting on top of it.
         fig.add_trace(
-            go.Bar(
-                x=counts['UnitId'],
+            go.Scatter(
+                x=unit_labels,
                 y=counts['Count'],
-                name='Alertas',
-                marker_color=PARETO_BAR_COLOR,
+                mode='text',
                 text=bar_text,
-                textposition='auto',
-                textangle=value_angle,
-                insidetextfont=dict(size=value_font_size, color='white'),
-                outsidetextfont=dict(size=value_font_size, color='#2c3e50'),
+                textposition='top center',
+                textfont=dict(size=value_font_size, color='#2c3e50'),
+                showlegend=False,
+                hoverinfo='skip',
                 cliponaxis=False,
-                hovertemplate='Alertas: %{y}<extra></extra>',
             ),
             secondary_y=False,
         )
@@ -309,7 +408,8 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
             go.Scatter(
                 x=counts['UnitId'],
                 y=counts['CumulativePct'],
-                name='% acumulado',
+                customdata=unit_customdata,
+                name=t("tab_mantenciones_general.acumulado"),
                 mode='lines+markers+text',
                 text=cumulative_text,
                 textposition='top center',
@@ -317,14 +417,17 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
                 line=dict(color=PARETO_LINE_COLOR, width=2),
                 marker=dict(size=6, color=PARETO_LINE_COLOR),
                 cliponaxis=False,
-                hovertemplate='%% acumulado: %{y:.1f}%<extra></extra>',
+                hovertemplate=t("alerts_charts.acumulado_extra_extra"),
             ),
             secondary_y=True,
         )
 
         xaxis_kwargs = dict(
-            title_text='Identificador de Unidad',
+            title_text=t("alerts_charts.identificador_de_unidad"),
             type='category',
+            # Bars are separate traces now, so pin the Pareto order (busiest first, "Otras" last).
+            categoryorder='array',
+            categoryarray=unit_labels,
             tickangle=-45,
             tickfont=dict(size=tick_font_size),
         )
@@ -334,24 +437,32 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
             xaxis_kwargs.update(tickmode='linear', dtick=math.ceil(unit_count / 40))
         fig.update_xaxes(**xaxis_kwargs)
         fig.update_yaxes(
-            title_text='Número de Alertas',
+            title_text=t("alerts_charts.numero_de_alertas"),
             range=[0, axis_max],
             nticks=6,
             secondary_y=False,
         )
         fig.update_yaxes(
-            title_text='Porcentaje Acumulado',
+            title_text=t("alerts_charts.porcentaje_acumulado"),
             range=[0, 100],
             tickvals=[0, 20, 40, 60, 80, 100],
             ticksuffix='%',
             secondary_y=True,
         )
+        # No legend: the treemap next to this chart is the colour reference, and the hover
+        # names the system and its count. The cumulative line is told by its axis title.
         fig.update_layout(
             template='plotly_white',
+            barmode='stack',
             showlegend=False,
             height=ALERTS_CHART_HEIGHT,
-            margin=dict(l=55, r=55, t=30, b=80),
+            margin=dict(l=55, r=55, t=55, b=80),
             hovermode='x unified',
+        )
+        fig.add_annotation(
+            text=summary_text(split, t("pareto.noun_alerts")),
+            xref="paper", yref="paper", x=0, y=1.0, xanchor="left", yanchor="bottom",
+            showarrow=False, font=dict(size=12, color='#2c3e50'),
         )
 
         logger.info("Created alerts per unit Pareto chart successfully")
@@ -360,7 +471,7 @@ def create_alerts_per_unit_chart(alerts_df: pd.DataFrame) -> go.Figure:
     except Exception as e:
         logger.error(f"Error creating alerts per unit chart: {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -379,7 +490,7 @@ def create_alerts_per_month_chart(alerts_df: pd.DataFrame) -> go.Figure:
     if alerts_df.empty:
         logger.warning("Cannot create alerts per month chart: empty dataframe")
         return go.Figure().add_annotation(
-            text="No data available",
+            text=t("alerts_callbacks.no_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -387,16 +498,17 @@ def create_alerts_per_month_chart(alerts_df: pd.DataFrame) -> go.Figure:
     try:
         # Count alerts per month and translated display system.
         alerts_per_month = alerts_df.copy()
-        alerts_per_month['_system_display'] = alerts_per_month['sistema'].map(translate_system_label)
+        stored_systems = _stored_systems(alerts_per_month)
+        alerts_per_month['_system_display'] = stored_systems.map(translate_system_label)
         alerts_per_month = alerts_per_month.groupby(
             ['Month', '_system_display']
         ).size().reset_index(name='Count')
         alerts_per_month['Month_str'] = alerts_per_month['Month'].astype(str)
-        
-        # Sort systems in reverse alphabetical order for consistent ordering
+
+        # Stack the systems in the colour table's order.
         alerts_per_month['_system_display'] = pd.Categorical(
             alerts_per_month['_system_display'],
-            categories=sorted(alerts_per_month['_system_display'].unique(), reverse=True),
+            categories=system_display_order(stored_systems),
             ordered=True
         )
         alerts_per_month = alerts_per_month.sort_values('_system_display')
@@ -408,17 +520,17 @@ def create_alerts_per_month_chart(alerts_df: pd.DataFrame) -> go.Figure:
             y='Count',
             color='_system_display',
             title=None,
-            labels={'Month_str': 'Mes', 'Count': 'Número de Alertas', '_system_display': 'Sistema'},
+            labels={'Month_str': t("tab_mantenciones_general.mes"), 'Count': t("alerts_charts.numero_de_alertas"), '_system_display': t("alerts_general.filter_system")},
             template='plotly_white',
             height=500,
-            color_discrete_map=SISTEMA_COLORS
+            color_discrete_map=system_display_colors(stored_systems)
         )
         # Horizontal, compact legend at top right
         fig.update_layout(
             xaxis_tickangle=-45,
             showlegend=True,
             legend=dict(
-                title='Sistema',
+                title=t("alerts_general.filter_system"),
                 orientation='h',
                 x=1,
                 y=1.08,
@@ -436,24 +548,49 @@ def create_alerts_per_month_chart(alerts_df: pd.DataFrame) -> go.Figure:
     except Exception as e:
         logger.error(f"Error creating alerts per month chart: {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
 
 
-def create_alerts_per_week_chart(alerts_df: pd.DataFrame) -> go.Figure:
-    """Create a weekly stacked alert evolution chart."""
+def create_alerts_per_week_chart(
+    alerts_df: pd.DataFrame, selected_week: Optional[str] = None, week_range: Optional[tuple] = None,
+    mark_empty_weeks: bool = False,
+    show_legend: bool = True,
+) -> go.Figure:
+    """Create a weekly stacked alert evolution chart.
+
+    ``selected_week`` (the ISO date of the filtered week's Monday) is drawn at full
+    strength while the other weeks fade back. ``week_range`` is a (first, last) pair of
+    timestamps the x axis must cover even where ``alerts_df`` has no alerts, so that
+    filtering on another dimension thins the bars without dropping weeks off the axis.
+    ``mark_empty_weeks`` writes a "0" on the axis of every week without alerts, so an empty
+    week reads as a value rather than as a missing bar.
+
+    Each system is stacked in the colour table's order and drawn in its fixed colour
+    (see SYSTEM_COLOR_TABLE). ``show_legend=False`` drops the legend where another chart
+    already explains the colours (Vista General, next to the treemap); the hover still
+    names the system and its count. Resumen > Unidad keeps the default, since nothing
+    explains the colours there.
+    """
     if alerts_df is None or alerts_df.empty:
-        return go.Figure().add_annotation(text="No hay alertas para el período", x=0.5, y=0.5, showarrow=False)
+        return go.Figure().add_annotation(text=t("alerts_charts.no_hay_alertas_para_el_periodo"), x=0.5, y=0.5, showarrow=False)
     frame = alerts_df.copy()
     timestamp = pd.to_datetime(frame.get('Timestamp'), errors='coerce')
     frame = frame.loc[timestamp.notna()].copy()
     frame['_week_start'] = timestamp.loc[frame.index].dt.to_period('W-SUN').dt.start_time
-    frame['_system_display'] = frame.get('sistema', '').map(translate_system_label)
+    stored_systems = _stored_systems(frame)
+    frame['_system_display'] = stored_systems.map(translate_system_label)
     grouped = frame.groupby(['_week_start', '_system_display']).size().reset_index(name='Count')
-    weeks = pd.date_range(frame['_week_start'].min(), frame['_week_start'].max(), freq='7D')
-    systems = sorted(frame['_system_display'].dropna().unique())
+    first_week, last_week = frame['_week_start'].min(), frame['_week_start'].max()
+    if week_range is not None:
+        extent = pd.to_datetime(list(week_range), errors='coerce').dropna()
+        if len(extent):
+            first_week = min(first_week, extent.min().to_period('W-SUN').start_time)
+            last_week = max(last_week, extent.max().to_period('W-SUN').start_time)
+    weeks = pd.date_range(first_week, last_week, freq='7D')
+    systems = system_display_order(stored_systems)
     full = pd.MultiIndex.from_product([weeks, systems], names=['_week_start', '_system_display']).to_frame(index=False)
     grouped = full.merge(grouped, how='left', on=['_week_start', '_system_display']).fillna({'Count': 0})
     grouped['Semana'] = grouped['_week_start'].dt.strftime('%d/%m')
@@ -468,8 +605,9 @@ def create_alerts_per_week_chart(alerts_df: pd.DataFrame) -> go.Figure:
         color='_system_display',
         barmode='stack',
         text='_label',
-        labels={'Semana': 'Semana', 'Count': 'Alertas', '_system_display': 'Sistema'},
-        color_discrete_map=SISTEMA_COLORS,
+        labels={'Semana': t("alerts_charts.week"), 'Count': t("erp.source.alertas"), '_system_display': t("alerts_general.filter_system")},
+        color_discrete_map=system_display_colors(stored_systems),
+        category_orders={'_system_display': systems},
         template='plotly_white',
         height=ALERTS_CHART_HEIGHT,
         custom_data=['_week_start_iso'],
@@ -479,18 +617,28 @@ def create_alerts_per_week_chart(alerts_df: pd.DataFrame) -> go.Figure:
         insidetextfont=dict(size=10, color='white'),
         outsidetextfont=dict(size=10, color='#2c3e50'),
         cliponaxis=False,
-        hovertemplate='<b>%{fullData.name}</b><br>Semana: %{x}<br>Alertas: %{y}<extra></extra>',
+        hovertemplate=t("alerts_charts.weekly_hover"),
     )
+    if selected_week:
+        for trace in fig.data:
+            is_selected = [week[0] == selected_week for week in trace.customdata]
+            trace.marker.opacity = [1.0 if chosen else WEEK_FADED_OPACITY for chosen in is_selected]
+            trace.marker.line = dict(width=[2.5 if chosen else 0 for chosen in is_selected], color=PARETO_SELECTED_OUTLINE)
     # A single-system client sees every stacked bar in one color anyway, so
     # the "Sistema" legend is redundant - only show it once there's more
     # than one system to actually distinguish.
-    show_legend = len(systems) >= 2
+    show_legend = show_legend and len(systems) >= 2
     fig.update_layout(
         margin=dict(l=40, r=10, t=14 if show_legend else 8, b=48),
         showlegend=show_legend,
         legend=dict(orientation='h', y=1.08, x=1, xanchor='right', yanchor='bottom', font=dict(size=10)),
         hovermode='x unified',
     )
+    if mark_empty_weeks:
+        totals = grouped.groupby('Semana', sort=False)['Count'].sum()
+        for week_label in totals.index[totals <= 0]:
+            fig.add_annotation(x=week_label, y=0, text='0', showarrow=False, yshift=10,
+                               font=dict(size=10, color='#4b5563'))
     return fig
 
 
@@ -507,7 +655,7 @@ def create_trigger_distribution_treemap(alerts_df: pd.DataFrame) -> go.Figure:
     if alerts_df.empty:
         logger.warning("Cannot create trigger distribution treemap: empty dataframe")
         return go.Figure().add_annotation(
-            text="No data available",
+            text=t("alerts_callbacks.no_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -537,7 +685,7 @@ def create_trigger_distribution_treemap(alerts_df: pd.DataFrame) -> go.Figure:
     except Exception as e:
         logger.error(f"Error creating trigger distribution treemap: {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -577,7 +725,7 @@ def create_sensor_trends_chart(
     if telemetry_values.empty:
         logger.warning("Cannot create sensor trends chart: empty telemetry values")
         return go.Figure().add_annotation(
-            text="No telemetry data available",
+            text=t("alerts_charts.no_telemetry_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -601,7 +749,7 @@ def create_sensor_trends_chart(
         if unit_data.empty:
             logger.warning("No telemetry data in time window")
             return go.Figure().add_annotation(
-                text="No data in time window",
+                text=t("alerts_charts.no_data_in_time_window"),
                 xref="paper", yref="paper",
                 x=0.5, y=0.5, showarrow=False
             )
@@ -656,9 +804,9 @@ def create_sensor_trends_chart(
                         ),
                         hovertemplate=(
                             f'<b>{sensor_name}</b><br>' +
-                            'Hora: %{x}<br>' +
-                            'Valor: %{y:.2f}<br>' +
-                            f'Estado: {estado}<br>' +
+                            t("alerts_charts.hora_br") +
+                            t("alerts_charts.valor_br") +
+                            t("alerts_charts.estado_br", estado=estado) +
                             '<extra></extra>'
                         )
                     ),
@@ -676,11 +824,11 @@ def create_sensor_trends_chart(
                         x=unit_data['Fecha'],
                         y=unit_data[lower_col],
                         mode='lines',
-                        name='Límite Inferior',
+                        name=t("alerts_charts.limite_inferior"),
                         legendgroup='limits',
                         showlegend=(idx == 1),
                         line=dict(color='red', width=2, dash='dash'),
-                        hovertemplate='Límite Inferior: %{y:.2f}<extra></extra>'
+                        hovertemplate=t("alerts_charts.limite_inferior_extra_extra")
                     ),
                     row=idx,
                     col=1
@@ -692,11 +840,11 @@ def create_sensor_trends_chart(
                         x=unit_data['Fecha'],
                         y=unit_data[upper_col],
                         mode='lines',
-                        name='Límite Superior',
+                        name=t("alerts_charts.limite_superior"),
                         legendgroup='limits',
                         showlegend=(idx == 1),
                         line=dict(color='red', width=2, dash='dash'),
-                        hovertemplate='Límite Superior: %{y:.2f}<extra></extra>'
+                        hovertemplate=t("alerts_charts.limite_superior_extra_extra")
                     ),
                     row=idx,
                     col=1
@@ -721,11 +869,11 @@ def create_sensor_trends_chart(
                         x=[alert_time, alert_time],
                         y=[y_extended_min, y_extended_max],
                         mode='lines',
-                        name='⚠️ Alerta',
+                        name=t("alerts_charts.alerta"),
                         legendgroup='alert',
                         showlegend=(idx == 1),
                         line=dict(color='orange', width=3),
-                        hovertemplate=f"Momento de Alerta: {alert_time}<extra></extra>"
+                        hovertemplate=t("alerts_charts.momento_de_alerta_extra_extra", alert_time=alert_time)
                     ),
                     row=idx,
                     col=1
@@ -734,7 +882,7 @@ def create_sensor_trends_chart(
         # Update layout
         fig.update_layout(
             title={
-                'text': f'Análisis de Tendencias - {unit_id}',
+                'text': t("alerts_charts.analisis_de_tendencias", unit_id=unit_id),
                 'x': 0.5,
                 'xanchor': 'center',
                 'font': dict(size=16, color='#2c3e50')
@@ -747,7 +895,7 @@ def create_sensor_trends_chart(
         
         # Update axes
         fig.update_xaxes(
-            title_text='Hora',
+            title_text=t("alerts_charts.hora"),
             showgrid=True,
             gridwidth=1,
             gridcolor='#ecf0f1',
@@ -757,7 +905,7 @@ def create_sensor_trends_chart(
         
         for i in range(1, len(sensor_columns) + 1):
             fig.update_yaxes(
-                title_text='Valor',
+                title_text=t("alerts_charts.valor"),
                 showgrid=True,
                 gridwidth=1,
                 gridcolor='#ecf0f1',
@@ -771,7 +919,7 @@ def create_sensor_trends_chart(
     except Exception as e:
         logger.error(f"Error creating sensor trends chart: {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -805,7 +953,7 @@ def create_gps_route_map(
     if telemetry_values.empty:
         logger.warning("Cannot create GPS map: empty telemetry values")
         return go.Figure().add_annotation(
-            text="No GPS data available",
+            text=t("alerts_charts.no_gps_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -823,7 +971,7 @@ def create_gps_route_map(
         if gps_data.empty:
             logger.warning("No GPS data in time window")
             return go.Figure().add_annotation(
-                text="No GPS data in time window",
+                text=t("alerts_charts.no_gps_data_in_time_window"),
                 xref="paper", yref="paper",
                 x=0.5, y=0.5, showarrow=False
             )
@@ -863,7 +1011,7 @@ def create_gps_route_map(
             ),
             showlegend=False,
             text=gps_data['Fecha'].dt.strftime('%H:%M:%S'),
-            hovertemplate='Hora: %{text}<extra></extra>'
+            hovertemplate=t("alerts_charts.hora_extra_extra")
         ))
         
         # Add alert marker
@@ -880,7 +1028,7 @@ def create_gps_route_map(
                 symbol='marker'
             ),
             showlegend=False,
-            text=[f"⚠️ Alerta: {alert_time.strftime('%H:%M:%S')}"],
+            text=[t("alerts_charts.alerta_2", alert_time_strftim=alert_time.strftime('%H:%M:%S'))],
             hovertemplate='%{text}<extra></extra>'
         ))
         
@@ -894,7 +1042,7 @@ def create_gps_route_map(
                 ),
                 zoom=14
             ),
-            title='Ruta GPS - Vista Satelital',
+            title=t("alerts_charts.ruta_gps_vista_satelital"),
             height=600,
             margin=dict(l=0, r=0, t=40, b=0),
             showlegend=False
@@ -906,7 +1054,7 @@ def create_gps_route_map(
     except Exception as e:
         logger.error(f"Error creating GPS route map: {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -927,7 +1075,7 @@ def create_oil_radar_chart(oil_report: pd.Series, essay_cols: List[str]) -> go.F
     if oil_report is None or len(oil_report) == 0 or not essay_cols:
         logger.warning("Cannot create oil radar chart: empty data or no essay columns")
         return go.Figure().add_annotation(
-            text="No oil data available",
+            text=t("alerts_charts.no_oil_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -947,9 +1095,9 @@ def create_oil_radar_chart(oil_report: pd.Series, essay_cols: List[str]) -> go.F
             r=r_values,
             theta=theta_values,
             fill='toself',
-            name='Valores Actuales',
+            name=t("alerts_charts.valores_actuales"),
             line_color='#3498db',
-            hovertemplate='<b>%{theta}</b><br>Valor: %{r:.2f} ppm<extra></extra>'
+            hovertemplate=t("alerts_charts.b_b_br_valor_ppm_extra")
         ))
         
         fig.update_layout(
@@ -959,7 +1107,7 @@ def create_oil_radar_chart(oil_report: pd.Series, essay_cols: List[str]) -> go.F
                     range=[0, max_value * 1.2]
                 )
             ),
-            title='Análisis de Aceite - Niveles de Elementos',
+            title=t("alerts_charts.analisis_de_aceite_niveles_de_elementos"),
             height=500,
             showlegend=True
         )
@@ -970,174 +1118,80 @@ def create_oil_radar_chart(oil_report: pd.Series, essay_cols: List[str]) -> go.F
     except Exception as e:
         logger.error(f"Error creating oil radar chart: {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
 
 
-def _first_signal_key(trigger_var) -> Optional[str]:
-    """Return the raw (untranslated) code for only the *first* Señal/Variable
-    on an alert row's ``Trigger_Var``.
 
-    ``Trigger_Var`` is a real Golden-layer column but isn't uniform: Capstone
-    stores a bare scalar code, CDA/Emin store a string-serialized Python list
-    (mixed telemetry+tribology alerts can carry several signals in one row).
-    One alert must size exactly one treemap leaf - so only the first value is
-    kept and the rest are intentionally dropped here, rather than exploding
-    one alert into multiple leaves.
+# Treemap click-to-filter dimensions: the keys of the General tab's shared filter state
+# (alerts-general-active-filters), carried in each node's ``customdata``.
+TREEMAP_FILTER_SYSTEM = 'system'
+TREEMAP_FILTER_TRIGGER = 'trigger'
+
+
+def _subsystem_label(value) -> str:
+    """Display label for a raw ``subsistema`` value.
+
+    Capstone publishes lowercase ids (``oil_filter``) that the catalog translates
+    (``alerts_charts.subsystem_<id>``); other clients publish readable names that pass
+    through unchanged. An id missing from the catalog is reformatted, never shown raw.
     """
-    if trigger_var is None or (not isinstance(trigger_var, (list, tuple, set)) and pd.isna(trigger_var)):
-        return None
-    parsed = trigger_var
-    if isinstance(parsed, str):
-        try:
-            parsed = ast.literal_eval(parsed)
-        except (ValueError, SyntaxError):
-            pass
-    if isinstance(parsed, (list, tuple, set)):
-        parsed = next(iter(parsed), None)
-    if parsed is None:
-        return None
-    signal_key = str(parsed).strip()
-    return signal_key or None
+    if value is None or (not isinstance(value, (list, tuple, dict)) and pd.isna(value)):
+        return t("alerts_charts.sin_subsistema")
+    raw = str(value).strip()
+    if not raw:
+        return t("alerts_charts.sin_subsistema")
+    key = re.sub(r'[\s-]+', '_', raw.casefold())
+    fallback = raw.replace('_', ' ').capitalize() if raw == raw.lower() else raw
+    return t_or(f"alerts_charts.subsystem_{key}", fallback)
 
 
-def _first_signal_display(trigger_var) -> Optional[str]:
-    """Return the Spanish display label for `_first_signal_key`."""
-    key = _first_signal_key(trigger_var)
-    if key is None:
-        return None
-    return FEATURE_NAMES_ES.get(key, key)
+def _text_color_on(background: str) -> str:
+    """Dark or white text, whichever reads on a ``#rrggbb`` background."""
+    red, green, blue = (int(background.lstrip('#')[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return '#1a252f' if 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.55 else '#ffffff'
 
 
-# Spanish "Familia" labels for the `functional_group` identifiers a client's
-# config/features/{client}.yaml can define. These identifiers are internal
-# engineering names and must never reach the UI directly; unmapped groups
-# (future clients) fall back to an auto-formatted label in
-# `_functional_group_label` rather than blocking on this table.
-FUNCTIONAL_GROUP_LABELS_ES = {
-    'engine_core': 'Motor',
-    'coolant': 'Refrigerante',
-    'ecu_temperature': 'Temperatura ECU',
-    'oil_temperature': 'Temperatura de aceite',
-    'intake_temperature': 'Temperatura de admisión',
-    'egt': 'Gases de escape (EGT)',
-    'oil_pressure': 'Presión de aceite',
-    'post_filter_oil_pressure': 'Presión de aceite post-filtro',
-    'intake_manifold_pressure': 'Presión del múltiple de admisión',
-    'crankcase_pressure': 'Presión del cárter',
-    'turbocharger_temperature': 'Temperatura del turbocompresor',
-    'turbocharger_speed': 'Velocidad del turbocompresor',
-    'fan': 'Ventilador',
-}
+def _wrap_cell_label(label: str, width: int = 16) -> str:
+    """Break a cell label over lines (Plotly's ``<br>``) so it needs a narrower cell to
+    be drawn; a label that still does not fit is hidden, never clipped."""
+    return '<br>'.join(textwrap.wrap(label, width=width, break_long_words=False)) or label
 
 
-def _functional_group_label(group_key: str) -> str:
-    """Spanish display label for a functional_group id, with a readable
-    auto-formatted fallback so a future client's config never leaks a raw
-    snake_case identifier into the UI."""
-    label = FUNCTIONAL_GROUP_LABELS_ES.get(group_key)
-    if label:
-        return label
-    return group_key.replace('_', ' ').strip().capitalize()
-
-
-_IDENTIFIER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-# Function/operator names that can appear in a `derived` formula string but
-# are never themselves signal identifiers.
-_DERIVED_FORMULA_KEYWORDS = {'abs', 'min', 'max', 'round'}
-
-
-@lru_cache(maxsize=8)
-def _load_functional_group_map(client: str) -> Dict[str, str]:
-    """Map every raw signal code a client's alerts can carry in
-    ``Trigger_Var`` (a feature's ``source_column``, its own ``name``, or a
-    bare identifier referenced inside a ``derived`` formula) to that
-    feature's ``functional_group``.
-
-    Generic across clients: any ``config/features/{client}.yaml`` matching
-    the ``features: [{name, source_column?, derived?, functional_group}]``
-    shape works, not just Capstone's. Returns {} when the client has no such
-    config file - callers treat that as "no functional_group mapping
-    available" and fall back to the Sistema-based treemap.
+def create_system_signal_treemap(
+    alerts_df: pd.DataFrame, selected_system: Optional[str] = None, selected_trigger: Optional[str] = None,
+) -> go.Figure:
     """
-    path = Path('config/features') / f'{client}.yaml'
-    if not path.exists():
-        return {}
-    try:
-        with open(path, 'r', encoding='utf-8') as handle:
-            config = yaml.safe_load(handle) or {}
-    except Exception as e:
-        logger.warning(f"Could not load feature config for client '{client}': {e}")
-        return {}
+    Create a three-level treemap of alerts, area sized by alert count:
+    Sistema -> Subsistema -> Señal gatillo (trigger).
 
-    mapping: Dict[str, str] = {}
-    all_features = list(config.get('features') or []) + list(config.get('diagnostic_features') or [])
-    for feature in all_features:
-        group = feature.get('functional_group')
-        if not group:
-            continue
-        name = feature.get('name')
-        if name:
-            mapping.setdefault(name, group)
-        source_column = feature.get('source_column')
-        if source_column:
-            mapping.setdefault(source_column, group)
-        derived = feature.get('derived')
-        if derived:
-            # A `derived` formula (e.g. "abs(egt_lb_c - egt_rb_c)") can
-            # reference raw signal columns that have no feature entry of
-            # their own, yet Trigger_Var can still point at them directly.
-            for token in _IDENTIFIER_RE.findall(str(derived)):
-                if token in _DERIVED_FORMULA_KEYWORDS:
-                    continue
-                mapping.setdefault(token, group)
-    return mapping
+    The hierarchy is read from the data (``sistema``, ``subsistema`` and the first
+    signal of ``Trigger_Var``), so it grows or shrinks with the fleet: no category is
+    listed here. A missing ``subsistema`` column or value falls under "Sin subsistema".
 
+    Each alert contributes to exactly one leaf: when ``Trigger_Var`` carries several
+    signals only the first is used (see `first_signal_key`), so the treemap's total
+    area always equals the total alert count - no alert is double-counted.
 
-def _treemap_root_colors(root_labels) -> Dict[str, str]:
-    """Assign a stable color per treemap root label. Known systems keep the
-    shared SISTEMA_COLORS palette; unrecognized roots (Familia labels, or a
-    future client's system names) cycle a qualitative palette instead of all
-    collapsing onto one fallback color."""
-    palette = plotly.colors.qualitative.Set2
-    colors: Dict[str, str] = {}
-    next_index = 0
-    for label in sorted(set(root_labels)):
-        if label in SISTEMA_COLORS:
-            colors[label] = SISTEMA_COLORS[label]
-            continue
-        colors[label] = palette[next_index % len(palette)]
-        next_index += 1
-    return colors
+    Click-to-filter: every node's ``customdata`` is ``[filter key, filter value]``,
+    which the General tab feeds to the same toggle as every other chart. System cells
+    filter by ``system`` (the displayed label) and trigger cells by ``trigger`` (the raw
+    signal code, ``NO_SIGNAL_KEY`` when absent). Subsystem cells are a visual grouping
+    only - their ``customdata`` is empty, so a click on one filters nothing.
 
+    Selected state: ``selected_system`` / ``selected_trigger`` (the General tab's filters)
+    never remove cells - the whole tree stays drawn so the selection has something to be
+    compared with. The selected cell gets an outline, the cells that lead to or sit under
+    it keep their color and every other cell fades back.
 
-def create_system_signal_treemap(alerts_df: pd.DataFrame, client: Optional[str] = None) -> go.Figure:
-    """
-    Create a two-level treemap of alerts, area sized by alert count.
-
-    Multi-system clients (2+ distinct ``sistema`` values in the filtered
-    data): Sistema -> Señal/Variable, as before.
-
-    Single-system clients: a single "Sistema" root tile wastes roughly half
-    the treemap on a grouping that no longer distinguishes anything, so when
-    ``config/features/{client}.yaml`` maps the first signal of each alert to
-    a ``functional_group``, use Familia -> Señal/Variable instead. This is
-    generic (driven entirely by the config file's shape, not a Capstone
-    special-case) and falls back to Sistema -> Señal/Variable - never
-    fabricating a grouping - when no client config or mapping is available.
-
-    Each alert contributes to exactly one leaf either way: when
-    ``Trigger_Var`` carries several signals, only the first is used (see
-    `_first_signal_key`), so the treemap's total area always equals the
-    total alert count - no alert is double-counted.
+    Every cell has a hover with its full system / subsystem / trigger path and count; the
+    inline label is drawn only where it fits (``uniformtext`` hides the rest instead of
+    shrinking or clipping it).
 
     Args:
-        alerts_df: DataFrame with columns ['sistema', 'Trigger_Var']
-        client: Client identifier, used to look up config/features/{client}.yaml
-            for the single-system Familia fallback. Optional - omitting it
-            (or having no matching config) keeps the Sistema-based treemap.
+        alerts_df: DataFrame with columns ['sistema', 'Trigger_Var'] and, optionally, 'subsistema'
 
     Returns:
         Plotly Figure with a go.Treemap
@@ -1145,77 +1199,91 @@ def create_system_signal_treemap(alerts_df: pd.DataFrame, client: Optional[str] 
     if alerts_df.empty:
         logger.warning("Cannot create system/signal treemap: empty dataframe")
         return go.Figure().add_annotation(
-            text="No data available",
+            text=t("alerts_callbacks.no_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
 
     try:
         frame = alerts_df.copy()
-        frame['_system_display'] = frame['sistema'].map(translate_system_label)
-        trigger_var = frame['Trigger_Var'] if 'Trigger_Var' in frame.columns else pd.Series(None, index=frame.index)
-        frame['_signal_key'] = trigger_var.map(_first_signal_key)
-        frame['_signal_display'] = frame['_signal_key'].map(
-            lambda key: FEATURE_NAMES_ES.get(key, key) if key else None
-        ).fillna('Sin señal registrada')
-
-        systems_present = frame['_system_display'].dropna().unique()
-        group_map = {}
-        if client and len(systems_present) <= 1:
-            group_map = _load_functional_group_map(str(client).strip().lower())
-
-        use_family = bool(group_map)
-        if use_family:
-            frame['_root_display'] = frame['_signal_key'].map(
-                lambda key: _functional_group_label(group_map[key]) if key and key in group_map else None
-            )
-            frame['_root_display'] = frame['_root_display'].fillna('Sin familia')
-            root_dimension = 'Familia'
-        else:
-            frame['_root_display'] = frame['_system_display']
-            root_dimension = 'Sistema'
+        frame['_system'] = frame['sistema'].map(translate_system_label)
+        subsystem = frame['subsistema'] if 'subsistema' in frame.columns else pd.Series(None, index=frame.index, dtype=object)
+        frame['_subsystem'] = subsystem.map(_subsystem_label)
+        trigger_var = frame['Trigger_Var'] if 'Trigger_Var' in frame.columns else pd.Series(None, index=frame.index, dtype=object)
+        frame['_signal_key'] = trigger_var.map(first_signal_key).fillna(NO_SIGNAL_KEY)
 
         total = len(frame)
-        leaves = frame.groupby(['_root_display', '_signal_display']).size().reset_index(name='Count')
-        leaves['Pct'] = (leaves['Count'] / total * 100) if total else 0.0
-        branches = leaves.groupby('_root_display')['Count'].sum().reset_index()
-        branches['Pct'] = (branches['Count'] / total * 100) if total else 0.0
-        # Familia mode still needs each root's owning system for click-to-filter
-        # (customdata) and hover context, even though it's constant here.
-        root_system = frame.groupby('_root_display')['_system_display'].first()
-        root_colors = _treemap_root_colors(branches['_root_display'])
+        leaves = frame.groupby(['_system', '_subsystem', '_signal_key'], sort=False).size().reset_index(name='Count')
+        # Each system root keeps its fixed colour (SYSTEM_COLOR_TABLE); the subsystem and
+        # signal cells below it are lighter tints of it.
+        root_colors = system_display_colors(_stored_systems(frame))
 
-        ids, labels, parents, values, colors, hover_text, system_values = [], [], [], [], [], [], []
-        for _, row in branches.iterrows():
-            root = row['_root_display']
-            system = root_system.get(root, root)
-            ids.append(root)
-            labels.append(root)
-            parents.append('')
-            values.append(int(row['Count']))
-            colors.append(root_colors.get(root, PARETO_BAR_COLOR))
-            system_values.append(system)
-            hover_text.append(
-                f"<b>{root_dimension}:</b> {root}<br>"
-                f"<b>Alertas:</b> {int(row['Count'])}<br>"
-                f"<b>Porcentaje:</b> {row['Pct']:.1f}%"
+        def signal_label(key: str) -> str:
+            return t("alerts_report.sin_senal_registrada") if key == NO_SIGNAL_KEY else FEATURE_NAMES_ES.get(key, key)
+
+        dim_system = t("alerts_general.filter_system")
+        dim_subsystem = t("alerts_general.filter_subsystem")
+        dim_trigger = t("alerts_general.filter_trigger")
+
+        ids, labels, parents, values, colors, hover_text, node_text, node_filter = [], [], [], [], [], [], [], []
+        outline_widths = []
+        has_selection = bool(selected_system or selected_trigger)
+
+        def leaf_in_selection(system, key):
+            return (not selected_system or system == selected_system) and (not selected_trigger or key == selected_trigger)
+
+        def add_node(node_id, label, parent, count, color, path_lines, text, filter_target, active=True, selected=False):
+            if has_selection and not active:
+                color = light_tint(color, 0.7)
+            outline_widths.append(3 if selected else 1)
+            share = t("alerts_charts.treemap_hover_tail", count=count, pct=count / total * 100 if total else 0.0)
+            ids.append(node_id)
+            labels.append(label)
+            parents.append(parent)
+            values.append(count)
+            colors.append(color)
+            hover_text.append("<br>".join([*path_lines, share]))
+            node_text.append(text)
+            node_filter.append(filter_target)
+
+        # Ids are positional ("0", "0/1", "0/1/2"), so two cells can never collide on a
+        # shared name (the same subsystem under two systems, a signal under two subsystems).
+        system_totals = leaves.groupby('_system', sort=False)['Count'].sum().sort_values(ascending=False)
+        for system_index, (system, system_count) in enumerate(system_totals.items()):
+            system_id = str(system_index)
+            base_color = root_colors.get(system, UNMAPPED_SYSTEM_COLOR)
+            system_line = f"<b>{dim_system}:</b> {system}"
+            system_leaves = leaves[leaves['_system'] == system]
+            leaf_active = [leaf_in_selection(system, key) for key in system_leaves['_signal_key']]
+            add_node(
+                system_id, system, '', int(system_count), base_color, [system_line],
+                f"{system} ({int(system_count)})", [TREEMAP_FILTER_SYSTEM, system],
+                active=any(leaf_active), selected=bool(selected_system) and system == selected_system and not selected_trigger,
             )
-        for _, row in leaves.iterrows():
-            root = row['_root_display']
-            signal = row['_signal_display']
-            system = root_system.get(root, root)
-            ids.append(f'{root}||{signal}')
-            labels.append(signal)
-            parents.append(root)
-            values.append(int(row['Count']))
-            colors.append(root_colors.get(root, PARETO_BAR_COLOR))
-            system_values.append(system)
-            hover_text.append(
-                f"<b>{root_dimension}:</b> {root}<br>"
-                f"<b>Señal/Variable:</b> {signal}<br>"
-                f"<b>Alertas:</b> {int(row['Count'])}<br>"
-                f"<b>Porcentaje:</b> {row['Pct']:.1f}%"
-            )
+
+            subsystem_totals = system_leaves.groupby('_subsystem', sort=False)['Count'].sum().sort_values(ascending=False)
+            for subsystem_index, (subsystem_name, subsystem_count) in enumerate(subsystem_totals.items()):
+                subsystem_id = f"{system_id}/{subsystem_index}"
+                subsystem_line = f"<b>{dim_subsystem}:</b> {subsystem_name}"
+                signal_rows = system_leaves[system_leaves['_subsystem'] == subsystem_name].sort_values('Count', ascending=False)
+                add_node(
+                    subsystem_id, subsystem_name, system_id, int(subsystem_count), light_tint(base_color, 0.3),
+                    [system_line, subsystem_line], f"{subsystem_name} ({int(subsystem_count)})", ['', ''],
+                    active=any(leaf_in_selection(system, key) for key in signal_rows['_signal_key']),
+                )
+
+                for signal_index, signal_row in enumerate(signal_rows.to_dict('records')):
+                    key = signal_row['_signal_key']
+                    label = signal_label(key)
+                    count = int(signal_row['Count'])
+                    add_node(
+                        f"{subsystem_id}/{signal_index}", label, subsystem_id, count,
+                        light_tint(base_color, 0.62),
+                        [system_line, subsystem_line, f"<b>{dim_trigger}:</b> {label}"],
+                        f"{_wrap_cell_label(label)}<br>{count}", [TREEMAP_FILTER_TRIGGER, key],
+                        active=leaf_in_selection(system, key),
+                        selected=bool(selected_trigger) and leaf_in_selection(system, key),
+                    )
 
         fig = go.Figure(
             go.Treemap(
@@ -1224,13 +1292,18 @@ def create_system_signal_treemap(alerts_df: pd.DataFrame, client: Optional[str] 
                 parents=parents,
                 values=values,
                 branchvalues='total',
-                marker=dict(colors=colors),
-                customdata=system_values,
+                marker=dict(
+                    colors=colors,
+                    line=dict(width=outline_widths, color=[PARETO_SELECTED_OUTLINE if width > 1 else 'white' for width in outline_widths]),
+                    pad=dict(t=22, l=3, r=3, b=3),
+                ),
+                customdata=node_filter,
+                text=node_text,
+                texttemplate='%{text}',
                 hovertext=hover_text,
                 hoverinfo='text',
-                texttemplate='%{label}<br>%{value}',
-                textfont=dict(size=12),
-                maxdepth=2,
+                textfont=dict(size=12, color=[_text_color_on(color) for color in colors]),
+                maxdepth=-1,
                 pathbar=dict(visible=True, thickness=18),
             )
         )
@@ -1238,17 +1311,20 @@ def create_system_signal_treemap(alerts_df: pd.DataFrame, client: Optional[str] 
             template='plotly_white',
             height=ALERTS_CHART_HEIGHT,
             margin=dict(l=5, r=5, t=5, b=5),
+            # Draw a label only where it fits at a readable size; every cell keeps its hover.
+            uniformtext=dict(minsize=10, mode='hide'),
         )
-        logger.info(f"Created system/signal treemap successfully (root dimension: {root_dimension})")
+        logger.info("Created system/subsystem/signal treemap successfully")
         return fig
 
     except Exception as e:
         logger.error(f"Error creating system/signal treemap: {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
+
 
 def _split_gap_segments(df: pd.DataFrame, time_col: str) -> List[pd.DataFrame]:
     """Split a time-sorted dataframe into contiguous chunks wherever the gap
@@ -1310,7 +1386,7 @@ def create_sensor_trends_chart_golden(
     if alert_data.empty or not feature_names:
         logger.warning("Cannot create sensor trends chart: empty data or no features")
         return go.Figure().add_annotation(
-            text="No sensor data available",
+            text=t("alerts_charts.no_sensor_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -1330,7 +1406,7 @@ def create_sensor_trends_chart_golden(
         if alert_data_filtered.empty:
             logger.warning(f"No data in time window [{time_window_start}, {time_window_end}]")
             return go.Figure().add_annotation(
-                text="No sensor data in time window",
+                text=t("alerts_charts.no_sensor_data_in_time_window"),
                 xref="paper", yref="paper",
                 x=0.5, y=0.5, showarrow=False
             )
@@ -1385,7 +1461,7 @@ def create_sensor_trends_chart_golden(
                 trigger_feature is not None
                 and trigger_feature == str(feature).strip().casefold()
             )
-            title = f'<b>GATILLO · {display_name}</b>' if is_trigger else display_name
+            title = t("alerts_charts.b_gatillo_b", display_name=display_name) if is_trigger else display_name
 
             panel_specs.append(dict(
                 feature=feature,
@@ -1481,9 +1557,9 @@ def create_sensor_trends_chart_golden(
                         line=dict(color=SIGNAL_LINE_COLOR, width=line_width),
                         hovertemplate=(
                             f'<b>{display_name}</b><br>' +
-                            'Hora: %{x|%d/%m/%Y %H:%M:%S}<br>' +
-                            'Valor: %{y:.2f}<br>' +
-                            'Estado: %{customdata}<br>' +
+                            t("alerts_charts.hora_br_2") +
+                            t("alerts_charts.valor_br") +
+                            t("alerts_charts.estado_br_2") +
                             '<extra></extra>'
                         )
                     ),
@@ -1518,8 +1594,8 @@ def create_sensor_trends_chart_golden(
             # gap-segmented so a missing limit window doesn't draw a
             # straight connector across it.
             for limit_col, limit_label, dash_style in (
-                (lower_col, 'Límite Inferior', 'dash'),
-                (upper_col, 'Límite Superior', 'dash'),
+                (lower_col, t("alerts_charts.limite_inferior"), 'dash'),
+                (upper_col, t("alerts_charts.limite_superior"), 'dash'),
             ):
                 if limit_col not in alert_data.columns or not alert_data[limit_col].notna().any():
                     continue
@@ -1530,7 +1606,7 @@ def create_sensor_trends_chart_golden(
                             x=segment['TimeStart'],
                             y=segment[limit_col],
                             mode='lines',
-                            name='Límite',
+                            name=t("alerts_charts.limite"),
                             legendgroup='limits',
                             showlegend=not limit_legend_shown,
                             line=dict(
@@ -1540,8 +1616,8 @@ def create_sensor_trends_chart_golden(
                             ),
                             hovertemplate=(
                                 limit_label + '<br>' +
-                                'Hora: %{x|%d/%m/%Y %H:%M:%S}<br>' +
-                                'Valor: %{y:.2f}<br>' +
+                                t("alerts_charts.hora_br_2") +
+                                t("alerts_charts.valor_br") +
                                 '<extra></extra>'
                             )
                         ),
@@ -1634,7 +1710,7 @@ def create_sensor_trends_chart_golden(
                 y=1,
                 xref=xref,
                 yref=f'{yref} domain',
-                text='Alerta',
+                text=t("erp.condition.alerta"),
                 showarrow=False,
                 xanchor='left',
                 yanchor='top',
@@ -1705,7 +1781,7 @@ def create_sensor_trends_chart_golden(
     except Exception as e:
         logger.error(f"Error creating sensor trends chart (golden layer): {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -1718,8 +1794,9 @@ def create_gps_route_map_golden(
     mapbox_token: str
 ) -> go.Figure:
     """
-    Create GPS route map using pre-processed golden layer data.
-    
+    Create the GPS map of the alert's location (a single marker, no route) using
+    pre-processed golden layer data.
+
     Args:
         alert_data: DataFrame with GPS data from golden layer
         unit_id: Unit identifier
@@ -1732,7 +1809,7 @@ def create_gps_route_map_golden(
     if alert_data.empty:
         logger.warning("Cannot create GPS map: empty data")
         return go.Figure().add_annotation(
-            text="No GPS data available",
+            text=t("alerts_charts.no_gps_data_available"),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -1754,59 +1831,19 @@ def create_gps_route_map_golden(
         if gps_data.empty:
             logger.warning("No GPS data with valid coordinates")
             return go.Figure().add_annotation(
-                text="No GPS data with valid coordinates",
+                text=t("alerts_charts.no_gps_data_with_valid_coordinates"),
                 xref="paper", yref="paper",
                 x=0.5, y=0.5, showarrow=False
             )
         
-        # Normalize time for color gradient
-        time_min = gps_data['TimeStart'].min()
-        time_max = gps_data['TimeStart'].max()
-        
-        if time_max > time_min:
-            gps_data['TimeNorm'] = (gps_data['TimeStart'] - time_min) / (time_max - time_min)
-        else:
-            gps_data['TimeNorm'] = 0.5
-        
-        # Create map
-        fig = go.Figure()
-        
-        # Add route line with subtle gray color for better contrast against satellite background
-        fig.add_trace(go.Scattermapbox(
-            lat=gps_data['GPSLat'],
-            lon=gps_data['GPSLon'],
-            mode='lines',
-            line=dict(width=2, color='rgba(100, 100, 100, 0.5)'),
-            showlegend=False,
-            hoverinfo='skip'
-        ))
-        
-        # Find alert point (closest to alert_time)
+        # Only the alert's own location is drawn (no route): the GPS fix closest to alert_time.
+        # The window/closest-point math stays in UTC-naive; local time is applied only to the
+        # hover text below.
         alert_idx = (gps_data['TimeStart'] - alert_time).abs().argmin()
         alert_point = gps_data.iloc[alert_idx]
-        
-        # Add all non-alert points with single blue color (use boolean masking to avoid index issues)
-        alert_point_index = gps_data.index[alert_idx]
-        non_alert_gps = gps_data[gps_data.index != alert_point_index]
-        if not non_alert_gps.empty:
-            fig.add_trace(go.Scattermapbox(
-                lat=non_alert_gps['GPSLat'],
-                lon=non_alert_gps['GPSLon'],
-                mode='markers',
-                marker=dict(
-                    size=10,
-                    color="#ea6648",  # Light red color for non-alert points
-                ),
-                showlegend=False,
-                # W34-06: local wall-clock time in the hover text. The map
-                # has no time axis to keep visually aligned (unlike the
-                # sensor-trends chart), so converting only at the display
-                # site here is enough — the windowing/closest-point math
-                # above stays in UTC-naive, unchanged.
-                text=to_local_naive(non_alert_gps['TimeStart']).dt.strftime('%H:%M:%S'),
-                hovertemplate='Hora: %{text}<extra></extra>'
-            ))
-        
+
+        fig = go.Figure()
+
         # Add white border circle first (bottom layer) for alert point
         fig.add_trace(go.Scattermapbox(
             lat=[alert_point['GPSLat']],
@@ -1835,7 +1872,7 @@ def create_gps_route_map_golden(
                 allowoverlap=True
             ),
             showlegend=False,
-            text=[f"⚠️ Alerta: {to_local_naive(alert_time).strftime('%H:%M:%S')}"],
+            text=[t("alerts_charts.alerta_3", to_local_naive_ale=to_local_naive(alert_time).strftime('%H:%M:%S'))],
             hovertemplate='%{text}<extra></extra>'
         ))
         
@@ -1844,24 +1881,24 @@ def create_gps_route_map_golden(
                 accesstoken=mapbox_token,
                 style="satellite-streets",
                 center=dict(
-                    lat=gps_data['GPSLat'].mean(),
-                    lon=gps_data['GPSLon'].mean()
+                    lat=float(alert_point['GPSLat']),
+                    lon=float(alert_point['GPSLon'])
                 ),
-                zoom=14
+                zoom=15
             ),
             title=None,
             height=600,
             margin=dict(l=0, r=0, t=10, b=0),
             showlegend=False
         )
-        
-        logger.info(f"Created GPS route map (golden layer) with {len(gps_data)} points")
+
+        logger.info("Created GPS alert-location map (golden layer)")
         return fig
-    
+
     except Exception as e:
-        logger.error(f"Error creating GPS route map (golden layer): {e}")
+        logger.error(f"Error creating GPS alert-location map (golden layer): {e}")
         return go.Figure().add_annotation(
-            text=f"Error: {str(e)}",
+            text=t("component_hours_callbacks.error", str_e=str(e)),
             xref="paper", yref="paper",
             x=0.5, y=0.5, showarrow=False
         )
@@ -1894,6 +1931,29 @@ def _first_numeric_context_value(alert_point: pd.Series, column_names: List[str]
     return None
 
 
+# Context indicators describe the operating conditions at the alert moment; they
+# are not severity-scored, so every tile uses the same informational tint instead
+# of the red/amber/green palette.
+CONTEXT_TILE_BACKGROUND = '#f0f8ff'
+# At or above this engine load the unit counts as running at full load.
+FULL_LOAD_THRESHOLD_PCT = 95
+
+
+def _context_tile(icon: str, label: str, value: str, caption: Optional[str] = None) -> dbc.Card:
+    """Standard KPI tile (ui_notes.md "Summary Statistics Cards") for a context indicator."""
+    return dbc.Card([
+        dbc.CardBody([
+            html.Div([
+                html.I(className=f"fas {icon} fa-2x text-info mb-2"),
+                html.H6(label, className="text-muted text-uppercase mb-2",
+                        style={'fontSize': '0.85rem', 'letterSpacing': '0.5px'}),
+                html.H3(value, className="mb-0 fw-bold context-tile__value"),
+                html.Small(caption, className="text-muted d-block mt-2 context-tile__caption") if caption else None,
+            ], className="text-center")
+        ])
+    ], className="shadow-sm border-0 context-tile", style={'backgroundColor': CONTEXT_TILE_BACKGROUND})
+
+
 def create_context_kpis_cards_golden(
     alert_data: pd.DataFrame,
     alert_time: pd.Timestamp,
@@ -1912,7 +1972,7 @@ def create_context_kpis_cards_golden(
         Bootstrap Row with 4 KPI cards
     """
     if alert_data.empty:
-        return dbc.Alert("No hay datos de contexto disponibles", color="info")
+        return dbc.Alert(t("alerts_tables.no_hay_datos_de_contexto_disponibles"), color="info")
     
     try:
         # Sort by time
@@ -1924,27 +1984,27 @@ def create_context_kpis_cards_golden(
         alert_point = alert_data.iloc[alert_idx]
         
         # KPI 1: Elevación
-        elevation_status = "➡️ Plano"
-        elevation_color = "secondary"
-        
+        elevation_status = t("alerts_tables.plano")
+
         if 'GPSElevation' in alert_data.columns:
             before_data = alert_data[alert_data['TimeStart'] < alert_time]
             after_data = alert_data[alert_data['TimeStart'] >= alert_time]
-            
+
             if not before_data.empty and not after_data.empty:
                 elevation_before = before_data['GPSElevation'].tail(5).mean()
                 elevation_after = after_data['GPSElevation'].head(5).mean()
-                
+
                 if pd.notna(elevation_before) and pd.notna(elevation_after):
                     gradient = (elevation_after - elevation_before) / 5
-                    
+
                     if gradient > 0.05:
-                        elevation_status = "⬆️ Subiendo"
-                        elevation_color = "info"
+                        elevation_status = t("alerts_tables.subiendo")
                     elif gradient < -0.05:
-                        elevation_status = "⬇️ Bajando"
-                        elevation_color = "warning"
-        
+                        elevation_status = t("alerts_tables.bajando")
+
+        # The shared catalog texts carry a leading arrow emoji; the tile has its own icon.
+        elevation_status = re.sub(r'^[^\w]+', '', elevation_status)
+
         # KPI 2: Carga (Payload)
         payload_value = alert_point.get('Payload_Value', 'N/A')
         if pd.isna(payload_value):
@@ -1953,18 +2013,16 @@ def create_context_kpis_cards_golden(
             # Round to 0 decimals if numeric
             try:
                 payload_value = f"{float(payload_value):.0f} t"
-            except:
+            except (TypeError, ValueError):
                 pass
-        payload_status = f"📦 {payload_value}"
-        payload_color = "primary"
-        
+
         # KPI 3: Carga de Motor (EngLoad)
         engine_load = "N/A"
-        load_color = "secondary"
-        
+        engine_load_caption = None
+
         # Log available columns for debugging
         logger.info(f"Available columns for KPI: {list(alert_point.index)[:10]}...")  # First 10 columns
-        
+
         # Capstone publishes canonical snake_case signals and may also carry
         # the legacy aliases. Prefer the canonical contract, while retaining
         # the aliases used by the CDA golden layer.
@@ -1977,24 +2035,21 @@ def create_context_kpis_cards_golden(
             'EngineLoad',
         ]
         engload_value = _first_numeric_context_value(alert_point, engload_cols)
-        
+
         if engload_value is not None:
-            engine_load = f"⚙️ {engload_value:.0f}%"
-            
-            # Color based on load level
-            if engload_value < 50:
-                load_color = "success"
-            elif engload_value < 80:
-                load_color = "warning"
-            else:
-                load_color = "danger"
+            engine_load = f"{engload_value:.0f}%"
+            # A bare "100%" reads as an alarm; say what it means at the alert moment.
+            engine_load_caption = (
+                t("alerts_charts.carga_motor_plena")
+                if engload_value >= FULL_LOAD_THRESHOLD_PCT
+                else t("alerts_charts.carga_motor_contexto")
+            )
         else:
             logger.warning("EngLoad_Value not found in data or is NaN")
-        
+
         # KPI 4: Velocidad de Motor (EngSpd)
         engine_rpm = "N/A"
-        rpm_color = "success"
-        
+
         rpm_value = _first_numeric_context_value(
             alert_point,
             [
@@ -2005,63 +2060,17 @@ def create_context_kpis_cards_golden(
             ],
         )
         if rpm_value is not None:
-            engine_rpm = f"🏎️ {rpm_value:.0f} RPM"
-        
-        # Create 4 KPI cards in vertical layout (1 column x 4 rows)
+            engine_rpm = f"{rpm_value:.0f} RPM"
+
+        # Four tiles of one style, stacked in a single column.
         return html.Div([
-            # Row 1: Elevación
-            dbc.Row([
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardBody([
-                            html.H6("Elevación", className="text-muted mb-2 text-uppercase", 
-                                   style={'fontSize': '0.85rem'}),
-                            html.H5(elevation_status, className=f"text-{elevation_color} mb-0")
-                        ])
-                    ], color=elevation_color, outline=True, className="text-center")
-                ], md=12)
-            ], className="mb-3"),
-            
-            # Row 2: Carga
-            dbc.Row([
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardBody([
-                            html.H6("Carga", className="text-muted mb-2 text-uppercase",
-                                   style={'fontSize': '0.85rem'}),
-                            html.H5(payload_status, className=f"text-{payload_color} mb-0")
-                        ])
-                    ], color=payload_color, outline=True, className="text-center")
-                ], md=12)
-            ], className="mb-3"),
-            
-            # Row 3: Carga de Motor
-            dbc.Row([
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardBody([
-                            html.H6("Carga de Motor", className="text-muted mb-2 text-uppercase",
-                                   style={'fontSize': '0.85rem'}),
-                            html.H5(engine_load, className=f"text-{load_color} mb-0")
-                        ])
-                    ], color=load_color, outline=True, className="text-center")
-                ], md=12)
-            ], className="mb-3"),
-            
-            # Row 4: Velocidad Motor
-            dbc.Row([
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardBody([
-                            html.H6("Velocidad Motor", className="text-muted mb-2 text-uppercase",
-                                   style={'fontSize': '0.85rem'}),
-                            html.H5(engine_rpm, className=f"text-{rpm_color} mb-0")
-                        ])
-                    ], color=rpm_color, outline=True, className="text-center")
-                ], md=12)
-            ])
+            html.Div(_context_tile("fa-mountain", t("alerts_charts.elevacion"), elevation_status), className="mb-3"),
+            html.Div(_context_tile("fa-weight-hanging", t("alerts_charts.carga"), payload_value), className="mb-3"),
+            html.Div(_context_tile("fa-cog", t("alerts_charts.carga_de_motor"), engine_load,
+                                   caption=engine_load_caption), className="mb-3"),
+            html.Div(_context_tile("fa-tachometer-alt", t("alerts_charts.velocidad_motor"), engine_rpm)),
         ])
-    
+
     except Exception as e:
         logger.error(f"Error creating context KPIs (golden): {e}")
-        return dbc.Alert(f"Error al crear KPIs de contexto: {str(e)}", color="danger")
+        return dbc.Alert(t("alerts_charts.error_al_crear_kpis_de_contexto", str_e=str(e)), color="danger")

@@ -2,28 +2,30 @@ import pandas as pd
 import pytest
 
 from src.data.alert_scope import scope_alerts
-from src.data.loaders import load_alerts_data
+from src.data.loaders import load_alerts_for_scope
 from src.campbell_ai.data import DashboardDataRepository
+from tests.alert_partition_support import build_partitions, write_consolidated_csv
 
 
 @pytest.mark.parametrize("client, expected", [("emin", ["1"]), ("cda", ["1", "2", "3", "4"])])
 def test_alert_loaders_scope_before_aggregation(tmp_path, monkeypatch, client, expected):
-    path = tmp_path / "alerts" / "golden" / client / "consolidated_alerts.csv"
-    path.parent.mkdir(parents=True)
-    pd.DataFrame({
+    frame = pd.DataFrame({
         "FusionID": ["1", "2", "3", "4"],
+        "UnitId": ["U"] * 4,
         "tipo_alerta": ["Mecánica", "Operacional", None, ""],
         "Timestamp": ["2026-01-01"] * 4,
         "sistema": ["Motor"] * 4,
         "subsistema": ["Motor"] * 4,
         "componente": ["Motor"] * 4,
         "Trigger_type": ["Telemetria"] * 4,
-    }).to_csv(path, index=False)
+    })
+    write_consolidated_csv(tmp_path, client, frame)
+    build_partitions(tmp_path, client)
     monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
-    dashboard = load_alerts_data(client)
-    ai = DashboardDataRepository(tmp_path).load("alerts", client)
+    monkeypatch.setenv("ALERTS_V2_ENABLED", "0")
+    dashboard = load_alerts_for_scope(client)
     assert dashboard["FusionID"].astype(str).tolist() == expected
-    assert ai["FusionID"].astype(str).tolist() == expected
+    assert scope_alerts(frame, client)["FusionID"].tolist() == expected
 
 
 def test_emin_without_type_excludes_all():
@@ -31,12 +33,17 @@ def test_emin_without_type_excludes_all():
     assert scope_alerts(frame, " EMIN ").empty
     assert len(scope_alerts(frame, "ENEX")) == 2
 
-def test_emin_query_with_no_mechanical_alerts(tmp_path):
+def test_ai_alerts_scope_and_empty_query(tmp_path):
     import json
 
     path = tmp_path / "alerts" / "golden" / "emin" / "consolidated_alerts.csv"
     path.parent.mkdir(parents=True)
-    pd.DataFrame({"Timestamp": ["2026-01-01"], "tipo_alerta": ["Operacional"]}).to_csv(path, index=False)
-    result = json.loads(DashboardDataRepository(tmp_path).query_alerts("EMIN"))
-    assert result["total"] == 0
-    assert result["records"] == []
+    frame = pd.DataFrame({"FusionID": ["1", "2"], "UnitId": ["U", "U"], "Timestamp": ["2026-01-01", "2026-01-02"], "tipo_alerta": ["Mecánica", "Operacional"]})
+    write_consolidated_csv(tmp_path, "emin", frame)
+    build_partitions(tmp_path, "emin")
+    repository = DashboardDataRepository(tmp_path)
+    assert len(repository.load("alerts", "EMIN")) == 1
+    other = tmp_path / "other"
+    write_consolidated_csv(other, "emin", frame.iloc[1:])
+    build_partitions(other, "emin")
+    assert json.loads(DashboardDataRepository(other).query_alerts("EMIN"))["total"] == 0

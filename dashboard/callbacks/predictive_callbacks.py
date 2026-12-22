@@ -2,11 +2,11 @@
 Predictive callbacks - handles internal tab switching and evidence interactivity.
 """
 
+from src.i18n import t
+from dashboard.components.labels import status_label
 from dash import html, dcc, Input, Output, State, no_update, ALL, ctx
 import pandas as pd
 from src.utils.logger import get_logger
-from config.settings import get_settings
-from src.data.loaders import get_latest_component_hours
 from dashboard.components.predictive_config import (
     resolve_failure_modes,
     resolve_failure_mode_options,
@@ -17,25 +17,109 @@ from dashboard.tabs.tab_predictive_overview import (
     _load_component_data as _load_overview_component,
     _render_component_overview,
     _failure_table,
+    attach_component_hours,
+    attach_general_status,
     attach_status,
+    load_active_curve,
+    load_latest_risk_levels,
+    load_status_frame,
+    load_unit_component_hours,
+    render_long_view,
+    render_short_view,
+    LAYER2_CONTENT_ID,
+    LAYER2_LONG,
+    LAYER2_TABS_ID,
+    LONG_PANEL,
+    RISK_BUSY_CLASS,
+    RISK_IDLE_CLASS,
+    SHORT_PANEL,
     WINDOW_SUFFIX,
-    _load_component_hours_if_available,
+    long_view_update,
+    short_view_update,
 )
+from dashboard.callbacks.predictive_downloads_callbacks import report_target
+from dashboard.components.predictive_downloads_ui import failure_mode_selector_card, report_button
 from dashboard.tabs.tab_predictive_evidence import (
     _load_component_data as _load_evidence_component,
     render_initial_content,
     render_detailed_evidence,
+    unit_banner_style,
 )
-from dashboard.components.accumulated_curve import (
-    build_accumulated_figure,
-    build_accumulated_figure_from_curve,
-    _get_legacy_curve_data,
-    _curve_badge_row,
-    _curve_chip_groups,
-)
-from src.data import predictive_v2
 
 logger = get_logger(__name__)
+
+
+def _long_view_update(event, state, client, component):
+    """Long View panel update, or None when the client has no curve."""
+    active = load_active_curve(client, component)
+    return None if active is None else long_view_update(event, state, active)
+
+
+def _short_view_update(event, state, client, component):
+    """Short View panel update, or None when the client/component has no data."""
+    latest = load_status_frame(client, component)
+    return None if latest is None else short_view_update(event, state, latest, client, component)
+
+
+def register_selection_callback(app, panel, update):
+    """Wire one unit-selection panel (dropdown / chips / risk badges / chart).
+
+    This callback is the only place the panel's selection changes. Whatever was
+    touched (the dropdown, a chip, a risk badge, the active badge again), the new
+    selection is computed once from the stored one by `update(event, state, client,
+    component)` and written back to every view - the store, the dropdown, the
+    chips, the badges and the chart - so none of them can be left showing
+    something else. Each panel has its own ids and store, so the Short View's and
+    the Long View's selections never touch each other. While it runs, the panel's
+    badges and chips are locked (`RISK_BUSY_CLASS`) so rapid clicks cannot overlap.
+    """
+    @app.callback(
+        Output(panel.state_id, "data"),
+        Output(panel.dropdown_id, "value"),
+        Output({"type": panel.chip, "unit": ALL}, "className"),
+        Output({"type": panel.badge, "badge": ALL}, "className"),
+        Output(panel.graph_id, "figure"),
+        Input(panel.dropdown_id, "value"),
+        Input({"type": panel.chip, "unit": ALL}, "n_clicks"),
+        Input({"type": panel.badge, "badge": ALL}, "n_clicks"),
+        State(panel.state_id, "data"),
+        State("predictive-ev-client-store", "data"),
+        State("predictive-ev-component-store", "data"),
+        running=[(Output(panel.risk_id, "className"), RISK_BUSY_CLASS, RISK_IDLE_CLASS)],
+        prevent_initial_call=True,
+    )
+    def update_selection(dropdown_value, _chip_clicks, _badge_clicks, state, client, component):
+        unchanged = (no_update,) * 5
+        triggered = ctx.triggered_id
+        if triggered == panel.dropdown_id:
+            event = ("dropdown", dropdown_value or [])
+        elif isinstance(triggered, dict):
+            # Re-rendered buttons arrive with n_clicks 0; only a real click counts.
+            if not (ctx.triggered and ctx.triggered[0].get("value")):
+                return unchanged
+            event = ("chip", triggered["unit"]) if triggered["type"] == panel.chip else ("badge", triggered["badge"])
+        else:
+            return unchanged
+
+        result = update(event, state, client, component) if client and component else None
+        if result is None:
+            return unchanged
+        if event[0] == "dropdown" and result["state"] == state:
+            return unchanged  # an echo of our own update: nothing changed
+
+        chip_units = [item["id"]["unit"] for item in ctx.outputs_list[2]]
+        badges = [item["id"]["badge"] for item in ctx.outputs_list[3]]
+        return (
+            result["state"],
+            # the dropdown already shows what the user just picked in it
+            no_update if event[0] == "dropdown" else result["selected"],
+            [result["chip_classes"][u] for u in chip_units],
+            [result["badge_classes"][b] for b in badges],
+            result["figure"],
+        )
+
+    return update_selection
+
 
 # _load_real_oil_samples was moved to
 # dashboard.components.predictive_config.load_real_oil_samples so
@@ -56,8 +140,9 @@ def register_callbacks(app):
         Input("predictive-component-internal-tabs", "value"),
         State("predictive-ev-client-store", "data"),
         State("predictive-ev-component-store", "data"),
+        State("predictive-selected-unit-store", "data"),
     )
-    def switch_internal_tab(tab_value, client, component):
+    def switch_internal_tab(tab_value, client, component, selected_unit):
         if not client or not component:
             return no_update
 
@@ -66,11 +151,11 @@ def register_callbacks(app):
             components = _discover_components(client)
             filepath = components.get(component)
             if not filepath:
-                return html.P(f"No hay datos para {component}.", className="text-muted text-center")
+                return html.P(t("predictive_callbacks.no_hay_datos_para", component=component), className="text-muted text-center")
 
             df, df_latest, prev_ranking = _load_overview_component(filepath, component, client)
             if df_latest is None or df_latest.empty:
-                return html.P(f"No hay datos disponibles para {component}.", className="text-muted text-center")
+                return html.P(t("tab_predictive_overview.no_hay_datos_disponibles_para", component=component), className="text-muted text-center")
 
             return _render_component_overview(df_latest, prev_ranking, component, client, df=df)
 
@@ -79,11 +164,20 @@ def register_callbacks(app):
             components = _discover_components(client)
             filepath = components.get(component)
             if not filepath:
-                return html.P(f"No hay datos para {component}.", className="text-muted text-center")
+                return html.P(t("predictive_callbacks.no_hay_datos_para", component=component), className="text-muted text-center")
 
             df, df_latest = _load_evidence_component(filepath, component, client)
             units = sorted(df["Unit"].unique()) if df is not None else []
             failure_mode_options = resolve_failure_mode_options(component, client)
+
+            # A unit picked in Resumen (scatter/table click) or earlier in this
+            # tab wins over the first-unit default. It is offered as an option
+            # even if this component has no data for it, so the selector always
+            # shows the clicked unit and Evidence renders its standard no-data state.
+            unit_options = list(units)
+            if selected_unit and selected_unit not in unit_options:
+                unit_options.append(selected_unit)
+            default_unit = selected_unit or (units[0] if units else None)
 
             return html.Div([
                 # Unit selector
@@ -91,8 +185,8 @@ def register_callbacks(app):
                     html.Div([
                         dcc.Dropdown(
                             id="predictive-ev-unit",
-                            options=[{"label": u, "value": u} for u in units],
-                            value=units[0] if units else None,
+                            options=[{"label": u, "value": u} for u in unit_options],
+                            value=default_unit,
                             clearable=False,
                             className="ev-unit-dropdown",
                         ),
@@ -105,42 +199,86 @@ def register_callbacks(app):
                 # KPIs and fleet (updated by callback)
                 html.Div(id="predictive-ev-initial-content", className="mt-4"),
 
-                # Failure mode selector
-                html.Div([
-                    html.Div([
-                        html.H5([html.I(className="fas fa-cogs me-2"), "Seleccionar Modo de Falla"], className="mb-2"),
-                        html.P("Elige un modo de falla para ver evidencia detallada de aceite y telemetría",
-                               className="text-muted mb-2", style={"fontSize": "12px"}),
-                    ]),
-                    dcc.Dropdown(
-                        id="predictive-ev-failure-mode",
-                        options=failure_mode_options,
-                        value=None,
-                        clearable=False,
-                        className="ev-unit-dropdown",
-                        style={"marginTop": "8px"}
-                    ),
-                ], className="card shadow-sm", style={"marginBottom": "1.5rem", "padding": "16px"}),
+                # Failure mode selector, with the raw-evidence (.xlsx) downloads beside it
+                failure_mode_selector_card(failure_mode_options, default_unit),
 
                 # Detailed evidence (updated by callback)
                 html.Div(id="predictive-ev-detailed-content"),
             ])
 
     # ══════════════════════════════════════════════════════════════════════════
-    # OVERVIEW: Análisis de Riesgo view switch (Riesgo Acumulado / Prioridad Actual)
+    # OVERVIEW: Layer 2 submenu (Short View / Long View)
     # ══════════════════════════════════════════════════════════════════════════
 
     @app.callback(
-        Output("predictive-risk-curve-container", "style"),
-        Output("predictive-risk-priority-container", "style"),
-        Input("predictive-risk-view-selector", "value"),
+        Output(LAYER2_CONTENT_ID, "children"),
+        Input(LAYER2_TABS_ID, "value"),
+        State("predictive-ev-client-store", "data"),
+        State("predictive-ev-component-store", "data"),
         prevent_initial_call=True,
     )
-    def toggle_risk_view(view):
-        """Switch between the accumulated-risk curve and the priority cards without re-rendering either."""
-        if view == "acumulado":
-            return {"display": "block"}, {"display": "none"}
-        return {"display": "none"}, {"display": "block"}
+    def switch_layer2_view(view, client, component):
+        """Render the picked analysis under the Layer 2 submenu. The Short View is
+        pre-rendered with Resumen; the Long View is built here, only when asked for."""
+        if not client or not component:
+            return no_update
+        filepath = _discover_components(client).get(component)
+        if not filepath:
+            return no_update
+        _, df_latest, _ = _load_overview_component(filepath, component, client)
+        if df_latest is None or df_latest.empty:
+            return no_update
+        if view == LAYER2_LONG:
+            return render_long_view(client, component, df_latest["Unit"])
+        return render_short_view(attach_status(df_latest, client, component), client, component)
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # OVERVIEW: unit selection of each Layer 2 chart (dropdown / chips / risk badges / chart)
+    # ══════════════════════════════════════════════════════════════════════════
+
+    register_selection_callback(app, SHORT_PANEL, _short_view_update)
+    register_selection_callback(app, LONG_PANEL, _long_view_update)
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # OVERVIEW -> EVIDENCE: click a scatter point / table row to open that unit
+    # ══════════════════════════════════════════════════════════════════════════
+
+    @app.callback(
+        Output("predictive-component-internal-tabs", "value"),
+        Output("predictive-selected-unit-store", "data", allow_duplicate=True),
+        Input("predictive-fleet-scatter", "clickData"),
+        Input({"type": "predictive-fm-row", "unit": ALL}, "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def navigate_to_evidence_from_overview(click_data, _row_clicks):
+        """Open Evidence with the clicked unit selected. Only the unit travels:
+        the failure mode keeps Evidence's own default."""
+        triggered = ctx.triggered_id
+        unit = None
+        if triggered == "predictive-fleet-scatter":
+            points = (click_data or {}).get("points") or []
+            if points:
+                unit = points[0].get("customdata", points[0].get("text"))
+                if isinstance(unit, (list, tuple)):
+                    unit = unit[0] if unit else None
+        elif isinstance(triggered, dict) and triggered.get("type") == "predictive-fm-row":
+            # A re-rendered (re-sorted) table creates fresh rows with n_clicks 0;
+            # only a real click, i.e. a positive count, navigates.
+            if ctx.triggered and ctx.triggered[0].get("value"):
+                unit = triggered.get("unit")
+        if not unit:
+            return no_update, no_update
+        return "evidencia", unit
+
+    @app.callback(
+        Output("predictive-selected-unit-store", "data", allow_duplicate=True),
+        Input("predictive-ev-unit", "value"),
+        prevent_initial_call=True,
+    )
+    def remember_evidence_unit(selected_unit):
+        """Mirror Evidence's selector so leaving and re-entering the tab keeps
+        the unit instead of snapping back to an earlier click or the first unit."""
+        return selected_unit or no_update
 
     # ══════════════════════════════════════════════════════════════════════════
     # OVERVIEW: Sort failure mode table by selected period
@@ -178,7 +316,10 @@ def register_callbacks(app):
             return no_update, no_update
 
         failure_modes = resolve_failure_modes(component, client)
-        latest = attach_status(df_latest, client, component)
+        active = load_active_curve(client, component)
+        latest = attach_general_status(
+            attach_component_hours(attach_status(df_latest, client, component), active), active
+        )
         fm_keys = list(failure_modes.keys())
 
         state = dict(state or {})
@@ -212,125 +353,9 @@ def register_callbacks(app):
         else:
             sorted_df = latest.sort_values(["avg_ranking_30d", "Unit"], ascending=[False, True])
 
-        return _failure_table(sorted_df, window, sort_by, ascending, failure_modes), state
-
-    # ══════════════════════════════════════════════════════════════════════════
-    # OVERVIEW: Curva Acumulada — selector de unidades y badges de riesgo
-    # ══════════════════════════════════════════════════════════════════════════
-
-    @app.callback(
-        Output("predictive-curve-unit-select", "value"),
-        Output("predictive-curve-badge-store", "data"),
-        Input({"type": "predictive-curve-chip", "unit": ALL}, "n_clicks"),
-        Input({"type": "predictive-curve-badge", "status": ALL}, "n_clicks"),
-        Input("predictive-curve-unit-select", "value"),
-        State("predictive-curve-badge-store", "data"),
-        State("predictive-curve-units-store", "data"),
-        State("predictive-curve-resumen-store", "data"),
-        prevent_initial_call=True,
-    )
-    def sync_curve_selection(_chip_clicks, _badge_clicks, dropdown_value, active_badge, units_all, resumen_data):
-        """Mantiene sincronizados el dropdown de unidades, los chips de color
-        y los badges de riesgo, sin tocar la fuente de datos - todo se
-        resuelve contra los Store llenados en el render inicial (units y
-        resumen no cambian con la seleccion).
-
-        El dropdown es a la vez Input y Output de este callback (un click en
-        un chip o badge lo actualiza), asi que cada cambio se re-dispara a si
-        mismo con ctx.triggered_id apuntando al propio dropdown. Para no
-        entrar en un ciclo que borre el badge activo que se acaba de fijar,
-        esa rama no limpia el filtro incondicionalmente: primero comprueba si
-        el valor actual del dropdown sigue siendo exactamente el conjunto que
-        implica el badge activo (eco de este mismo callback) - solo lo limpia
-        si el usuario lo diverge a mano.
-        """
-        units_all = units_all or []
-        resumen_data = resumen_data or {}
-        zona_por_unit = dict(zip(resumen_data.get("Unit", []), resumen_data.get("zona_final", [])))
-
-        triggered = ctx.triggered_id
-
-        if isinstance(triggered, dict) and triggered.get("type") == "predictive-curve-chip":
-            unit = triggered["unit"]
-            current = list(dropdown_value or [])
-            if unit in current:
-                current.remove(unit)
-            else:
-                current.append(unit)
-            return current, None
-
-        if isinstance(triggered, dict) and triggered.get("type") == "predictive-curve-badge":
-            status = triggered["status"]
-            if active_badge == status:
-                return units_all, None
-            return [u for u in units_all if zona_por_unit.get(u) == status], status
-
-        # El dropdown cambio (typeahead, quitar un tag, etc). Si no hay badge
-        # activo no hay nada que reconciliar; si lo hay, solo se limpia
-        # cuando la seleccion actual ya no coincide con lo que ese badge
-        # implicaba (ver docstring).
-        if active_badge is None:
-            return no_update, no_update
-        expected = sorted(u for u in units_all if zona_por_unit.get(u) == active_badge)
-        if sorted(dropdown_value or []) == expected:
-            return no_update, no_update
-        return no_update, None
-
-    @app.callback(
-        Output("predictive-curve-graph", "figure"),
-        Output("predictive-curve-chips", "children"),
-        Output("predictive-curve-badges", "children"),
-        Input("predictive-curve-unit-select", "value"),
-        Input("predictive-curve-badge-store", "data"),
-        State("predictive-ev-client-store", "data"),
-        State("predictive-ev-component-store", "data"),
-        State("predictive-curve-colormap-store", "data"),
-        prevent_initial_call=True,
-    )
-    def update_curve_display(selected_units, active_badge, client, component, color_map):
-        """Reconstruye el grafico + chips + badges cuando cambia la
-        seleccion de unidades o el filtro de badge activo. Reusa la misma
-        fuente (cumulative_risk_curve precomputada o el pipeline legacy
-        cacheado via _get_legacy_curve_data) que _render_component_overview,
-        para no divergir de que curva se muestra en el render inicial.
-        """
-        if not client or not component:
-            return no_update, no_update, no_update
-
-        selected_units = selected_units or []
-
-        components = _discover_components(client)
-        filepath = components.get(component)
-        if not filepath:
-            return no_update, no_update, no_update
-
-        df_curve = None
-        try:
-            df_curve = predictive_v2.read_cumulative_risk_curve(client, component)
-        except Exception as exc:  # noqa: BLE001 - la curva nunca rompe la UI
-            logger.warning(f"No se pudo leer cumulative_risk_curve para {client}/{component}: {exc}")
-
-        if df_curve is not None and not df_curve.empty:
-            fig, resumen, units_all, curve_color_map = build_accumulated_figure_from_curve(
-                df_curve, component=component, selected_units=selected_units,
-            )
-        else:
-            df, _df_latest, _prev = _load_overview_component(filepath, component, client)
-            df_component_hours = _load_component_hours_if_available(client)
-            if df is None or df.empty or df_component_hours is None or df_component_hours.empty:
-                return no_update, no_update, no_update
-            df_acum = _get_legacy_curve_data(client, component, df, df_component_hours)
-            fig, resumen, units_all, curve_color_map = build_accumulated_figure(
-                df_acum, component=component, selected_units=selected_units,
-            )
-
-        if fig is None:
-            return no_update, no_update, no_update
-
-        color_map = color_map or curve_color_map
-        chips = _curve_chip_groups(units_all, color_map, resumen, selected_units)
-        badges = _curve_badge_row(resumen, active_badge)
-        return fig, chips, badges
+        return _failure_table(
+            sorted_df, window, sort_by, ascending, failure_modes, load_latest_risk_levels(client, component),
+        ), state
 
     # ══════════════════════════════════════════════════════════════════════════
     # EVIDENCE: Unit banner
@@ -347,88 +372,39 @@ def register_callbacks(app):
             return None
 
         # Load data to get status context
-        ranking_text = ""
         status_text = ""
-        status_color = "#667eea"
         if client and component:
             components = _discover_components(client)
             filepath = components.get(component)
             if filepath:
                 _, df_latest = _load_evidence_component(filepath, component, client)
                 if df_latest is not None and not df_latest.empty:
-                    # Status via attach_status() (same source as Estado de
-                    # Flota, REQ-PR-04) so the banner never disagrees with the
-                    # priority cards for the same unit.
-                    latest_with_status = attach_status(df_latest, client, component)
+                    # Same Estado as the Riesgo por Modo de Falla table: the worse of
+                    # the short view (attach_status, REQ-PR-04) and the unit's
+                    # long-view curve state.
+                    latest_with_status = attach_general_status(
+                        attach_status(df_latest, client, component), load_active_curve(client, component)
+                    )
                     row = latest_with_status[latest_with_status["Unit"] == selected_unit]
                     if not row.empty:
                         row = row.iloc[0]
-                        ranking_val = float(row.get("ranking", 0))
-                        ranking_text = f"{ranking_val:.0f}/100"
-                        status_text = row["status"]
-                        status_color = {
-                            "Anormal": "#e24b4a",
-                            "Alerta": "#ef9f27",
-                            "Normal": "#1d9e75",
-                        }.get(status_text, "#667eea")
+                        status_text = row["general_status"]
+
+        # Banner and Estado badge colors come from the unit's status alone
+        banner_style = unit_banner_style(status_text)
 
         component_label = (component or "").title()
 
-        # ── Load component horómetro (at last evidence date) ──
+        # ── Component horómetro: the Predictivo section's single component-hours
+        # source (cumulative_risk_curve), same value as the Resumen table, the
+        # Long View and the fleet scatter tooltip ──
         horometro_text = "—"
         horometro_date = ""
-        if client and component:
-            settings = get_settings()
-            allowed = [c.upper() for c in settings.component_hours_allowed_clients]
-            if client.upper() in allowed:
-                comp_hours_file = settings.get_component_hours_path(client.lower())
-                if comp_hours_file.exists():
-                    try:
-                        from src.data.loaders import load_component_hours
-                        import re as _re
-                        all_hours = load_component_hours(comp_hours_file)
-                        if not all_hours.empty:
-                            # Normalize unit IDs (T_09 vs T_9)
-                            def _norm_uid(uid):
-                                m = _re.match(r'^([A-Za-z]+_)0*(\d+)$', str(uid))
-                                return f"{m.group(1)}{m.group(2)}" if m else str(uid)
-
-                            unit_norm = _norm_uid(selected_unit)
-                            all_hours['_uid_norm'] = all_hours['unitId'].apply(_norm_uid)
-
-                            # Get last evidence date
-                            components_map = _discover_components(client)
-                            filepath = components_map.get(component)
-                            last_ev_date = None
-                            if filepath:
-                                df_ev, _ = _load_evidence_component(filepath, component, client)
-                                if df_ev is not None:
-                                    df_ev_unit = df_ev[df_ev["Unit"] == selected_unit]
-                                    if not df_ev_unit.empty:
-                                        last_ev_date = df_ev_unit["Fecha"].max()
-
-                            hours_component_name = settings.get_component_hours_name(client, component)
-                            unit_hours = all_hours[
-                                (all_hours['_uid_norm'] == unit_norm) &
-                                (all_hours['componentName'] == hours_component_name)
-                            ].copy()
-
-                            if not unit_hours.empty and last_ev_date is not None:
-                                unit_hours['date_diff'] = abs(unit_hours['sampleDate'] - last_ev_date)
-                                closest = unit_hours.sort_values('date_diff').iloc[0]
-                                hrs = closest['componentHours_cleaned']
-                                date_val = closest['sampleDate']
-                                if pd.notna(hrs):
-                                    horometro_text = f"{hrs:,.0f} hrs"
-                                if pd.notna(date_val):
-                                    horometro_date = pd.to_datetime(date_val).strftime('%d %b %Y')
-                            elif not unit_hours.empty:
-                                latest_row = unit_hours.sort_values('sampleDate').iloc[-1]
-                                hrs = latest_row['componentHours_cleaned']
-                                if pd.notna(hrs):
-                                    horometro_text = f"{hrs:,.0f} hrs"
-                    except Exception as e:
-                        logger.warning(f"Could not load component hours for banner: {e}")
+        point = load_unit_component_hours(client, component, selected_unit) if client and component else None
+        if point is not None:
+            hours, reading_date = point
+            horometro_text = f"{hours:,.0f} hrs"
+            horometro_date = pd.to_datetime(reading_date).strftime('%d %b %Y')
 
         return html.Div([
             html.Div([
@@ -438,7 +414,7 @@ def register_callbacks(app):
                         html.I(className="fas fa-truck", style={"fontSize": "28px"}),
                     ], style={"marginRight": "16px"}),
                     html.Div([
-                        html.Div("Unidad en Análisis", style={
+                        html.Div(t("predictive_callbacks.unidad_en_analisis"), style={
                             "fontSize": "11px", "fontWeight": "500",
                             "textTransform": "uppercase", "letterSpacing": "0.5px",
                             "opacity": "0.8", "marginBottom": "2px"
@@ -447,16 +423,18 @@ def register_callbacks(app):
                             "fontSize": "32px", "fontWeight": "700", "letterSpacing": "-0.5px",
                             "lineHeight": "1.1"
                         }),
-                        html.Div(f"Componente: {component_label}", style={
+                        html.Div(t("predictive_callbacks.componente", component_label=component_label), style={
                             "fontSize": "12px", "opacity": "0.8", "marginTop": "2px"
                         }),
                     ]),
                 ], style={"display": "flex", "alignItems": "center"}),
-                # Status badges on the right (ranking + horómetro + estado)
+                # Right-hand cluster: "Ver reporte", horómetro and estado
                 html.Div([
+                    # Reportabilidad filtered by this unit; greyed out when the unit has no report there
+                    report_button(report_target(client, component, selected_unit), selected_unit),
                     # Horómetro badge
                     html.Div([
-                        html.Div("Horómetro", style={
+                        html.Div(t("tables.horometro"), style={
                             "fontSize": "10px", "textTransform": "uppercase",
                             "letterSpacing": "0.5px", "opacity": "0.8", "marginBottom": "4px"
                         }),
@@ -467,36 +445,24 @@ def register_callbacks(app):
                             "fontSize": "9px", "opacity": "0.7", "marginTop": "2px"
                         }) if horometro_date else None,
                     ], style={"textAlign": "center", "marginRight": "20px"}),
-                    # Ranking badge
                     html.Div([
-                        html.Div("Ranking Actual", style={
+                        html.Div(t("fleet_overview.col_status"), style={
                             "fontSize": "10px", "textTransform": "uppercase",
                             "letterSpacing": "0.5px", "opacity": "0.8", "marginBottom": "4px"
                         }),
-                        html.Div(ranking_text, style={
-                            "fontSize": "24px", "fontWeight": "700"
-                        }),
-                    ], style={"textAlign": "center", "marginRight": "20px"}),
-                    html.Div([
-                        html.Div("Estado", style={
-                            "fontSize": "10px", "textTransform": "uppercase",
-                            "letterSpacing": "0.5px", "opacity": "0.8", "marginBottom": "4px"
-                        }),
-                        html.Span(status_text, style={
-                            "background": "rgba(255,255,255,0.2)",
+                        html.Span(status_label(status_text), style={
+                            **banner_style["badge"],
                             "padding": "4px 12px", "borderRadius": "12px",
                             "fontSize": "13px", "fontWeight": "600",
-                            "border": "1px solid rgba(255,255,255,0.4)"
-                        }),
+                        }, **{"data-tier": banner_style["tier"] or "sin_datos"}),
                     ], style={"textAlign": "center"}),
                 ], style={"display": "flex", "alignItems": "center"}),
             ], style={
                 "display": "flex", "justifyContent": "space-between", "alignItems": "center"
             })
         ], style={
-            "background": f"linear-gradient(135deg, {status_color} 0%, {status_color}dd 100%)",
-            "color": "white", "padding": "20px 28px", "borderRadius": "12px",
-            "boxShadow": f"0 4px 12px {status_color}44", "marginBottom": "1.5rem"
+            **banner_style["banner"],
+            "padding": "20px 28px", "borderRadius": "12px", "marginBottom": "1.5rem"
         })
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -511,16 +477,16 @@ def register_callbacks(app):
     )
     def update_initial_content(selected_unit, client, component):
         if not selected_unit or not client or not component:
-            return html.Div(html.P("Seleccione una unidad.", className="text-muted text-center", style={"padding": "40px"}))
+            return html.Div(html.P(t("predictive_callbacks.seleccione_una_unidad"), className="text-muted text-center", style={"padding": "40px"}))
 
         components = _discover_components(client)
         filepath = components.get(component)
         if not filepath:
-            return html.Div(html.P("No hay datos disponibles.", className="text-muted text-center", style={"padding": "40px"}))
+            return html.Div(html.P(t("tab_predictive_evidence.no_hay_datos_disponibles"), className="text-muted text-center", style={"padding": "40px"}))
 
         df, df_latest = _load_evidence_component(filepath, component, client)
         if df is None:
-            return html.Div(html.P("No hay datos disponibles.", className="text-muted text-center", style={"padding": "40px"}))
+            return html.Div(html.P(t("tab_predictive_evidence.no_hay_datos_disponibles"), className="text-muted text-center", style={"padding": "40px"}))
 
         return render_initial_content(selected_unit, df, df_latest, component, client)
 
@@ -554,7 +520,8 @@ def register_callbacks(app):
 
         row = row.iloc[0]
         fm_keys = list(failure_modes.keys())
-        fm_scores = {k: float(row[f"{k}_30d"]) if f"{k}_30d" in row.index and pd.notna(row[f"{k}_30d"]) else 0.0 for k in fm_keys}
+        # Same dominant mode as the Resumen card: the highest cutoff-day value.
+        fm_scores = {k: float(row[k]) if k in row.index and pd.notna(row[k]) else 0.0 for k in fm_keys}
         return max(fm_scores, key=fm_scores.get) if fm_scores else (fm_keys[0] if fm_keys else None)
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -570,17 +537,17 @@ def register_callbacks(app):
     )
     def update_detailed_evidence(selected_unit, selected_failure_mode, client, component):
         if not selected_unit or not selected_failure_mode or not client or not component:
-            return html.Div(html.P("Seleccione una unidad y modo de falla.",
+            return html.Div(html.P(t("predictive_callbacks.seleccione_una_unidad_y_modo_de"),
                                    className="text-muted text-center", style={"padding": "40px"}))
 
         components = _discover_components(client)
         filepath = components.get(component)
         if not filepath:
-            return html.Div(html.P("No hay datos disponibles.", className="text-muted text-center", style={"padding": "40px"}))
+            return html.Div(html.P(t("tab_predictive_evidence.no_hay_datos_disponibles"), className="text-muted text-center", style={"padding": "40px"}))
 
         df, df_latest = _load_evidence_component(filepath, component, client)
         if df is None:
-            return html.Div(html.P("No hay datos disponibles.", className="text-muted text-center", style={"padding": "40px"}))
+            return html.Div(html.P(t("tab_predictive_evidence.no_hay_datos_disponibles"), className="text-muted text-center", style={"padding": "40px"}))
 
         return render_detailed_evidence(selected_unit, df, df_latest, selected_failure_mode, component, client)
 
@@ -603,7 +570,7 @@ def register_callbacks(app):
         from dashboard.components.predictive_config import OIL_LABELS, load_predictive_oil_limits_four
 
         if not selected_vars or not selected_unit or not client or not component:
-            return html.P("Seleccione al menos una variable de aceite.",
+            return html.P(t("predictive_callbacks.seleccione_al_menos_una_variable_de"),
                          className="text-muted", style={"fontSize": "13px", "padding": "20px", "textAlign": "center"})
 
         # Resolve per-client labels (fallback to cda if missing) and the
@@ -620,7 +587,7 @@ def register_callbacks(app):
         # samples we show an empty state instead of falling back to it.
         df_oil_real = load_real_oil_samples(client, component, selected_unit)
         if df_oil_real is None or not any(v in df_oil_real.columns for v in selected_vars):
-            return html.P("No hay muestras de aceite reales disponibles para este componente.",
+            return html.P(t("predictive_callbacks.no_hay_muestras_de_aceite_reales"),
                          className="text-muted", style={"fontSize": "13px", "padding": "20px", "textAlign": "center"})
 
         # Always pass limits — the chart function shows limit lines when len(vars)==1
@@ -632,4 +599,4 @@ def register_callbacks(app):
 
         if fig:
             return dcc.Graph(figure=fig, config={"displayModeBar": False})
-        return html.P("No hay suficientes datos históricos.", className="text-muted", style={"fontSize": "13px"})
+        return html.P(t("predictive_callbacks.no_hay_suficientes_datos_historicos"), className="text-muted", style={"fontSize": "13px"})

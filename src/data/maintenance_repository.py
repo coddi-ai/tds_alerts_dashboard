@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List
 import logging
 
+from src.data import unit_filter
 from src.data.dummy_generator import generate_dummy_tables
 from src.data.loaders import (
     _data_path,
@@ -36,10 +37,8 @@ logger = logging.getLogger(__name__)
 
 # Production files label the target as ``Sistema de Motor`` while compact
 # fixtures and some client extracts use ``Motor``/``Sistema Motor``.  These
-# CDA keeps this focused Summary Pareto scope. EMIN and CAPSTONE opt into all
-# source systems through ``ALL_SYSTEMS_CLIENTS`` below.
+# aliases drive the motor-share KPI; the Summary Paretos cover every system.
 MOTOR_SYSTEM_ALIASES = frozenset({"motor", "sistema motor", "sistema de motor"})
-ALL_SYSTEMS_CLIENTS = frozenset({"emin", "capstone"})
 TRAIN_FORCE_SYSTEM_ALIASES = frozenset(
     {
         "tren de fuerza",
@@ -86,6 +85,12 @@ def _normalize_unit_key(value) -> Optional[str]:
     if match:
         return f"{match.group(1)}_{int(match.group(3))}"
     return code
+
+
+def _system_values(values: pd.Series) -> pd.Series:
+    """Give actions without a technical-system value a selectable label."""
+    normalized = values.fillna("Sin sistema").astype(str).str.strip()
+    return normalized.mask(normalized.eq(""), "Sin sistema")
 
 
 UNKNOWN_FLEET = "otros"
@@ -554,7 +559,7 @@ class MaintenanceRepository:
             return df
 
         if systems:
-            df = df[df["action_system_name"].isin(systems)]
+            df = df[_system_values(df["action_system_name"]).isin(systems)]
         if equipment:
             df = df[df["machine_code"].isin(equipment)]
         if fleets:
@@ -599,8 +604,9 @@ class MaintenanceRepository:
         df_actions = self._get_parquet_data()["actions"]
         if df_actions.empty:
             return set()
+        system_values = _system_values(df_actions["action_system_name"])
         return set(
-            df_actions.loc[df_actions["action_system_name"].isin(systems), "machine_code"]
+            df_actions.loc[system_values.isin(systems), "machine_code"]
             .dropna()
             .unique()
         )
@@ -663,7 +669,7 @@ class MaintenanceRepository:
             if systems:
                 if actions.empty:
                     return []
-                actions = actions[actions["action_system_name"].isin(systems)]
+                actions = actions[_system_values(actions["action_system_name"]).isin(systems)]
                 machines = actions["machine_code"]
             else:
                 status = data.get("equipment_status", pd.DataFrame())
@@ -1038,7 +1044,7 @@ class MaintenanceRepository:
             str(value) for value in (equipment or [])
             if value not in (None, "", "__all__")
         ]
-        if selected_equipment:
+        if selected_equipment or self.client == "emin" and equipment is not None:
             frame = frame[frame["machine_code"].astype(str).isin(selected_equipment)]
 
         meta = {
@@ -1637,14 +1643,7 @@ class MaintenanceRepository:
             **PARETO_SCOPE,
             "system_aliases": list(PARETO_SCOPE["system_aliases"]),
         }
-        if self.client in ALL_SYSTEMS_CLIENTS:
-            scope.update(
-                {
-                    "mode": "all_systems",
-                    "system_filter": None,
-                    "system_aliases": [],
-                }
-            )
+        scope.update({"mode": "all_systems", "system_filter": None, "system_aliases": []})
         return scope
 
     def _pareto_system_options(self) -> list[str]:
@@ -1674,20 +1673,16 @@ class MaintenanceRepository:
         return selected
 
     def _default_pareto_systems(self, options: list[str]) -> list[str]:
-        if self.client in ALL_SYSTEMS_CLIENTS:
-            return list(options)
-        return [value for value in options if value.strip().casefold() in MOTOR_SYSTEM_ALIASES]
+        return list(options)
 
-    def _emin_hours_pareto(self, period: str, equipment: Optional[List[str]]) -> pd.DataFrame:
+    def _hours_pareto(self, period: str, equipment: Optional[List[str]]) -> pd.DataFrame:
         """Keep equipment hours independent of the action-system selection."""
         result = pd.DataFrame(columns=["equipment", "value"])
-        if self.client != "emin":
-            return result
         monthly = self._get_parquet_data().get("hours_monthly", pd.DataFrame()).copy()
         if not {"machine_code", "year_month", "intervention_hours"}.issubset(monthly.columns):
             return result
         if "source_system" in monthly.columns:
-            monthly = monthly[monthly["source_system"].astype("string").str.upper().eq("EMIN")]
+            monthly = monthly[monthly["source_system"].astype("string").str.upper().eq(self.client.upper())]
         monthly = monthly[monthly["year_month"].astype("string").str.strip().eq(str(period))]
         if equipment is not None:
             monthly = monthly[monthly["machine_code"].astype(str).isin([str(value) for value in equipment])]
@@ -1708,7 +1703,11 @@ class MaintenanceRepository:
         equipment: Optional[List[str]],
     ) -> dict:
         options = self._pareto_system_options()
-        selected = self._default_pareto_systems(options) if requested_systems is None else self._resolve_pareto_systems(options, requested_systems)
+        selected = (
+            self._default_pareto_systems(options)
+            if not requested_systems
+            else self._resolve_pareto_systems(options, requested_systems)
+        )
         hours = self._get_parquet_data().get("hours_monthly", pd.DataFrame())
         required = {"machine_code", "year_month", "intervention_hours"}
         if not hours.empty and "source_system" in hours.columns:
@@ -1724,8 +1723,7 @@ class MaintenanceRepository:
                 lambda value: math.isfinite(float(value)) if pd.notna(value) else False
             )
         hours_available = (
-            self.client == "emin"
-            and required.issubset(hours.columns)
+            required.issubset(hours.columns)
             and not hours.empty
             and bool(valid_hours.any())
         )
@@ -1776,6 +1774,13 @@ class MaintenanceRepository:
         months = self.get_available_months()
         selected = period or (months[-1] if months else None)
         empty = self._empty_month_data()
+        # Sistema is one page-wide filter. An empty or complete selection is the
+        # all-systems scope; only a partial one narrows actions and withholds the
+        # hours-based figures, since hours are not attributed to technical systems.
+        filter_systems = self._pareto_system_options()
+        system_filter_partial = bool(systems) and set(systems) != set(filter_systems)
+        effective_systems = systems if system_filter_partial else None
+        reported_systems = systems if systems else filter_systems
         base = self._get_parquet_data()["actions"] if self.mode == "parquet" else pd.DataFrame()
         source_status, source_error = ("ok", None)
         if self.mode == "parquet" and base.empty:
@@ -1857,7 +1862,7 @@ class MaintenanceRepository:
 
         start, end = self._month_bounds(selected)
         df = self._filtered_actions(
-            systems=systems,
+            systems=effective_systems,
             equipment=equipment,
             subsystems=subsystems,
             date_start=start.isoformat(),
@@ -1882,6 +1887,15 @@ class MaintenanceRepository:
                 unit_status = unit_status[
                     unit_status["machine_code"].map(self._fleet_for_machine_code).isin(fleets)
                 ]
+            if system_filter_partial and "machine_code" in unit_status.columns:
+                eligible_units = set(
+                    self.get_available_equipment(systems=effective_systems, fleets=fleets or None)
+                )
+                if equipment_filter is not None:
+                    eligible_units.intersection_update(str(value) for value in equipment_filter)
+                unit_status = unit_status[
+                    unit_status["machine_code"].astype(str).isin(eligible_units)
+                ]
             status_columns = [
                 "machine_code", "equipment_status", "has_open_intervention",
                 "last_action_date", "days_since_last_maintenance", "reference_date",
@@ -1900,8 +1914,19 @@ class MaintenanceRepository:
                 ).fillna("Sin dato")
             unit_status = unit_status.sort_values("equipment", kind="mergesort")
         pareto_meta = self._pareto_metadata(
-            pareto_systems, pareto_metric, selected, equipment_filter
+            reported_systems,
+            pareto_metric,
+            selected,
+            equipment_filter,
         )
+        pareto_meta["system_filter_partial"] = system_filter_partial
+        if system_filter_partial:
+            pareto_meta["hours_available"] = False
+            pareto_meta["reason"] = "Las horas no se atribuyen a sistemas técnicos."
+            pareto_meta["metric_options"] = [
+                {"label": "Acciones", "value": "actions", "disabled": False},
+                {"label": "Horas", "value": "hours", "disabled": True},
+            ]
 
         def _monthly_reliability_cards() -> dict:
             return self.get_reliability_kpis(selected, equipment=equipment_filter)
@@ -1909,15 +1934,22 @@ class MaintenanceRepository:
         if df.empty:
             reliability_cards = _monthly_reliability_cards()
             if self.client == "emin":
-                time_kpis, time_meta = self._calculate_calendar_time_kpis(
-                    selected, equipment=equipment_filter
-                )
-                daily, daily_time_source = self._canonical_daily_intervention_hours(
-                    selected, equipment=equipment_filter
-                )
-                if not daily.empty:
-                    daily["count"] = 0
-                    daily = daily.rename(columns={"date": "date"})
+                if system_filter_partial:
+                    time_kpis = _empty_estimated_kpis()
+                    time_meta = _estimated_kpi_meta(
+                        selected,
+                        reason="Las horas no se atribuyen a sistemas técnicos.",
+                    )
+                    daily, daily_time_source = pd.DataFrame(), None
+                else:
+                    time_kpis, time_meta = self._calculate_calendar_time_kpis(
+                        selected, equipment=equipment_filter
+                    )
+                    daily, daily_time_source = self._canonical_daily_intervention_hours(
+                        selected, equipment=equipment_filter
+                    )
+                    if not daily.empty:
+                        daily["count"] = 0
             else:
                 time_kpis, time_meta = _empty_estimated_kpis(), _estimated_kpi_meta(
                     selected, reason="No hay acciones para los filtros seleccionados."
@@ -1933,14 +1965,19 @@ class MaintenanceRepository:
                 **time_kpis,
                 **reliability_cards["values"],
             }
+            if system_filter_partial:
+                empty_kpis.update(_empty_estimated_kpis())
             empty.update({
                 "daily": self._json_records(daily) if not daily.empty else [],
                 "pareto": [],
                 "unit_status": self._json_records(unit_status) if not unit_status.empty else [],
             })
-            if self.client == "emin":
-                empty["emin_action_systems"] = []
-                empty["emin_hours_pareto"] = self._json_records(self._emin_hours_pareto(selected, equipment_filter))
+            empty["action_systems"] = []
+            empty["hours_pareto"] = (
+                []
+                if system_filter_partial
+                else self._json_records(self._hours_pareto(selected, equipment_filter))
+            )
             return {
                 "status": "ok",
                 "meta": {
@@ -1955,6 +1992,7 @@ class MaintenanceRepository:
                     "detail_total": 0,
                     "pareto_scope": self._pareto_scope(),
                     "pareto": pareto_meta,
+                    "filter_systems": filter_systems,
                     "estimated_kpis": time_meta,
                     "reliability_kpis": reliability_cards["meta"],
                     "time_measure": {"source": daily_time_source, "unit": "h-equipo"},
@@ -1972,7 +2010,7 @@ class MaintenanceRepository:
             "equipment": int(df["machine_code"].nunique()),
             "actions": total_actions,
             "records": int(df["record_id"].nunique()),
-            "systems": int(df["action_system_name"].dropna().nunique()),
+            "systems": int(_system_values(df["action_system_name"]).nunique()),
             "activity_days": int(df["change_date"].dt.strftime("%Y-%m-%d").nunique()),
             "motor_share_pct": round(motor_actions / total_actions * 100, 1) if total_actions else None,
         }
@@ -1985,14 +2023,14 @@ class MaintenanceRepository:
         )
         canonical_monthly, canonical_monthly_source = (
             self._canonical_monthly_hours(selected, equipment=equipment_filter)
-            if not systems and not subsystems else (pd.DataFrame(), None)
+            if not effective_systems and not subsystems else (pd.DataFrame(), None)
         )
         canonical_daily, canonical_daily_source = (
             self._canonical_daily_intervention_hours(selected, equipment=equipment_filter)
-            if self.client == "emin" or not systems and not subsystems
+            if self.client == "emin" or not effective_systems and not subsystems
             else (pd.DataFrame(), None)
         )
-        if canonical_daily_source:
+        if canonical_daily_source and not system_filter_partial:
             daily_hours = canonical_daily[["date", "hours_out_of_service"]].copy()
             daily_time_source = canonical_daily_source
             daily = canonical_daily.merge(
@@ -2021,18 +2059,35 @@ class MaintenanceRepository:
         daily["hours_out_of_service"] = pd.to_numeric(
             daily["hours_out_of_service"], errors="coerce"
         ).round(3)
+        if system_filter_partial:
+            daily["hours_out_of_service"] = pd.NA
         daily = daily.sort_values("date").reset_index(drop=True)
         if self.client == "emin":
-            time_kpis, time_meta = self._calculate_calendar_time_kpis(
-                selected, equipment=equipment_filter
+            if system_filter_partial:
+                time_kpis = _empty_estimated_kpis()
+                time_meta = _estimated_kpi_meta(
+                    selected,
+                    reason="Las horas no se atribuyen a sistemas técnicos.",
+                )
+                daily_time_source = None
+            else:
+                time_kpis, time_meta = self._calculate_calendar_time_kpis(
+                    selected, equipment=equipment_filter
+                )
+                daily_time_source = (
+                    "query_9_fleet_intervention_daily.parquet"
+                    if not equipment_filter and not canonical_daily.empty
+                    else "query_7_intervention_hours_daily.parquet"
+                    if not canonical_daily.empty
+                    else None
+                )
+        elif system_filter_partial:
+            time_kpis = _empty_estimated_kpis()
+            time_meta = _estimated_kpi_meta(
+                selected,
+                reason="Las horas no se atribuyen a sistemas técnicos.",
             )
-            daily_time_source = (
-                "query_9_fleet_intervention_daily.parquet"
-                if not equipment_filter and not canonical_daily.empty
-                else "query_7_intervention_hours_daily.parquet"
-                if not canonical_daily.empty
-                else None
-            )
+            daily_time_source = None
         elif canonical_monthly_source:
             time_kpis, time_meta = self._calculate_canonical_monthly_time_kpis(
                 canonical_monthly,
@@ -2052,9 +2107,12 @@ class MaintenanceRepository:
         kpis.update(time_kpis)
         reliability_cards = _monthly_reliability_cards()
         kpis.update(reliability_cards["values"])
+        if system_filter_partial:
+            kpis.update(_empty_estimated_kpis())
 
+        system_values = _system_values(df["action_system_name"])
         system_mix = (
-            df.assign(system_name=df["action_system_name"].fillna("Sin sistema"))
+            df.assign(system_name=system_values)
             .groupby("system_name", as_index=False)["action_id"]
             .nunique()
             .rename(columns={"action_id": "count"})
@@ -2062,7 +2120,7 @@ class MaintenanceRepository:
             .reset_index(drop=True)
         )
         system_mix_detail = (
-            df.assign(system_name=df["action_system_name"].fillna("Sin sistema"))
+            df.assign(system_name=system_values)
             .groupby(["system_name", "machine_code"], as_index=False)["action_id"]
             .nunique()
             .rename(columns={"machine_code": "equipment", "action_id": "count"})
@@ -2091,8 +2149,9 @@ class MaintenanceRepository:
             return result
 
         def _system_pareto(system_frame: pd.DataFrame) -> pd.DataFrame:
+            system_values = _system_values(system_frame["action_system_name"])
             result = (
-                system_frame.assign(system_name=system_frame["action_system_name"].fillna("Sin sistema"))
+                system_frame.assign(system_name=system_values)
                 .groupby("system_name", as_index=False)["action_id"]
                 .nunique()
                 .rename(columns={"action_id": "count"})
@@ -2109,6 +2168,7 @@ class MaintenanceRepository:
             return result
 
         pareto_base = self._filtered_actions(
+            systems=effective_systems,
             equipment=equipment,
             date_start=start.isoformat(),
             date_end=(end - timedelta(days=1)).date().isoformat(),
@@ -2118,10 +2178,8 @@ class MaintenanceRepository:
         if pareto_base.empty or not pareto_sources:
             selected_actions = pareto_base.iloc[0:0].copy()
         else:
-            system_values = pareto_base["action_system_name"].fillna("Sin sistema").astype(str).str.strip()
-            system_values = system_values.mask(system_values.eq(""), "Sin sistema")
-            selected_actions = pareto_base.loc[system_values.isin(pareto_sources)].copy()
-        all_systems_mode = self.client in ALL_SYSTEMS_CLIENTS
+            pareto_system_values = _system_values(pareto_base["action_system_name"])
+            selected_actions = pareto_base.loc[pareto_system_values.isin(pareto_sources)].copy()
         if pareto_meta["metric"] == "hours":
             monthly = self._get_parquet_data().get("hours_monthly", pd.DataFrame()).copy()
             if "source_system" in monthly.columns:
@@ -2149,24 +2207,25 @@ class MaintenanceRepository:
         )
         if not pareto.empty and pareto["value"].sum() > 0:
             pareto.loc[pareto.index[-1], "cumulative_pct"] = 100.0
-        emin_action_systems = pd.DataFrame()
-        emin_hours_pareto = pd.DataFrame()
-        if self.client == "emin":
-            # Count each action once for its equipment, even when joined source
-            # rows repeat the same action or assign more than one system.
-            unique_actions = (
-                selected_actions.dropna(subset=["action_id"])
-                .assign(system_name=lambda rows: rows["action_system_name"].fillna("Sin sistema"))
-                .sort_values(["machine_code", "action_id", "system_name"], kind="mergesort")
-                .drop_duplicates(["machine_code", "action_id"])
-            )
-            emin_action_systems = (
-                unique_actions.groupby(["machine_code", "system_name"], as_index=False)["action_id"]
-                .nunique()
-                .rename(columns={"machine_code": "equipment", "action_id": "count"})
-            )
-            emin_hours_pareto = self._emin_hours_pareto(selected, equipment_filter)
-        system_pareto = _system_pareto(df) if all_systems_mode else pd.DataFrame()
+        # Count each action once for its equipment, even when joined source
+        # rows repeat the same action or assign more than one system.
+        unique_actions = (
+            selected_actions.dropna(subset=["action_id"])
+            .assign(system_name=lambda rows: _system_values(rows["action_system_name"]))
+            .sort_values(["machine_code", "action_id", "system_name"], kind="mergesort")
+            .drop_duplicates(["machine_code", "action_id"])
+        )
+        action_systems = (
+            unique_actions.groupby(["machine_code", "system_name"], as_index=False)["action_id"]
+            .nunique()
+            .rename(columns={"machine_code": "equipment", "action_id": "count"})
+        )
+        hours_pareto = (
+            pd.DataFrame()
+            if system_filter_partial
+            else self._hours_pareto(selected, equipment_filter)
+        )
+        system_pareto = _system_pareto(df)
         train_force_df = df[self._is_train_force_system(df["action_system_name"])].copy()
         train_force_pareto = _equipment_pareto(train_force_df)
 
@@ -2177,7 +2236,7 @@ class MaintenanceRepository:
             .sort_values(["count", "machine_code"], ascending=[False, True])
         )
         equipment_system = (
-            df.assign(system_name=df["action_system_name"].fillna("Sin sistema"))
+            df.assign(system_name=system_values)
             .groupby(["machine_code", "system_name"], as_index=False)["action_id"]
             .nunique()
             .rename(columns={"action_id": "system_count"})
@@ -2187,7 +2246,7 @@ class MaintenanceRepository:
         )
         equipment_df = equipment_df.merge(equipment_system[["machine_code", "primary_system"]], on="machine_code", how="left")
         matrix_df = (
-            df.assign(system_name=df["action_system_name"].fillna("Sin sistema"))
+            df.assign(system_name=system_values)
             .groupby(["machine_code", "system_name"], as_index=False)["action_id"]
             .nunique()
             .rename(columns={"action_id": "count"})
@@ -2195,7 +2254,7 @@ class MaintenanceRepository:
         # Keep the full equipment × system breakdown so the Summary chart can
         # retain every equipment row while using involved systems as colors.
         equipment_system_mix = (
-            df.assign(system_name=df["action_system_name"].fillna("Sin sistema"))
+            df.assign(system_name=system_values)
             .groupby(["machine_code", "system_name"], as_index=False)["action_id"]
             .nunique()
             .rename(columns={"machine_code": "machine_code", "action_id": "count"})
@@ -2249,7 +2308,7 @@ class MaintenanceRepository:
                 "action_detail_clean": "detail",
             }
         )
-        detail["system_name"] = detail["system_name"].fillna("Sin sistema")
+        detail["system_name"] = _system_values(detail["system_name"])
         detail["subsystem_name"] = detail["subsystem_name"].fillna("Sin subsistema")
         detail["detail"] = detail["detail"].fillna("Sin detalle")
         detail = detail.sort_values(["change_date", "event_ts"], ascending=False).head(detail_limit)
@@ -2269,6 +2328,7 @@ class MaintenanceRepository:
                 "detail_total": detail_total,
                 "pareto_scope": self._pareto_scope(),
                 "pareto": pareto_meta,
+                "filter_systems": filter_systems,
                 "estimated_kpis": time_meta,
                 "reliability_kpis": reliability_cards["meta"],
                 "time_measure": {
@@ -2291,10 +2351,8 @@ class MaintenanceRepository:
                 "system_mix": self._json_records(system_mix),
                 "system_mix_detail": self._json_records(system_mix_detail),
                 "pareto": self._json_records(pareto),
-                **({
-                    "emin_action_systems": self._json_records(emin_action_systems),
-                    "emin_hours_pareto": self._json_records(emin_hours_pareto),
-                } if self.client == "emin" else {}),
+                "action_systems": self._json_records(action_systems),
+                "hours_pareto": self._json_records(hours_pareto),
                 "system_pareto": self._json_records(system_pareto),
                 "train_force_pareto": self._json_records(train_force_pareto),
                 "equipment": self._json_records(equipment_df),
@@ -2878,10 +2936,6 @@ class MaintenanceRepository:
             # TODO: Implement SQL query for production
             raise NotImplementedError("Production mode not yet implemented")
     
-    # CDA's legacy by-system Pareto omits these generic categories; EMIN and
-    # CAPSTONE retain every source system, including these labels.
-    _PARETO_EXCLUDED_SYSTEMS = {"Equipo", "Estación del Operador - Cabina"}
-
     def get_maintenance_by_system(
         self,
         systems: Optional[List[str]] = None,
@@ -2928,8 +2982,6 @@ class MaintenanceRepository:
             # TODO: Implement SQL query for production
             raise NotImplementedError("Production mode not yet implemented")
 
-        if self.client not in ALL_SYSTEMS_CLIENTS:
-            counts = counts[~counts["system_name"].isin(self._PARETO_EXCLUDED_SYSTEMS)]
         counts = counts.sort_values("count", ascending=False).reset_index(drop=True)
         total = int(counts["count"].sum())
         counts["cumulative_pct"] = (counts["count"].cumsum() / total * 100) if total else 0.0
@@ -3092,13 +3144,18 @@ class MaintenanceRepository:
             raise NotImplementedError("Production mode not yet implemented")
 
 
-# Global instance - now keyed by (mode, client)
+# Global instance - keyed by (mode, client, unit-filter scope)
 _repositories = {}
 
 
 def get_repository(mode="dummy", client="cda") -> MaintenanceRepository:
     """
     Get or create repository instance.
+
+    A repository keeps the frames it loaded for as long as it lives, and those frames are read through the
+    unit filter (`src/data/unit_filter.py`). The scope the caller sees is therefore part of the key: the
+    instance an admin filled with the whole fleet is never handed to a viewer who may only see some units,
+    nor the filtered one to an admin.
     
     Args:
         mode: "dummy" for in-memory data, "parquet" for parquet files
@@ -3108,7 +3165,7 @@ def get_repository(mode="dummy", client="cda") -> MaintenanceRepository:
         MaintenanceRepository instance
     """
     global _repositories
-    key = (mode, client.lower())
+    key = (mode, client.lower(), unit_filter.scope_token(client))
     if key not in _repositories:
         _repositories[key] = MaintenanceRepository(mode, client)
     return _repositories[key]

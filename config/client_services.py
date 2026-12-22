@@ -55,11 +55,13 @@ CONFIG_PATH = Path(__file__).parent / "client_services.json"
 # instead of all-or-nothing.
 KNOWN_SERVICE_IDS: List[str] = [
     "overview-general",
-    "overview-data-freshness",
+    "overview-emin-historical",
     "monitoring-alerts",
+    "monitoring-alert-followup",
     "monitoring-telemetry",
     "monitoring-oil",
     "monitoring-mantenciones",
+    "monitoring-operation-performance",
     "predictive-motor",
     "predictive-transmision",
     "agents-campbell-ai",
@@ -67,6 +69,7 @@ KNOWN_SERVICE_IDS: List[str] = [
     "integration-validacion-avisos",
     "integration-seguimiento-avisos",
     "reporting-main",
+    "reporting-informe-falla",
 ]
 
 ServiceState = Dict[str, bool]  # {"display": bool, "dummy": bool}

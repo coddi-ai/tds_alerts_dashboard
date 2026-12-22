@@ -16,7 +16,6 @@ import numpy as np
 import pandas as pd
 
 from src.campbell_ai.errors import CampbellDataError
-from src.data.alert_scope import scope_alerts
 from src.campbell_ai.oil_limits import (
     FOUR_LIMIT_ESSAY_STATES,
     LIMIT_BASIS_AVERAGED,
@@ -37,8 +36,14 @@ from src.campbell_ai.oil_entities import (
     sample_scope_payload,
 )
 from src.campbell_ai.signals import state_series
+from src.data import alert_partitions as alert_store
+from src.data import telemetry_partitions as telemetry_store
 from src.data.lab_kpis import compute_lab_kpis, lab_kpis_by_unit
+from src.data import unit_filter
+from src.data.alert_scope import scope_alerts
+from src.data.maintenance_fleet import rebuild_fleet_daily
 from src.campbell_ai.identity import normalize_client_id
+from src.campbell_ai import maintenance_kpis
 from src.campbell_ai.resources import CACHES, MEGABYTE, FrameCache, budget_from_env
 from src.campbell_ai import index as vocabulary_index
 from src.campbell_ai.schema import declared_columns
@@ -128,7 +133,10 @@ class DatasetSpec:
 DATASETS: tuple[DatasetSpec, ...] = (
     DatasetSpec(
         "alerts",
-        "alerts/golden/{client}/consolidated_alerts.csv",
+        # Weekly partitions written by scripts/partition_alerts.py; this path is their index, which
+        # exists exactly when the client has alert partitions. The whole history is read through
+        # `_read_alert_partitions`, never as a CSV.
+        "alerts/golden/{client}/" + alert_store.INDEX_FILE,
         "Alertas consolidadas",
         (("UnitId", "Unit", "unit_id"), ("Timestamp", "Fecha", "event_ts")),
     ),
@@ -179,9 +187,33 @@ DATASETS: tuple[DatasetSpec, ...] = (
         "Resumen semanal de mantenimiento",
         (("UnitId", "machine_code", "machine_id"), ("Summary", "Tasks_List")),
     ),
+    # The three sources behind the KPI cards of Monitoreo > Mantenciones. Query 8 is required
+    # by the KPI analysis; query 5 adds MTBF/MTTR and query 9 the fleet-wide calendar some
+    # clients' availability is divided by, and the analysis degrades without either.
+    DatasetSpec(
+        "maintenance_hours_monthly",
+        "mantentions/golden/{client}/Maintance_Labeler_Views/query_8_intervention_hours_monthly.parquet",
+        "Horas detenidas por equipo y mes",
+        (("machine_code",), ("year_month",), ("intervention_hours",), ("calendar_hours_month",)),
+    ),
+    DatasetSpec(
+        "maintenance_reliability",
+        "mantentions/golden/{client}/Maintance_Labeler_Views/query_5_reliability_monthly.parquet",
+        "Confiabilidad mensual por equipo (fallas, MTBF, MTTR)",
+        (("machine_code",), ("year_month",), ("n_failures",), ("total_downtime_hours",)),
+    ),
+    DatasetSpec(
+        "maintenance_fleet_daily",
+        "mantentions/golden/{client}/Maintance_Labeler_Views/query_9_fleet_intervention_daily.parquet",
+        "Horas detenidas de la flota por dia",
+        (("day",), ("intervention_hours",), ("calendar_hours_fleet",)),
+    ),
     DatasetSpec(
         "alerts_detail",
-        "telemetry/golden/{client}/alerts_detail_wide_with_gps.csv",
+        # Weekly partitions written by scripts/partition_alerts.py; this path is their index, which
+        # exists exactly when the client has telemetry partitions. The rows are read through
+        # `alerts_detail_rows`, never as a file (see src/data/telemetry_partitions.py).
+        "alerts/golden/{client}/" + telemetry_store.INDEX_FILE,
         "Detalle de senales por alerta",
         (("AlertID",), ("Unit", "UnitId", "unit_id"), ("Trigger",)),
     ),
@@ -214,6 +246,9 @@ DATASET_TOOLS: dict[str, str] = {
     "telemetry_classified": "query_telemetry_components",
     "maintenance_actions": "query_maintenance",
     "maintenance_summary": "query_maintenance_summary",
+    "maintenance_hours_monthly": "query_maintenance_kpis",
+    "maintenance_reliability": "query_maintenance_kpis",
+    "maintenance_fleet_daily": "query_maintenance_kpis",
     "predictive_motor": "query_predictive_risk(domain='motor')",
     "predictive_transmission": "query_predictive_risk(domain='transmision')",
 }
@@ -253,6 +288,12 @@ DATASET_FILTERS: dict[str, tuple[FilterSpec, ...]] = {
     "maintenance_summary": (
         FilterSpec("unit_id", ("UnitId", "machine_code", "machine_id"), "unit"),
     ),
+    "maintenance_hours_monthly": (
+        FilterSpec("unit_id", ("machine_code",), "unit"),
+    ),
+    "maintenance_reliability": (
+        FilterSpec("unit_id", ("machine_code",), "unit"),
+    ),
     "oil_machine_status": (
         FilterSpec("unit_id", ("unit_id", "unitId", "UnitId"), "unit"),
     ),
@@ -283,6 +324,15 @@ DATASET_FILTERS: dict[str, tuple[FilterSpec, ...]] = {
     ),
 }
 
+def unit_columns(key: str) -> tuple[str, ...]:
+    """The columns a dataset spells its unit in (the ones its ``unit_id`` filter resolves against), or ``()``
+    when the dataset has no unit (oil limits). The unit filter (`src/data/unit_filter.py`) narrows by them."""
+    for spec in DATASET_FILTERS.get(key, ()):
+        if spec.parameter == "unit_id":
+            return spec.columns
+    return ()
+
+
 # Which dataset each tool reads, so an error can name the source to inspect.
 TOOL_DATASETS: dict[str, str] = {
     "query_alerts": "alerts",
@@ -290,6 +340,7 @@ TOOL_DATASETS: dict[str, str] = {
     "query_alert_signals": "alerts_detail",
     "query_maintenance": "maintenance_actions",
     "query_maintenance_summary": "maintenance_summary",
+    "query_maintenance_kpis": "maintenance_hours_monthly",
     "query_oil_status": "oil_machine_status",
     "query_oil_components": "oil_classified",
     "query_lab_kpis": "oil_classified",
@@ -354,6 +405,19 @@ ANALYSIS_CAPABILITIES: tuple[AnalysisCapability, ...] = (
         "Resumen semanal de mantenimiento",
         ("query_maintenance_summary",),
         ("maintenance_summary",),
+        requires_services=("monitoring-mantenciones",),
+    ),
+    AnalysisCapability(
+        "maintenance_kpis",
+        "KPIs de mantenimiento: disponibilidad, horas detenidas, MTBF, MTTR y equipos más detenidos",
+        (
+            "query_maintenance_kpis",
+            "render_dashboard_chart(maintenance_kpi_summary)",
+            "render_dashboard_chart(maintenance_downtime_ranking)",
+        ),
+        # Only the hours are indispensable: without query 5 the answer still carries
+        # availability and downtime, and reports MTBF/MTTR as unavailable.
+        ("maintenance_hours_monthly",),
         requires_services=("monitoring-mantenciones",),
     ),
     AnalysisCapability(
@@ -713,6 +777,9 @@ class DashboardDataRepository:
         # Resolved dataset paths, per (dataset, client). Bounded by the catalogue: eleven
         # datasets times the clients this process serves.
         self._path_cache: dict[tuple[str, str], Path] = {}
+        # Alerts V2 (config/alerts_v2.yaml): the folder of a client's V2 alert set -> the client. The
+        # alerts dataset of such a client is that folder, read through the V2 loaders, not the weekly partitions.
+        self._v2_alert_clients: dict[Path, str] = {}
         # Parsed manifest status, against the generation of the file it came from.
         self._manifest_cache: Optional[tuple[tuple, dict[str, Any]]] = None
         self.timezone = timezone or DEFAULT_TIMEZONE
@@ -756,6 +823,8 @@ class DashboardDataRepository:
             return cached
 
         path = (self.data_root / spec.path_template.format(client=normalized_client)).resolve()
+        if key == "alerts":
+            path = self._alerts_v2_path(normalized_client) or path
         try:
             path.relative_to(self.data_root)
         except ValueError as exc:
@@ -763,7 +832,49 @@ class DashboardDataRepository:
         self._path_cache[(key, normalized_client)] = path
         return path
 
+    def _alerts_v2_path(self, client: str) -> Path | None:
+        """The folder of ``client``'s V2 alert set when the V2 page is released for it, else None.
+
+        The alerts dataset of a V2 client has no weekly partitions: it is the V2 alert frame, the one the
+        dashboard shows (``src/data/alerts_v2``), so the assistant and the page always count the same alerts."""
+        from src.data.alerts_v2 import config as alerts_v2_config
+
+        if not alerts_v2_config.active(client):
+            return None
+        directory = alerts_v2_config.alerts_dir(client).resolve()
+        try:
+            directory.relative_to(self.data_root)
+        except ValueError:
+            return None
+        self._v2_alert_clients[directory] = client
+        return directory
+
+    def _read_alerts_v2(self, path: Path, client: str) -> pd.DataFrame:
+        from src.data.alerts_v2 import frame as alerts_v2_frame, store as alerts_v2_store
+
+        cache_key = (str(path), hash(alerts_v2_store.alerts_signature(client)))
+        cached = self._frames.get(cache_key)
+        if cached is not None:
+            return cached.copy(deep=False)
+        try:
+            frame = alerts_v2_frame.alert_frame(client)
+        except Exception as exc:  # noqa: BLE001 - same translation as the other readers
+            logger.warning("Campbell AI no pudo leer las alertas V2 de %s", client, exc_info=True)
+            raise CampbellDataError(
+                f"Las alertas de {client} existen pero no se pudieron leer ({type(exc).__name__})."
+            ) from exc
+        self._frames.invalidate_where(lambda key: key[0] == str(path) and key != cache_key)
+        self._frames.put(cache_key, frame)
+        return frame.copy(deep=False)
+
     def _read_frame(self, path: Path) -> pd.DataFrame:
+        v2_client = self._v2_alert_clients.get(path)
+        if v2_client is not None:
+            return self._read_alerts_v2(path, v2_client)
+        if path.name == telemetry_store.INDEX_FILE:
+            raise CampbellDataError(
+                "alerts_detail se lee por particiones semanales (alerts_detail_rows), no como un archivo"
+            )
         if not path.exists():
             # The primary signal that a declared dataset did not arrive, now that validation
             # assumes presence. Worth being specific: this message is what an operator reads
@@ -772,7 +883,10 @@ class DashboardDataRepository:
                 f"Fuente de datos no disponible: {path.name}. Se esperaba en {path.parent}; "
                 "si el dataset deberia existir, la sincronizacion de datos no lo trajo."
             )
-        mtime_ns = path.stat().st_mtime_ns
+        is_alerts = path.name == alert_store.INDEX_FILE
+        # The alerts frame is made of every weekly partition, so its generation is the newest
+        # mtime among them and the index, not the index's alone.
+        mtime_ns = alert_store.generation_ns(path.parent) if is_alerts else path.stat().st_mtime_ns
         cache_key = (str(path), mtime_ns)
         cached = self._frames.get(cache_key)
         if cached is not None:
@@ -784,7 +898,10 @@ class DashboardDataRepository:
         # (`ArrowInvalid: Parquet file size is 0 bytes`), que la API convierte en un 500 sin
         # explicacion. Traducido, es un 503 que nombra el archivo y dice que revisar.
         try:
-            if path.suffix.lower() == ".csv":
+            if is_alerts:
+                directory = path.parent
+                frame = alert_store.read_scope(directory, alert_store.list_weeks(directory))
+            elif path.suffix.lower() == ".csv":
                 frame = pd.read_csv(path, low_memory=False)
             elif path.suffix.lower() == ".parquet":
                 frame = pd.read_parquet(path)
@@ -828,7 +945,33 @@ class DashboardDataRepository:
         (`frame.values[0, 0] = x` and friends). Nothing here does that, and nothing should.
         """
         frame = self._read_frame(self.dataset_path(key, client))
-        return scope_alerts(frame, client) if key == 'alerts' else frame
+        if key == 'alerts':
+            frame = scope_alerts(frame, client)
+        # Whoever is asking (`unit_filter.viewing_as`, set around every tool call) sees only the units
+        # their client's temporary filter allows. The cache above holds the whole file; the narrowing is
+        # applied to what is handed out, so one user's view never becomes another's.
+        if key == "maintenance_fleet_daily" and unit_filter.is_restricted(client):
+            return self._fleet_daily_for_visible_units(client, frame)
+        columns = unit_columns(key)
+        return unit_filter.restrict_frame(frame, client, columns) if columns else frame
+
+    def _fleet_daily_for_visible_units(self, client: str, observed: pd.DataFrame) -> pd.DataFrame:
+        """Query 9 (a fleet-wide aggregate with no unit column) rebuilt from the equipment-day rows of the
+        units the asker may see, so no hidden unit adds to a total, a count or a percentage."""
+        directory = self.dataset_path("maintenance_fleet_daily", client).parent
+
+        def visible(filename: str) -> pd.DataFrame:
+            path = directory / filename
+            if not path.exists():
+                return pd.DataFrame()
+            return unit_filter.restrict_frame(self._read_frame(path), client, ("machine_code",))
+
+        hours = visible("query_7_intervention_hours_daily.parquet")
+        roster = visible("query_10_equipment_status.parquet")
+        if roster.empty and not hours.empty:
+            roster = hours
+        count = int(roster["machine_code"].dropna().nunique()) if "machine_code" in roster.columns else 0
+        return rebuild_fleet_daily(observed, hours, count)
 
     @staticmethod
     def read_columns(path: Path) -> list[str]:
@@ -839,6 +982,17 @@ class DashboardDataRepository:
         generate and to check that declaration - so what is declared and what is verified can
         never be produced by two different readers that disagree.
         """
+        if path.name == telemetry_store.INDEX_FILE:
+            # The telemetry columns, from one partition's footer: the index only locates rows.
+            return telemetry_store.schema_columns(path.parent)
+        if path.name == alert_store.INDEX_FILE:
+            # Same for the alerts: the index has six light columns, the partitions the CSV's.
+            return alert_store.schema_columns(path.parent)
+        if path.is_dir():
+            # The folder of a V2 alert set (see `_alerts_v2_path`): the columns of the V2 alert frame.
+            from src.data.alerts_v2 import frame as alerts_v2_frame
+
+            return list(alerts_v2_frame.FRAME_COLUMNS)
         suffix = path.suffix.lower()
         if suffix == ".parquet":
             import pyarrow.parquet as pq
@@ -874,6 +1028,20 @@ class DashboardDataRepository:
         so the expensive read happens when a caller actually wants the number, once per file
         version, instead of on every session opening.
         """
+        v2_client = self._v2_alert_clients.get(path)
+        if v2_client is not None:
+            from src.data.alerts_v2 import frame as alerts_v2_frame, store as alerts_v2_store
+
+            rows = int(len(alerts_v2_frame.alert_frame(v2_client))) if count_rows else None
+            return {
+                "columns": list(alerts_v2_frame.FRAME_COLUMNS), "rows": rows,
+                "size_bytes": sum(file.stat().st_size for file in alerts_v2_store.alert_files(v2_client, alerts_v2_store.ALERTS)),
+                "columns_from": "alerts_v2",
+            }
+        if path.name == telemetry_store.INDEX_FILE:
+            return self._probe_telemetry(path)
+        if path.name == alert_store.INDEX_FILE:
+            return self._probe_alerts(path, count_rows=count_rows, dataset_key=dataset_key, client=client)
         stat = path.stat()
         mtime_ns = stat.st_mtime_ns
         cache_key = (str(path), mtime_ns)
@@ -952,6 +1120,188 @@ class DashboardDataRepository:
                 probe = {**probe, "rows": previous.get("rows")}
             self._probe_cache[cache_key] = probe
         return probe
+
+    def _probe_alerts(
+        self, path: Path, *, count_rows: bool = False, dataset_key: str = "", client: str = ""
+    ) -> dict[str, Any]:
+        """Shape of the partitioned alerts without reading any rows, with the same rules as any
+        other dataset: declared columns are trusted without opening a file (the row count is then
+        unknown), otherwise the columns come from one partition's footer and the row count from
+        the index's. Cached per generation of the partitions."""
+        directory = path.parent
+        cache_key = (str(path), alert_store.generation_ns(directory))
+        with _PROBE_LOCK:
+            cached = self._probe_cache.get(cache_key)
+            if cached is not None and not (count_rows and cached.get("rows") is None):
+                return cached
+        declared = (
+            declared_columns(client, dataset_key, path.suffix)
+            if not count_rows and dataset_key and client
+            else None
+        )
+        if declared is not None:
+            probe = {
+                "columns": declared,
+                "rows": None,
+                "size_bytes": path.stat().st_size,
+                "columns_from": "declared",
+            }
+        else:
+            probe = {
+                "columns": alert_store.schema_columns(directory),
+                # Counted only on request (it opens the index): validation never asks.
+                "rows": alert_store.total_rows(directory) if count_rows else None,
+                "size_bytes": alert_store.partitions_size(directory),
+                "columns_from": "partitions",
+            }
+        with _PROBE_LOCK:
+            for key in [key for key in self._probe_cache if key[0] == str(path) and key != cache_key]:
+                self._probe_cache.pop(key, None)
+            self._probe_cache[cache_key] = probe
+        return probe
+
+    def _probe_telemetry(self, path: Path) -> dict[str, Any]:
+        """Shape of the partitioned telemetry without reading any rows: the columns come from one
+        partition's footer, the row count from the index. Cached per index generation, which
+        changes whenever any partition does."""
+        directory = path.parent
+        cache_key = (str(path), path.stat().st_mtime_ns)
+        with _PROBE_LOCK:
+            cached = self._probe_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        size = 0
+        for week in telemetry_store.list_weeks(directory):
+            try:
+                size += telemetry_store.partition_path(directory, week).stat().st_size
+            except OSError:
+                pass
+        probe = {
+            "columns": telemetry_store.schema_columns(directory),
+            "rows": telemetry_store.total_rows(directory),
+            "size_bytes": size,
+            "columns_from": "partitions",
+        }
+        with _PROBE_LOCK:
+            for key in [key for key in self._probe_cache if key[0] == str(path) and key != cache_key]:
+                self._probe_cache.pop(key, None)
+            self._probe_cache[cache_key] = probe
+        return probe
+
+    # -- alerts_detail: the weekly telemetry partitions ---------------------------------------
+    #
+    # The wide per-alert telemetry is partitioned by the week of its *alert* (see
+    # src/data/telemetry_partitions.py). A reader never loads "the dataset": it asks the index
+    # which weeks can hold its rows, reads only those, and then applies the very same row filters
+    # it always applied. The index carries the source's own AlertID / Unit / Trigger values, so a
+    # filter run on the index selects a superset of the rows the same filter selects in the data.
+
+    def _telemetry_directory(self, client: str) -> Path:
+        path = self.dataset_path("alerts_detail", client)
+        if not path.exists():
+            raise CampbellDataError(
+                f"Fuente de datos no disponible: {path.name}. Se esperaba en {path.parent}; "
+                "si el dataset deberia existir, la sincronizacion de datos no lo trajo."
+            )
+        return path.parent
+
+    def alerts_detail_index(self, client: str) -> pd.DataFrame:
+        """One row per (AlertID, Unit, Trigger, Alert_TimeStart) of the telemetry, with its
+        ``rows`` count and the ``week`` that holds it. Reads no partition."""
+        return unit_filter.restrict_frame(
+            telemetry_store.read_index(self._telemetry_directory(client)), client, unit_columns("alerts_detail"),
+        )
+
+    def alerts_detail_columns(self, client: str) -> list[str]:
+        """Column names of the telemetry (from one partition's footer)."""
+        names = telemetry_store.schema_columns(self._telemetry_directory(client))
+        if not names:
+            raise CampbellDataError(
+                "La fuente alerts_detail existe pero no tiene particiones legibles. "
+                "Puede estar vacia o a medio sincronizar."
+            )
+        return names
+
+    def alerts_detail_rows(
+        self,
+        client: str,
+        narrow: Any = None,
+        columns: list[str] | None = None,
+        *,
+        cache: bool = True,
+    ) -> pd.DataFrame:
+        """`_alerts_detail_rows` narrowed to the units the asker may see (`unit_filter`): the weeks it reads
+        hold every unit's rows, and so does the cache they are kept in."""
+        if not unit_filter.is_restricted(client):
+            return self._alerts_detail_rows(client, narrow, columns, cache=cache)
+        unit_cols = unit_columns("alerts_detail")
+        wanted = list(columns) if columns else None
+        # A projection without the unit column cannot be narrowed row by row: read it too, drop it after.
+        read = wanted if wanted is None or set(unit_cols) & set(wanted) else [*wanted, unit_cols[0]]
+        frame = unit_filter.restrict_frame(
+            self._alerts_detail_rows(client, narrow, read, cache=cache), client, unit_cols
+        )
+        return frame if wanted is None else frame[[c for c in wanted if c in frame.columns]]
+
+    def _alerts_detail_rows(
+        self,
+        client: str,
+        narrow: Any = None,
+        columns: list[str] | None = None,
+        *,
+        cache: bool = True,
+    ) -> pd.DataFrame:
+        """Telemetry rows of the weeks that hold the index rows ``narrow(index)`` selects.
+
+        ``narrow`` maps the index to the rows a caller can possibly need (``None``: all of them,
+        for full-history readers). Whole weeks come back, in the source's row order; the caller
+        applies its exact filters. With no selected week the result is an empty frame that still
+        has the telemetry's columns, like a filtered CSV frame. ``columns`` projects the read.
+        """
+        directory = self._telemetry_directory(client)
+        index = telemetry_store.read_index(directory)
+        scoped = narrow(index) if narrow is not None else index
+        weeks = tuple(telemetry_store.weeks_of(scoped))
+        signature = telemetry_store.index_signature(directory)
+        wanted = tuple(columns) if columns else None
+        key = (("alerts_detail", str(directory), weeks, wanted), signature)
+        if cache:
+            cached = self._frames.get(key)
+            if cached is not None:
+                return cached.copy(deep=False)
+        try:
+            frame = telemetry_store.read_weeks(directory, weeks, wanted)
+        except Exception as exc:  # noqa: BLE001 - same translation as `_read_frame`
+            logger.warning("Campbell AI no pudo leer la telemetria en %s", directory, exc_info=True)
+            raise CampbellDataError(
+                "La telemetria de alertas existe pero no se pudo leer "
+                f"({type(exc).__name__}). Puede estar a medio sincronizar."
+            ) from exc
+        if not len(frame.columns):
+            frame = pd.DataFrame(
+                {name: pd.Series(dtype=object) for name in (wanted or telemetry_store.schema_columns(directory))}
+            )
+        if cache:
+            # Retire the previous generation of these partitions before keeping the new one.
+            self._frames.invalidate_where(
+                lambda other: isinstance(other[0], tuple)
+                and other[0][:2] == ("alerts_detail", str(directory))
+                and other[1] != signature
+            )
+            self._frames.put(key, frame)
+            return frame.copy(deep=False)
+        return frame
+
+    def _telemetry_vocabulary_frame(self, client: str) -> pd.DataFrame:
+        """The telemetry's AlertID / Unit / Trigger, one row per telemetry row, built from the
+        index (each group repeated by its row count) so listing the values a filter admits reads
+        no partition at all."""
+        index = self.alerts_detail_index(client)
+        keep = [name for name in ("AlertID", "Unit", "Trigger") if name in index.columns]
+        counts = index["rows"].to_numpy() if "rows" in index.columns else None
+        if counts is None:
+            return index[keep]
+        return index.loc[index.index.repeat(counts), keep].reset_index(drop=True)
 
     @staticmethod
     def _resolve_name(columns: list[str], candidates: tuple[str, ...]) -> str | None:
@@ -2079,6 +2429,9 @@ class DashboardDataRepository:
                 # Here the count is the point: the agent is asking how much data exists.
                 probe = self._probe_frame(path, count_rows=True)
                 entry["rows"] = probe["rows"]
+                if unit_filter.is_restricted(client) and unit_columns(key):
+                    # The probe counts the whole file; this asker is told how many rows THEY can read.
+                    entry["rows"] = self._visible_row_count(key, client)
                 entry["columns"] = probe["columns"][:60]
                 entry["columns_truncated"] = len(probe["columns"]) > 60
                 # Vocabulary is only read when a single dataset is requested: it needs
@@ -2102,6 +2455,13 @@ class DashboardDataRepository:
             default=str,
         )
 
+    def _visible_row_count(self, key: str, client: str) -> int:
+        """Rows of a dataset among the units the asker may see (unit filter)."""
+        if key == "alerts_detail":
+            index = self.alerts_detail_index(client)
+            return int(index["rows"].sum()) if "rows" in index.columns else int(len(index))
+        return int(len(self.load(key, client)))
+
     def _filter_vocabulary(self, key: str, client: str) -> dict[str, Any]:
         """Allowed values for each filter parameter of one dataset.
 
@@ -2114,10 +2474,18 @@ class DashboardDataRepository:
         if not specs:
             return {}
         path = self.dataset_path(key, client)
-        indexed = vocabulary_index.lookup(client, key, path)
+        # The persisted index is shared by every user and built from the whole file. A viewer who sees only
+        # some units neither reads from it (it lists hidden units) nor writes to it (it would hide units
+        # from everyone else): their vocabulary is computed from the narrowed frame, every time.
+        narrowed = unit_filter.is_restricted(client)
+        indexed = None if narrowed else vocabulary_index.lookup(client, key, path)
         if indexed is not None:
             return indexed
-        frame = self.load(key, client)
+        frame = (
+            self._telemetry_vocabulary_frame(client)
+            if key == "alerts_detail"
+            else self.load(key, client)
+        )
         vocabulary: dict[str, Any] = {}
         for spec in specs:
             column = self._resolve_column(frame, spec.columns)
@@ -2130,7 +2498,8 @@ class DashboardDataRepository:
                 entry["values"] = values
                 entry["values_truncated"] = len(values) >= 25
             vocabulary[spec.parameter] = entry
-        vocabulary_index.store(client, key, path, vocabulary)
+        if not narrowed:
+            vocabulary_index.store(client, key, path, vocabulary)
         return vocabulary
 
     def query_alerts(
@@ -2893,17 +3262,31 @@ class DashboardDataRepository:
         limit: int = 10,
     ) -> str:
         """Measured value and applicable limit for the signal that raised an alert."""
-        frame = self.load("alerts_detail", client)
-        alert_col = self._resolve_column(frame, ("AlertID", "alert_id"))
-        unit_col = self._resolve_column(frame, ("Unit", "UnitId", "unit_id"))
-        trigger_col = self._resolve_column(frame, ("Trigger", "trigger"))
-        time_col = self._resolve_column(frame, ("TimeStart", "Alert_TimeStart", "Fecha"))
-        state_col = self._resolve_column(frame, ("State",))
+        names = self.alerts_detail_columns(client)
+        alert_col = self._resolve_name(names, ("AlertID", "alert_id"))
+        unit_col = self._resolve_name(names, ("Unit", "UnitId", "unit_id"))
+        trigger_col = self._resolve_name(names, ("Trigger", "trigger"))
+        time_col = self._resolve_name(names, ("TimeStart", "Alert_TimeStart", "Fecha"))
+        state_col = self._resolve_name(names, ("State",))
 
         if not (alert_id or unit_id or trigger):
             raise CampbellDataError(
                 "query_alert_detail requiere alert_id, unit_id o trigger"
             )
+
+        def narrow(index: pd.DataFrame) -> pd.DataFrame:
+            # The same three filters, run on the index: only the weeks that can hold a match
+            # are read. A filter whose column the index lacks is skipped (a wider selection).
+            if unit_id and unit_col in index.columns:
+                index = self._filter_unit(index, unit_col, unit_id)
+            if alert_id and alert_col in index.columns:
+                resolved = self._normalize_alert_id(alert_id)
+                index = index[index[alert_col].astype(str).str.casefold() == resolved.casefold()]
+            if trigger and trigger_col in index.columns:
+                index = self._filter_contains(index, trigger_col, trigger)
+            return index
+
+        frame = self.alerts_detail_rows(client, narrow)
         if unit_id and unit_col:
             frame = self._filter_unit(frame, unit_col, unit_id)
         if alert_id and alert_col:
@@ -2914,7 +3297,7 @@ class DashboardDataRepository:
         if trigger and trigger_col:
             frame = self._filter_contains(frame, trigger_col, trigger)
         if frame.empty:
-            available = self.load("alerts_detail", client)
+            available = self._telemetry_vocabulary_frame(client)
             if unit_id and unit_col:
                 available = self._filter_unit(available, unit_col, unit_id)
             available_triggers = list(self._distribution(available, trigger_col, top=15))
@@ -3074,26 +3457,34 @@ class DashboardDataRepository:
         the caller may name more; `signals_available` lists what actually has values so
         the choice is informed rather than guessed.
         """
-        frame = self.load("alerts_detail", client)
-        alert_col = self._resolve_column(frame, ("AlertID", "alert_id"))
-        unit_col = self._resolve_column(frame, ("Unit", "UnitId", "unit_id"))
-        trigger_col = self._resolve_column(frame, ("Trigger", "trigger"))
-        time_col = self._resolve_column(
-            frame, ("TimeStart", "Alert_TimeStart", "Fecha")
-        )
+        names = self.alerts_detail_columns(client)
+        alert_col = self._resolve_name(names, ("AlertID", "alert_id"))
+        unit_col = self._resolve_name(names, ("Unit", "UnitId", "unit_id"))
+        trigger_col = self._resolve_name(names, ("Trigger", "trigger"))
+        time_col = self._resolve_name(names, ("TimeStart", "Alert_TimeStart", "Fecha"))
         if not (alert_col and time_col):
             raise CampbellDataError(
                 "El detalle de alertas no expone AlertID ni una marca de tiempo"
             )
+        if not (alert_id and alert_col) and not unit_id:
+            raise CampbellDataError(
+                "alert_signal_series requiere alert_id o unit_id"
+            )
+
+        def narrow(index: pd.DataFrame) -> pd.DataFrame:
+            if unit_id and unit_col in index.columns:
+                index = self._filter_unit(index, unit_col, unit_id)
+            if alert_id and alert_col in index.columns:
+                resolved = self._normalize_alert_id(alert_id)
+                index = index[index[alert_col].astype(str).str.casefold() == resolved.casefold()]
+            return index
+
+        frame = self.alerts_detail_rows(client, narrow)
         if unit_id and unit_col:
             frame = self._filter_unit(frame, unit_col, unit_id)
         if alert_id and alert_col:
             resolved = self._normalize_alert_id(alert_id)
             frame = frame[frame[alert_col].astype(str).str.casefold() == resolved.casefold()]
-        elif not unit_id:
-            raise CampbellDataError(
-                "alert_signal_series requiere alert_id o unit_id"
-            )
         if frame.empty:
             raise CampbellDataError(
                 "Sin filas de detalle para esa alerta o equipo"
@@ -3351,13 +3742,23 @@ class DashboardDataRepository:
             return cached
 
         try:
-            evidence = self.load("alerts_detail", normalized)
+            names = self.alerts_detail_columns(normalized)
         except CampbellDataError:
             return {}
 
-        unit_col = self._resolve_column(evidence, ("Unit", "UnitId", "unit_id"))
-        state_col = self._resolve_column(evidence, ("SubState", "State"))
+        unit_col = self._resolve_name(names, ("Unit", "UnitId", "unit_id"))
+        state_col = self._resolve_name(names, ("SubState", "State"))
         if not unit_col or not state_col:
+            return {}
+
+        # Every unit and week, but only the columns the table is made of: the unit, the
+        # sub-state and the limits. The projection is what makes the whole history cheap to read.
+        limit_columns = [name for name in names if name.endswith(("_Upper_Limit", "_Lower_Limit"))]
+        try:
+            evidence = self.alerts_detail_rows(
+                normalized, columns=[unit_col, state_col, *limit_columns], cache=False
+            )
+        except CampbellDataError:
             return {}
 
         table: dict[str, Any] = {}
@@ -3576,6 +3977,179 @@ class DashboardDataRepository:
             ensure_ascii=False,
             default=str,
         )
+
+    def _optional_load(self, key: str, client: str) -> pd.DataFrame:
+        """A source the analysis can do without: absent or unreadable means empty."""
+        try:
+            return self.load(key, client)
+        except CampbellDataError:
+            logger.info("Campbell AI: %s no disponible para %s", key, client)
+            return pd.DataFrame()
+
+    def maintenance_kpi_inputs(self, client: str) -> dict[str, Any]:
+        """Frames and period context shared by the KPI tool and the maintenance charts.
+
+        Query 8 is required (the error names the file); query 5 and query 9 are optional.
+        """
+        hours = self.load("maintenance_hours_monthly", client)
+        reliability = self._optional_load("maintenance_reliability", client)
+        fleet_daily = self._optional_load("maintenance_fleet_daily", client)
+        scoped = maintenance_kpis._for_client(hours, normalize_client_id(client))
+        months = maintenance_kpis.available_months(scoped)
+        if not months:
+            raise CampbellDataError("La fuente de horas de mantenimiento no tiene meses con datos")
+        reference = maintenance_kpis.reference_day(fleet_daily)
+        return {
+            "client": normalize_client_id(client),
+            "hours": hours,
+            "reliability": reliability,
+            "fleet_daily": fleet_daily,
+            "months": months,
+            "reference_day": reference,
+            "default_period": maintenance_kpis.default_period(months, reference),
+        }
+
+    @staticmethod
+    def resolve_maintenance_period(inputs: dict[str, Any], period: str = "") -> str:
+        """Validate a requested YYYY-MM (or any date inside it) against the months present."""
+        if not str(period or "").strip():
+            return inputs["default_period"]
+        try:
+            resolved = str(pd.Period(str(period).strip()[:7], freq="M"))
+        except (ValueError, TypeError) as exc:
+            raise CampbellDataError(
+                f"Periodo no valido: {period}. Usa el formato AAAA-MM, por ejemplo 2026-05"
+            ) from exc
+        months = inputs["months"]
+        if resolved not in months:
+            # The usual cause is a period computed from today's date while the source lags
+            # months behind. Name the month to use, so the retry does not land on the newest
+            # month present - which is often partial (three days of data reading as a month).
+            suggestion = inputs["default_period"]
+            reference = inputs.get("reference_day")
+            lag = (
+                f" El dato llega hasta {reference.date().isoformat()}."
+                if reference is not None else ""
+            )
+            raise CampbellDataError(
+                f"No hay horas de mantenimiento para {resolved}. Meses disponibles: "
+                f"{months[0]} a {months[-1]}.{lag} El ultimo mes completo con datos es "
+                f"{suggestion}: reintenta sin period para usarlo y declara esa fecha al usuario."
+            )
+        return resolved
+
+    def _maintenance_unit(self, inputs: dict[str, Any], unit_id: str) -> str | None:
+        """The source's own code for a user-typed unit ("ca30" -> "CA-30"), or None."""
+        target = self._normalize_unit(unit_id)
+        for code in inputs["hours"]["machine_code"].dropna().astype(str).unique():
+            if self._normalize_unit(code) == target:
+                return code
+        return None
+
+    def query_maintenance_kpis(
+        self,
+        client: str,
+        period: str = "",
+        months: int = 1,
+        unit_id: str = "",
+        top_n: int = 10,
+    ) -> str:
+        """KPI cards of Monitoreo > Mantenciones, with trend, baseline and most-stopped units.
+
+        Formulas live in `src.campbell_ai.maintenance_kpis`, which mirrors the tab, so the
+        chat and the tab report the same availability, downtime, MTBF and MTTR.
+        """
+        inputs = self.maintenance_kpi_inputs(client)
+        name = inputs["client"]
+        selected = self.resolve_maintenance_period(inputs, period)
+        window = maintenance_kpis.month_window(selected, self._clamp(months, 1, maintenance_kpis.MAX_MONTHS))
+
+        resolved_unit = ""
+        if unit_id:
+            resolved_unit = self._maintenance_unit(inputs, unit_id) or ""
+            if not resolved_unit:
+                return json.dumps(
+                    {
+                        "unit_id": unit_id,
+                        "unit_found": False,
+                        "filter_hints": {
+                            "detail": "El equipo no aparece en la fuente de horas de mantenimiento.",
+                            "available_values": {
+                                "unit_id": sorted(inputs["hours"]["machine_code"].dropna().astype(str).unique())[:40]
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+
+        def kpis_for(months_: list[str]) -> dict[str, Any]:
+            time = maintenance_kpis.time_kpis(name, inputs["hours"], inputs["fleet_daily"], months_, resolved_unit)
+            reliability = maintenance_kpis.reliability_kpis(name, inputs["reliability"], months_, resolved_unit)
+            return {**time, **reliability}
+
+        current = kpis_for(window)
+        # Months before the window, so a number can be read as better or worse than usual.
+        previous = [m for m in inputs["months"] if m < window[0]][-11:]
+        baseline = kpis_for(previous) if previous else None
+        if baseline and baseline.get("downtime_hours") is not None:
+            baseline["downtime_hours_per_month"] = round(baseline["downtime_hours"] / len(previous), 1)
+
+        trend_months = maintenance_kpis.month_window(selected, 12)
+        trend = []
+        for month in trend_months:
+            if month not in inputs["months"]:
+                continue
+            values = kpis_for([month])
+            trend.append({
+                "month": month,
+                "availability_pct": values["availability_pct"],
+                "downtime_hours": values["downtime_hours"],
+                "failures": values["failures"],
+                "mtbf_hours": values["mtbf_hours"],
+                "mttr_hours": values["mttr_hours"],
+                "partial_month": maintenance_kpis.is_partial_month(month, inputs["reference_day"]),
+            })
+
+        reference = inputs["reference_day"]
+        payload: dict[str, Any] = {
+            "dashboard_reference": "Monitoreo > Mantenciones",
+            "period": {
+                "selected": selected,
+                "months": window,
+                "partial_month": any(maintenance_kpis.is_partial_month(m, reference) for m in window),
+                "data_until": reference.date().isoformat() if reference is not None else None,
+                "available": f"{inputs['months'][0]} a {inputs['months'][-1]}",
+                "default_rule": "Sin periodo se usa el ultimo mes completo con datos.",
+            },
+            "unit_id": resolved_unit or None,
+            "kpis": current,
+            "baseline_previous_months": (
+                {"months": f"{previous[0]} a {previous[-1]}", **baseline} if baseline else None
+            ),
+            "monthly_trend": trend,
+            "reliability_quality": {
+                "rows": current["rows"],
+                "low_confidence_rows": current["low_confidence_rows"],
+                "all_low_confidence": bool(current["rows"]) and current["low_confidence_rows"] == current["rows"],
+                "reliability_source_present": not inputs["reliability"].empty,
+            },
+            "definitions": {
+                "availability_pct": (
+                    "Disponibilidad CALENDARIO: (horas calendario - horas detenidas) / horas "
+                    "calendario. No es disponibilidad operacional."
+                ),
+                "availability_source": current["source"],
+                "downtime_hours": "Horas-equipo intervenidas, deduplicadas por equipo y dia.",
+                "mtbf_hours": "Promedio ponderado por intervalos entre fallas (query_5).",
+                "mttr_hours": "Horas detenidas por falla / numero de fallas (query_5).",
+            },
+        }
+        if not resolved_unit:
+            payload["units_with_downtime"] = maintenance_kpis.units_with_downtime(name, inputs["hours"], window)
+            payload["top_units_by_downtime"] = maintenance_kpis.unit_ranking(
+                name, inputs["hours"], inputs["reliability"], window, self._clamp(top_n, 1, 30)
+            )
+        return json.dumps(payload, ensure_ascii=False, default=str)
 
     _PREDICTIVE_DATASETS = {
         "motor": "predictive_motor",
