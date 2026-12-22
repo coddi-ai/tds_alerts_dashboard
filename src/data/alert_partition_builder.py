@@ -14,6 +14,20 @@ compares the alerts of the CSV with the partitions and the index, by content and
 a Parquet file depend on the pyarrow version that wrote it), and touches only what differs. If everything
 matches it writes nothing; otherwise it rebuilds the affected partitions and the index, checks again and says
 whether the client is ``complete``, ``repaired`` or ``incomplete``.
+
+Creation time of an alert (``first_seen_at``, mailing Spec 4 change 1). Alerts V1 publishes no creation time, so the
+index records, per ``FusionID``, the UTC instant of the first run that wrote the id into it (``seen_at``, the run's start).
+The value lives only in ``_alert_index.parquet`` and is carried forward from the index on disk by every rebuild
+(reconcile, repair, ``--backfill``, a rewritten week): it is never recomputed. Three rules keep a lost value safe:
+
+* an id is stamped only when the previous index could be read, so "new" means "not in the index the last run left";
+* an index written before this field existed gives its ids an empty value (pre-existing: never mailed);
+* a missing or unreadable index gives every id an empty value (an alert is then never mailed, rather than every alert
+  looking new).
+
+Where the index comes from S3 (the pre-send mirror), the value is the one the last run that published it recorded, so a
+run whose S3 upload failed does not fix a creation time. If the CSV carries a producer ``created_at``, the index also holds
+it (UTC); the mailing uses it in place of ``first_seen_at`` when it is set.
 """
 
 from __future__ import annotations
@@ -27,6 +41,7 @@ import shutil
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -166,6 +181,71 @@ class _ClientLock:
 # Build
 # ---------------------------------------------------------------------------
 
+FIRST_SEEN_COLUMN = "first_seen_at"
+CREATED_AT_COLUMN = "created_at"
+_STAMP_TYPE = pa.timestamp("us", tz="UTC")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _previous_first_seen(previous: Optional[pa.Table]) -> Optional[dict]:
+    """``FusionID -> first_seen_at`` (None = empty) of the index on disk, or None when there is no usable index."""
+    if previous is None or "FusionID" not in previous.column_names:
+        return None
+    ids = previous.column("FusionID").to_pylist()
+    if FIRST_SEEN_COLUMN in previous.column_names:
+        stamps = previous.column(FIRST_SEEN_COLUMN).cast(_STAMP_TYPE).to_pylist()
+    else:
+        stamps = [None] * len(ids)  # an index from before the field: every id it lists is pre-existing
+    known: dict = {}
+    for fusion_id, stamp in zip(ids, stamps):
+        if fusion_id is None:
+            continue
+        if fusion_id not in known or (known[fusion_id] is None and stamp is not None):
+            known[fusion_id] = stamp
+    return known
+
+
+def _first_seen_values(frame: pd.DataFrame, previous: Optional[pa.Table], seen_at: Optional[datetime],
+                       client: str) -> tuple[list, int]:
+    """The ``first_seen_at`` of every row of ``frame`` and how many ids this run stamps (see the module docstring)."""
+    known = _previous_first_seen(previous)
+    ids = frame["FusionID"].tolist() if "FusionID" in frame.columns else [None] * len(frame)
+    if known is None:
+        if ids:
+            logger.warning("%s: no readable alert index to carry first_seen_at from: every alert is recorded with an "
+                           "empty creation time (none of them will be mailed as new)", client)
+        return [None] * len(ids), 0
+    stamp = (seen_at or _utc_now()).astimezone(timezone.utc)
+    values, stamped = [], set()
+    for fusion_id in ids:
+        if fusion_id is None or (isinstance(fusion_id, float) and pd.isna(fusion_id)) or str(fusion_id).strip() == "":
+            values.append(None)
+        elif fusion_id in known:
+            values.append(known[fusion_id])
+        else:
+            values.append(stamp)
+            stamped.add(fusion_id)
+    if stamped:
+        logger.info("%s: %d new alert id(s) recorded with first_seen_at=%s", client, len(stamped), stamp.isoformat())
+    return values, len(stamped)
+
+
+def _index_table(frame: pd.DataFrame, weeks: pd.Series, previous: Optional[pa.Table], seen_at: Optional[datetime],
+                 client: str) -> pa.Table:
+    """The index of ``frame``: the light columns, then ``first_seen_at`` (and ``created_at`` when the CSV has it)."""
+    table = pa.Table.from_pandas(_index_frame(frame, weeks), preserve_index=False)
+    values, _ = _first_seen_values(frame, previous, seen_at, client)
+    table = table.append_column(FIRST_SEEN_COLUMN, pa.array(values, type=_STAMP_TYPE))
+    if CREATED_AT_COLUMN in frame.columns:
+        created = to_utc_naive(frame[CREATED_AT_COLUMN])
+        created = [None if pd.isna(v) else pd.Timestamp(v).tz_localize("UTC").to_pydatetime() for v in created]
+        table = table.append_column(CREATED_AT_COLUMN, pa.array(created, type=_STAMP_TYPE))
+    return table
+
+
 def _index_frame(frame: pd.DataFrame, weeks: pd.Series) -> pd.DataFrame:
     def column(name: str):
         return frame[name] if name in frame.columns else pd.Series([None] * len(frame), dtype="object")
@@ -214,8 +294,10 @@ def _remove_stale(directory: Path, expected: set[str]) -> list[str]:
     return removed
 
 
-def build_client(client: str, root: str | os.PathLike | None = None) -> BuildResult:
-    """Regenerate every partition (and the index) of one client from its consolidated CSV."""
+def build_client(client: str, root: str | os.PathLike | None = None, *, seen_at: Optional[datetime] = None) -> BuildResult:
+    """Regenerate every partition (and the index) of one client from its consolidated CSV.
+
+    ``first_seen_at`` is carried from the index on disk; ids it does not list are stamped ``seen_at`` (default: now)."""
     directory = layout.client_dir(client, root)
     source = directory / layout.SOURCE_FILE
     if not source.is_file():
@@ -251,8 +333,8 @@ def build_client(client: str, root: str | os.PathLike | None = None) -> BuildRes
             else:
                 result.unchanged += 1
 
-        index = pa.Table.from_pandas(_index_frame(frame, weeks), preserve_index=False)
         index_final = layout.index_path(directory)
+        index = _index_table(frame, weeks, _read_existing(index_final), seen_at, result.client)
         changed, sha, md5, size = _write_atomic(index, index_final)
         result.files[layout.INDEX_FILE] = LocalFile(
             layout.INDEX_FILE, index_final, size, sha, md5, len(frame)
@@ -444,7 +526,9 @@ def _check_on_disk(directory: Path, source_rows: int, source_ids: Counter, repor
             )
 
 
-def reconcile_client(client: str, root: str | os.PathLike | None = None) -> tuple[BuildResult, ReconcileReport]:
+def reconcile_client(
+    client: str, root: str | os.PathLike | None = None, *, seen_at: Optional[datetime] = None,
+) -> tuple[BuildResult, ReconcileReport]:
     """Make the client's partitions and index hold exactly the alerts of its consolidated CSV, touching only what differs.
 
     For every week the partition on disk is compared, by content, with what the CSV yields for it; the index likewise.
@@ -504,9 +588,10 @@ def reconcile_client(client: str, root: str | os.PathLike | None = None) -> tupl
         for week in sorted(local_weeks - set(groups)):  # partitions the CSV no longer yields
             report.extra += _fusion_ids(_read_existing(directory / week / layout.PARTITION_FILE)).total()
 
-        index = pa.Table.from_pandas(_index_frame(frame, weeks), preserve_index=False)
         index_final = layout.index_path(directory)
         found_index = _read_existing(index_final)
+        # first_seen_at is carried from the index on disk (never recomputed); only ids it does not list get `seen_at`.
+        index = _index_table(frame, weeks, found_index, seen_at, result.client)
         expected_index = _normalized(index)
         if _same_content(expected_index, found_index):
             result.files[layout.INDEX_FILE] = _local_file(layout.INDEX_FILE, index_final, len(frame))

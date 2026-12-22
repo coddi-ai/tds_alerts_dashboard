@@ -72,16 +72,28 @@ def _plain(text: str, bold: bool = False, nowrap: bool = False) -> dict:
     return {"text": text, "bold": bold, "nowrap": nowrap, "chip": None}
 
 
+# The tone of each change label in the Evolución table: the level it is about, from the shared mapping.
+CHANGE_TONE = {"new_critical": "critical", "still_critical": "critical", "left_critical": None,
+               "went_up": "alert", "went_down": "monitor"}
+
+
+def _points_pts(value: Optional[float], signed: bool = False) -> str:
+    """Points with the "pts" unit, as in the Evolución table; "No disponible" stays as it is."""
+    text = fh.format_points(value, signed=signed)
+    return f"{text} pts" if text else t("fleet_mail.unavailable")
+
+
 def _points(value: Optional[float], signed: bool = False) -> str:
     return fh.format_points(value, signed=signed) or t("fleet_mail.unavailable")
 
 
 def _tiles(items: Sequence[tuple[str, int, Optional[str]]]) -> List[dict]:
-    """``(label, value, level that gives its colours)`` as the four count tiles."""
+    """``(label, value, level or None)`` as the four count tiles: white tiles, the number in large type and the label as text.
+    A level tile carries a square in the level's colour from the shared mapping (Spec 3, change 3.5); the colour never carries
+    the meaning alone, the level name is written beside it."""
     tiles = []
     for label, value, level in items:
-        tone = _tone(level)
-        tiles.append({"label": label, "value": value, "bg": tone["bg"], "text": tone["text"], "border": tone["border"]})
+        tiles.append({"label": label, "value": value, "swatch": _tone(level)["fill"] if level else None})
     return tiles
 
 
@@ -103,9 +115,13 @@ def _dot(color: str, text: str, hollow: bool = False) -> dict:
     return {"mark": "", "text": text, "style": style}
 
 
-def schedule_hour(kind: str) -> str:
-    """The hour an e-mail leaves, from the same constant the scheduler uses (``critical`` / ``evolution``)."""
-    return config.FLEET_HISTORY_SCHEDULES[kind]["time"]
+def schedule_hour(kind: str, client: str = "emin") -> str:
+    """The hour an e-mail leaves, from the same setting the scheduler uses (``critical`` / ``evolution``): the config
+    store when ``MAILING_CONFIG_SOURCE=store``, else the constant."""
+    from . import config_store
+
+    found = config_store.fleet_schedule(client, kind)
+    return (found or config.FLEET_HISTORY_SCHEDULES[kind])["time"]
 
 
 def _footer(key: str, client_label: str, kind: str) -> Markup:
@@ -129,7 +145,7 @@ def freshness_line(day: fh.FleetDay) -> Optional[str]:
         text = (t("emin_view.vigencia_item", source=label, day=fh.format_day(entry["last_record"])) if entry["last_record"]
                 else t("emin_view.vigencia_item_none", source=label))
         parts.append(text + (t("emin_view.vigencia_old") if entry["old"] else ""))
-    return "; ".join(parts) or None
+    return " · ".join(parts) or None
 
 
 def _partial_label(day: fh.FleetDay) -> Optional[str]:
@@ -219,7 +235,7 @@ def build_critical(client: str, day: fh.FleetDay, button_url: Optional[str] = No
                 for p in critical]
         context = {
             "preview": t("fleet_mail.critical.preview", day=day_text),
-            "header_label": t("fleet_mail.critical.header_label", client=label),
+            "header_label": t("fleet_mail.critical.header_label", client=label).upper(),
             "headline": t(f"fleet_mail.{headline_key}", count=count),
             "subtitle": (t("fleet_mail.critical.subtitle", day=day_text, evidence=evidence) if evidence
                          else t("fleet_mail.critical.subtitle_no_evidence", day=day_text)),
@@ -228,6 +244,7 @@ def build_critical(client: str, day: fh.FleetDay, button_url: Optional[str] = No
             "counts_title": t("fleet_mail.section_fleet"),
             "counts": _tiles([(_level_name(level), counts[level], level) for level in LEVELS]),
             "notes": notes,
+            "chart_notes": [],
             "position_title": t("fleet_mail.section_position"),
             "chart": critical_scatter(day, alt),
             "legend": legend,
@@ -241,7 +258,7 @@ def build_critical(client: str, day: fh.FleetDay, button_url: Optional[str] = No
             "footer": _footer("fleet_mail.critical.footer", label, "critical"),
             "partial": _partial_label(day),
             "freshness": freshness_line(day),
-            "freshness_label": t("emin_view.vigencia_label"),
+            "freshness_label": t("emin_view.vigencia_label").rstrip(":"),
         }
     html = _render(subject, context)
     meta = {"report": "fleet_critical", "client": config.normalize_client(client), "day": day.day, "run": day.run,
@@ -275,8 +292,7 @@ def build_evolution(client: str, comparison: fh.Comparison, button_url: Optional
         alt = (t("fleet_mail.evolution.alt", green=zones["green"], yellow=zones["yellow"], red=zones["red"], names=names)
                if changes else t("fleet_mail.evolution.alt_none", green=zones["green"], yellow=zones["yellow"], red=zones["red"]))
         previous = comparison.previous_position_available
-        if not previous:
-            notes.append(t("fleet_mail.evolution.no_previous_position"))
+        chart_notes = [] if previous else [t("fleet_mail.evolution.no_previous_position")]
         movement = ([_dot("#ffffff", t("fleet_mail.evolution.legend_before"), hollow=True),
                      {"mark": "→", "text": t("fleet_mail.evolution.legend_arrow"), "style": f"color:{chart.GRID_LINE};font-weight:bold;"}]
                     if previous else [])
@@ -290,25 +306,27 @@ def build_evolution(client: str, comparison: fh.Comparison, button_url: Optional
         for change in changes:
             rows.append([
                 [_plain(change.unit, bold=True, nowrap=True)],
-                [_chip(change.before.level), _plain(_points(change.before.x))],
-                [_chip(change.after.level), _plain(_points(change.after.x))],
-                [_plain(t(f"fleet_mail.change.{change.label}"), bold=True), _plain(_points(change.delta, signed=True))],
+                [_chip(change.before.level), _plain(_points_pts(change.before.x))],
+                [_chip(change.after.level), _plain(_points_pts(change.after.x))],
+                [_chip(CHANGE_TONE.get(change.label), t(f"fleet_mail.change.{change.label}")),
+                 _plain(_points_pts(change.delta, signed=True))],
             ])
         context = {
             "preview": t("fleet_mail.evolution.preview", baseline=baseline_text, reference=reference_text),
-            "header_label": t("fleet_mail.evolution.header_label", client=label),
+            "header_label": t("fleet_mail.evolution.header_label", client=label).upper(),
             "headline": (t("fleet_mail.evolution.headline", before=before, after=after) if changes
                          else t("fleet_mail.evolution.headline_none")),
             "subtitle": (t("fleet_mail.evolution.subtitle", baseline=baseline_text, reference=reference_text, evidence=evidence)
                          if evidence else t("fleet_mail.evolution.subtitle_no_evidence", baseline=baseline_text, reference=reference_text)),
             "intro": t("fleet_mail.evolution.intro"),
-            "counts_title": t("fleet_mail.section_movement"),
-            "counts": _tiles([(t("fleet_mail.evolution.count_still"), comparison.still_critical, "critical"),
-                              (t("fleet_mail.evolution.count_new"), comparison.new_critical, "critical"),
-                              (t("fleet_mail.evolution.count_left"), comparison.left_critical, "monitor"),
-                              (t("fleet_mail.evolution.count_other"), comparison.other_changes, "alert")]),
+            "counts_title": "",
+            "counts": _tiles([(t("fleet_mail.evolution.count_still"), comparison.still_critical, None),
+                              (t("fleet_mail.evolution.count_new"), comparison.new_critical, None),
+                              (t("fleet_mail.evolution.count_left"), comparison.left_critical, None),
+                              (t("fleet_mail.evolution.count_other"), comparison.other_changes, None)]),
             "notes": notes,
-            "position_title": t("fleet_mail.section_position"),
+            "chart_notes": chart_notes,
+            "position_title": t("fleet_mail.section_movement"),
             "chart": evolution_scatter(comparison, alt),
             "legend": legend,
             "caption": (t("fleet_mail.evolution.caption", baseline=baseline_text, reference=reference_text) if previous
@@ -323,7 +341,7 @@ def build_evolution(client: str, comparison: fh.Comparison, button_url: Optional
             "footer": _footer("fleet_mail.evolution.footer", label, "evolution"),
             "partial": _partial_label(ref),
             "freshness": freshness_line(ref),
-            "freshness_label": t("emin_view.vigencia_label"),
+            "freshness_label": t("emin_view.vigencia_label").rstrip(":"),
         }
     html = _render(subject, context)
     meta = {"report": "fleet_evolution", "client": config.normalize_client(client), "day": ref.day, "baseline_day": base.day,

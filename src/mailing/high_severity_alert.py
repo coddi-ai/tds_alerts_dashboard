@@ -45,7 +45,7 @@ from src.i18n import forced_language, t
 from src.utils.date_utils import to_local_naive
 from src.utils.logger import get_logger
 
-from . import config, data_sync, delivery, periods, recipients, state
+from . import config, config_store, data_sync, delivery, periods, recipients, state
 from . import high_severity_store as store
 from .report import ReportContent
 
@@ -153,7 +153,7 @@ def _one_line(value: str) -> str:
 
 def alert_from_row(row: pd.Series) -> HighSeverityAlert:
     """The alert of a PREPARED row (`prepare_alert_rows`): the very labels the Alertas page shows."""
-    from dashboard.components.alerts_charts import NO_SIGNAL_KEY
+    from src.alerts_display.systems import NO_SIGNAL_KEY
 
     stored = _text(row.get("sistema"))
     has_system = fold(stored) not in _NO_SYSTEM_STORED
@@ -184,7 +184,7 @@ def alert_url(fusion_id: str) -> Optional[str]:
 def _system_dot(alert: HighSeverityAlert) -> str:
     if not alert.system_label:
         return LIGHT_GREY_DOT
-    from dashboard.components.alerts_charts import system_color  # logs a system that has no fixed colour
+    from src.alerts_display.systems import system_color  # logs a system that has no fixed colour
 
     return system_color(alert.system_stored or alert.system_label)
 
@@ -271,6 +271,7 @@ class CheckResult:
     pending: int = 0
     sent: int = 0
     failed: int = 0
+    unknown: int = 0                 # sends whose outcome the transport did not confirm (never retried)
     baseline: int = 0
     detail: Optional[str] = None
 
@@ -291,11 +292,11 @@ def due_checks(now: datetime, grace_minutes: Optional[int] = None) -> List[Tuple
     (absorbs scheduler jitter and a quick restart; a longer outage is a missed check, the next one catches up)."""
     from src.data import partition_scheduler  # imported here: the data layer imports this package's config
 
-    grace = timedelta(minutes=config.get_scheduler_grace_minutes() if grace_minutes is None else grace_minutes)
+    grace = timedelta(minutes=config_store.grace_minutes() if grace_minutes is None else grace_minutes)
     local = now.astimezone(periods.chile_tz())
     day = local.date()
     due: List[Tuple[str, date, day_time]] = []
-    for client in sorted(config.HIGH_SEVERITY_ALERT_CLIENTS):
+    for client in config_store.per_alert_clients():
         for slot in partition_scheduler.load_settings().times:
             start = check_moment(day, slot)
             if start <= local < start + grace:
@@ -308,7 +309,7 @@ def partition_gate(client: str, day: date, slot: day_time) -> Optional[str]:
     run scheduled at or before the check time must be ok and have found the client complete)."""
     from src.data import partition_scheduler
 
-    return partition_scheduler.partition_run_problem(client, day, check_moment(day, slot).time())
+    return partition_scheduler.partition_run_problem(client, day, check_moment(day, slot).time(), service="high_severity")
 
 
 def _partition_run_label(day: date, slot: day_time) -> str:
@@ -327,10 +328,10 @@ def load_alerts(client: str) -> pd.DataFrame:
     Whole history on purpose: eligibility does not depend on the alert's date, so a late alert with an old date is
     found, and the first activation needs every alert already high-severity to baseline it.
     """
-    from src.data.loaders import client_has_alert_partitions, load_alerts_for_scope
+    from .alerts_v1 import client_has_alert_partitions, load_alerts_for_scope  # V1 always (Spec 1, change 4)
 
     with forced_language("es"):
-        frame = load_alerts_for_scope(client)
+        frame = load_alerts_for_scope(client, purpose="high-severity mail")
     if frame is None or frame.empty:
         # An empty frame is also what a client without partitions returns: that is "unavailable", not "no alerts".
         if not client_has_alert_partitions(client):
@@ -352,11 +353,23 @@ def mailable(client: str, rows: pd.DataFrame) -> pd.DataFrame:
     return rows[keep]
 
 
+def _record_followup(client: str, alert: HighSeverityAlert) -> None:
+    """Log that this alert went out by e-mail, for "Seguimiento de alertas" (never fails or delays the e-mail)."""
+    try:
+        from src.data import alert_followup_store
+
+        alert_followup_store.record_delivery(
+            client, kind="scheduled", report="high_severity", items=[{"unit": alert.unit, "alert_ids": [alert.fusion_id]}],
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("high-severity alerts: could not log the delivery for the alert follow-up (client=%s)", client)
+
+
 def _send_pending(client: str, pending: pd.DataFrame, result: CheckResult, send: Callable) -> None:
     """One e-mail per pending alert. A failure on one alert never stops the others."""
-    from dashboard.components.alerts_report import prepare_alert_rows
+    from src.alerts_display.rows import prepare_alert_rows
 
-    emails = recipients.scheduled_emails(client)
+    emails = recipients.scheduled_emails(client, service=recipients.SERVICE_PER_ALERT)
     with forced_language("es"):
         prepared = prepare_alert_rows(pending)
     for _, row in prepared.iterrows():
@@ -385,6 +398,16 @@ def _send_pending(client: str, pending: pd.DataFrame, result: CheckResult, send:
         except Exception as exc:  # noqa: BLE001 - the transport must never take the check down
             logger.exception("high-severity alerts: the transport raised (client=%s FusionID=%s)", client, fusion_id)
             outcome = delivery.DeliveryResult(False, type(exc).__name__)
+        if getattr(outcome, "unknown", False):
+            # The transport did not answer in time: the mail may have gone out. The entry stays `sending`, which
+            # keeps it from being mailed again; a person checks the inbox (Spec 1, change 3).
+            result.unknown += 1
+            store.mark_unknown(client, fusion_id)
+            logger.error(
+                "high-severity alerts: outcome UNKNOWN, not retried (client=%s FusionID=%s unit=%s): %s",
+                client, fusion_id, alert.unit, outcome.reason,
+            )
+            continue
         if not outcome.ok:
             store.release(client, fusion_id)  # pending again for the next check
             result.failed += 1
@@ -399,6 +422,7 @@ def _send_pending(client: str, pending: pd.DataFrame, result: CheckResult, send:
             # The message went out; the entry stays `sending`, which still keeps it from being mailed again.
             logger.error("high-severity alerts: SENT but not recorded (client=%s FusionID=%s): %s", client, fusion_id, exc)
         result.sent += 1
+        _record_followup(client, alert)
         logger.info(
             "high-severity alerts: sent (client=%s FusionID=%s unit=%s subject=%r recipients=%s)",
             client, fusion_id, alert.unit, content.subject, emails,
@@ -463,8 +487,10 @@ def _execute(
     result.pending = len(pending)
     if len(pending):
         _send_pending(client, pending, result, send)
-    if result.failed:
+    if result.failed or result.unknown:
         result.status = STATUS_FAILED
+    if result.unknown and not result.detail:
+        result.detail = f"{result.unknown} e-mail(s) with outcome unknown: check the inbox; never re-sent"
     return result
 
 
@@ -503,12 +529,16 @@ def run_check(
     except Exception as exc:  # noqa: BLE001 - a scheduler thread must survive anything
         logger.exception("high-severity alerts: the check crashed (client=%s date=%s slot=%s)", key, day, slot)
         result = CheckResult(key, day, slot, status=STATUS_FAILED, detail=type(exc).__name__)
-    state.finish(key, day, result.status, result.detail, kind=kind)
+    from src.data import partition_scheduler
+
+    decision = partition_scheduler.last_decision("high_severity", key, day)
+    state.finish(key, day, result.status, result.detail, kind=kind, sent=result.sent, unknown=result.unknown,
+                 pending=result.pending, gate=decision.as_dict() if decision else None)
     log = logger.info if result.status == STATUS_OK else logger.error
     log(
-        "high-severity alerts check %s | client=%s slot=%s partition_run=%s pending=%d sent=%d failed=%d baseline=%d%s",
+        "high-severity alerts check %s | client=%s slot=%s partition_run=%s pending=%d sent=%d failed=%d unknown=%d baseline=%d%s",
         result.status.upper(), key, slot.strftime("%H:%M"), _safe_run_label(day, slot),
-        result.pending, result.sent, result.failed, result.baseline,
+        result.pending, result.sent, result.failed, result.unknown, result.baseline,
         f" detail={result.detail!r}" if result.detail else "",
     )
     return result

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Resumen</h2>
+{% if not seeded %}
+<p class="muted">La configuración no está inicializada en el almacén; se muestran los valores del código.</p>
+<form method="post" action="{{ url_for('seed') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Inicializar con los valores actuales</button></form>
+{% endif %}
+<table>
+<tr><th>Servicio</th><th>Cliente</th><th>Activo</th><th>Horario</th><th>Próximo envío</th><th>Último resultado</th></tr>
+{% for row in rows %}
+<tr>
+ <td>{{ row.service_label }}</td><td>{{ row.client }}</td><td>{{ "Sí" if row.enabled else "No" }}</td>
+ <td>{{ row.schedule }}</td><td>{{ row.next_send or "—" }}</td>
+ <td class="outcome-{{ row.last_outcome }}">{{ row.outcome_label }}
+  {% if row.last_at %}<div class="muted">{{ row.last_at }}</div>{% endif %}
+  {% if row.last_reason %}<div class="muted">{{ row.last_reason }}</div>{% endif %}
+  {% if row.last_outcome == "unknown" %}<div class="muted">El transporte no respondió: el correo pudo haber salido. Revise antes de reenviar; nada se reenvía solo.</div>{% endif %}
+ </td>
+</tr>
+{% else %}
+<tr><td colspan="6">Sin servicios configurados.</td></tr>
+{% endfor %}
+</table>
+{% endblock %}

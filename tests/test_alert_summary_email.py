@@ -319,30 +319,92 @@ def render(records, client="capstone", send=date(2026, 11, 11), url="https://das
     return alert_summary.render_alert_summary(client, schedule, period, send, records, url)
 
 
-def test_weekly_email_content():
+def plain(html: str) -> str:
+    """The visible text of a mail, one space between words."""
+    text = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
+    text = re.sub(r"<[^>]+>", " ", text.replace("&nbsp;", " "))
+    import html as html_module
+
+    return re.sub(r"\s+", " ", html_module.unescape(text)).strip()
+
+
+# --------------------------------------------------------------------------- the e-mail (mailing Spec 1, change 4)
+
+
+def test_weekly_email_content_follows_appendix_a():
     content = render(records_for(WORKED_EXAMPLE))
-    html = content.html
-    assert content.subject == "[CODDI] Monitoreo de Alertas 11/11/2026"
-    for text in (
-        "CODDI · MONITOREO DE ALERTAS", "Resumen Semanal de Alertas",
-        "Flota Capstone · Período 02/11/2026 – 08/11/2026",
-        "62 alertas en 19 unidades", "lunes a domingo", "Total de Alertas", "Unidades Afectadas",
-        "Sistema Principal", "Alertas por Unidad", "Alertas por Sistema", "Alertas Destacadas del Período",
-        "Ver Alertas en el Dashboard", "10 unidades", "1 c/u",
-        "c/u = cada una. Las unidades con la misma cantidad de alertas se agrupan en una sola fila.",
-        "Mostrando 5 de 62 alertas del período. Se priorizan las alertas multitécnicas y las unidades con más alertas.",
-        "Este resumen se genera automáticamente cada miércoles a las 08:30 (hora de Chile) y cubre las alertas "
-        "registradas entre el 02/11/2026 y el 08/11/2026.",
-        "Coddi · coddi.ai",
+    text = plain(content.html)
+    assert content.subject == "Capstone · Resumen semanal de alertas · 02-11-2026 al 08-11-2026"
+    for expected in (
+        "62 alertas en 19 equipos durante la semana. Le pedimos revisar los equipos con más alertas.",  # preview
+        "RESUMEN SEMANAL DE ALERTAS · CAPSTONE", "62 alertas en 19 equipos",
+        "Semana del 02-11-2026 al 08-11-2026 (lunes a domingo)",
+        "Este es el resumen de las alertas de la semana. Le pedimos revisar los equipos con más alertas.",
+        "62 Alertas de la semana", "19 Equipos con alertas", "Motor Sistema con más alertas · 62",
+        "Alertas por sistema", "Equipos con más alertas", "EQUIPO ALERTAS SISTEMAS", "Alertas destacadas",
+        "Se muestran los 15 equipos con más alertas. La lista completa está en el dashboard.",
+        "Ver las alertas en el dashboard",
+        "Recibe este correo porque el resumen semanal de alertas está activado para Capstone. Se envía los miércoles "
+        "a las 08:30 (hora de Santiago). Para modificar los destinatarios o desactivar este aviso, escriba a tds@coddi.ai",
     ):
-        assert text in html, text
-    assert content.meta == {
-        "report": "alert_summary", "variant": "weekly", "total_alerts": 62, "affected_units": 19,
-    }
+        assert expected in text, expected
+    assert 'href="mailto:tds@coddi.ai"' in content.html
+    assert content.meta == {"report": "alert_summary", "variant": "weekly", "total_alerts": 62, "affected_units": 19}
+
+
+def test_headline_singular():
+    text = plain(render([rec("A")]).html)
+    assert "1 alerta en 1 equipo" in text and "1 alertas" not in text and "1 equipos" not in text
+
+
+def test_header_counts_tiles_bars_and_table_agree():
+    recs = records_for({"A": 3}, system="Motor") + records_for({"B": 2}, system="Frenos") + [rec("A", system="Frenos")]
+    text = plain(render(recs).html)
+    assert "6 alertas en 2 equipos" in text and "6 Alertas de la semana" in text and "2 Equipos con alertas" in text
+    assert "Frenos Sistema con más alertas · 3" in text   # Motor 3, Frenos 3: alphabetical tie-break as alert_stats
+    assert re.search(r"Frenos 3 .*Motor 3", text) or re.search(r"Motor 3 .*Frenos 3", text)
+    assert "A 4 Frenos Motor" in text or "A 4 Motor Frenos" in text   # the unit row: count and its systems
+    assert "B 2 Frenos" in text
+
+
+def test_the_unit_table_note_only_when_units_are_left_out():
+    assert "Se muestran los" not in plain(render(records_for({"A": 2, "B": 1})).html)
+    text = plain(render(records_for({f"U_{i:02d}": 40 - i for i in range(20)})).html)
+    assert "Se muestran los 15 equipos con más alertas." in text
+    assert "U_14" in text and "U_15 " not in text.split("Alertas destacadas")[0]
+
+
+def test_featured_cards_show_unit_system_event_and_observed_time():
+    recs = [stats.AlertRecord(unit="CA-81", when=BASE, system="Motor", component="", source="Telemetría", is_multi=False,
+                              diagnosis="", event="Temperatura de escape")]
+    text = plain(render(recs).html)
+    assert "CA-81 Motor · Temperatura de escape Observada el " + BASE.strftime("%d-%m-%Y %H:%M") in text
+
+
+def test_missing_event_and_system_are_stated():
+    recs = [stats.AlertRecord(unit="A", when=BASE, system="", component="", source="", is_multi=False, diagnosis="")]
+    text = plain(render(recs).html)
+    assert "Sin sistema · Sin evento registrado" in text and "Sin sistema Sistema con más alertas · 1" in text
+
+
+def test_the_severity_chip_is_shown_for_emin_and_never_without_a_severity():
+    def record(severity):
+        return stats.AlertRecord(unit="BULL-1", when=BASE, system="Motor", component="", source="Telemetría",
+                                 is_multi=False, diagnosis="", severity=severity, event="Refrigerante")
+    emin = render([record("high"), record("medium")], client="emin").html
+    assert ">Alta<" in emin and ">Media<" in emin and "#d62839" in emin
+    capstone = render([record("")]).html
+    assert ">Alta<" not in capstone and ">Media<" not in capstone and "#d62839" not in capstone
+
+
+def test_the_footer_follows_the_setting_not_a_constant():
+    schedule = {"frequency": "weekly", "weekday": "friday", "time": "07:15"}
+    period = periods.Period(date(2026, 11, 2), date(2026, 11, 8))
+    text = plain(alert_summary.render_alert_summary("emin", schedule, period, date(2026, 11, 13), [rec("A")]).html)
+    assert "activado para EMIN. Se envía los viernes a las 07:15 (hora de Santiago)." in text
 
 
 def test_a_regular_email_carries_no_erratum_notice():
-    """The erratum option is off by default: the regular email has neither the notice nor the prefix."""
     regular = render(records_for(WORKED_EXAMPLE))
     explicit_off = alert_summary.render_alert_summary(
         "capstone", config.get_schedule("capstone"), periods.compute_period("weekly", date(2026, 11, 11)),
@@ -360,37 +422,24 @@ def test_the_erratum_email_adds_only_the_notice_and_the_subject_prefix():
     period = periods.compute_period("weekly", send)
     regular = alert_summary.render_alert_summary("capstone", schedule, period, send, records, "https://x/y")
     erratum = alert_summary.render_alert_summary("capstone", schedule, period, send, records, "https://x/y", erratum=True)
-
-    assert erratum.subject == "[FE DE ERRATA] [CODDI] Monitoreo de Alertas 11/11/2026"
     assert erratum.subject == periods.ERRATUM_SUBJECT_PREFIX + regular.subject
-    notice = (
-        "FE DE ERRATA:</strong> El correo enviado anteriormente con el resumen de alertas fue generado con "
-        "datos incompletos, debido a los cambios conversados en la reunión de ayer. Este correo contiene la "
-        "información corregida contemplando la flota completa y reemplaza al anterior. Considerar que estas "
-        "alertas también serán afectadas por la decisión de disminuir el tamaño de la flota."
-    )
-    assert notice in erratum.html
-    assert erratum.html.index("FE DE ERRATA:") < erratum.html.index("Resumen Semanal de Alertas")  # at the top
-    # Everything else is the regular email: take the notice row and the subject out and nothing differs.
+    assert "FE DE ERRATA:</strong> El correo enviado anteriormente" in erratum.html
     body = erratum.html
     start = body.index("\n\n  <!-- Fe de erratas")
     end = body.index("</tr>", start) + len("</tr>")
-    stripped = (body[:start] + body[end:]).replace(erratum.subject, regular.subject)
-    assert stripped == regular.html
+    assert (body[:start] + body[end:]).replace(erratum.subject, regular.subject) == regular.html
     assert erratum.meta == {**regular.meta, "erratum": True}
 
 
-def test_the_total_caption_follows_the_period_not_a_fixed_seven_days():
+def test_a_period_that_is_not_a_monday_to_sunday_week_says_so():
     schedule = config.get_schedule("capstone")
-    records = records_for(WORKED_EXAMPLE)
-    for first, last, caption in (
-        (date(2026, 11, 2), date(2026, 11, 8), "lunes a domingo"),
-        (date(2026, 11, 3), date(2026, 11, 9), "7 días"),
-        (date(2026, 11, 1), date(2026, 11, 30), "30 días"),
-        (date(2026, 11, 4), date(2026, 11, 4), "1 día"),
-    ):
-        content = alert_summary.render_alert_summary("capstone", schedule, periods.Period(first, last), date(2026, 12, 1), records)
-        assert caption in content.html and "últimos 7 días" not in content.html, caption
+    records = records_for({"A": 1})
+    week = plain(alert_summary.render_alert_summary("capstone", schedule, periods.Period(date(2026, 11, 2), date(2026, 11, 8)),
+                                                    date(2026, 12, 1), records).html)
+    assert "Semana del 02-11-2026 al 08-11-2026 (lunes a domingo)" in week
+    other = plain(alert_summary.render_alert_summary("capstone", schedule, periods.Period(date(2026, 11, 3), date(2026, 11, 9)),
+                                                     date(2026, 12, 1), records).html)
+    assert "Período del 03-11-2026 al 09-11-2026" in other and "lunes a domingo" not in other
 
 
 def test_a_custom_subject_is_the_subject_of_the_html_too():
@@ -400,71 +449,39 @@ def test_a_custom_subject_is_the_subject_of_the_html_too():
     assert content.subject == "Asunto a medida" and "<title>Asunto a medida</title>" in content.html
 
 
-def test_daily_email_variant():
-    # No client is daily any more (EMIN moved to weekly in ticket 05), but the builder still supports it.
-    schedule = {"frequency": "daily", "time": "12:00"}
-    send = date(2026, 11, 10)
-    content = alert_summary.render_alert_summary(
-        "emin", schedule, periods.compute_period("daily", send), send, records_for({"BULL-1": 2}),
-        "https://dash.example/alertas",
-    )
-    assert "Resumen Diario de Alertas" in content.html and "Resumen Semanal" not in content.html
-    assert "Flota Emin · Período 09/11/2026<" in content.html
-    assert "último día" in content.html
-    assert "todos los días a las 12:00 (hora de Chile) y cubre las alertas registradas el 09/11/2026." in content.html
-    assert "2 alertas en 1 unidad" in content.html and "Analice la unidad BULL-1." in content.html
-    assert content.meta["variant"] == "daily"
-
-
-def test_system_principal_tile_shows_the_alphabetical_winner_on_a_tie():
-    recs = records_for({"A": 2}, system="Motor") + records_for({"B": 2}, system="Frenos")
-    html = render(recs).html
-    assert re.search(r"Sistema Principal.*?>Frenos<.*?2 alertas · 50%", html, re.S)
-
-
-def test_empty_period_sends_the_zero_alerts_variant():
-    content = render([])
-    assert "0 alertas en 0 unidades" in content.html
-    assert "Sin alertas registradas en el período." in content.html
-    for absent in ("Alertas por Unidad", "Alertas por Sistema", "Alertas Destacadas", "Total de Alertas"):
-        assert absent not in content.html
-    assert "Ver Alertas en el Dashboard" in content.html and content.meta["total_alerts"] == 0
+def test_empty_week_is_the_empty_form():
+    content = render([], client="emin")
+    text = plain(content.html)
+    assert "Sin alertas esta semana" in text and "No hubo alertas en la semana del 02-11-2026 al 08-11-2026." in text
+    assert "Sin alertas en la semana del 02-11-2026 al 08-11-2026." in text   # the preview
+    for absent in ("Alertas por sistema", "Equipos con más alertas", "Alertas destacadas", "Alertas de la semana"):
+        assert absent not in text
+    assert "Ver las alertas en el dashboard" in text and content.meta["total_alerts"] == 0
 
 
 def test_button_only_when_the_dashboard_url_is_configured():
-    assert "Ver Alertas en el Dashboard" not in render(records_for({"A": 1}), url=None).html
+    assert "Ver las alertas en el dashboard" not in render(records_for({"A": 1}), url=None).html
     assert 'href="https://dash.example/alertas"' in render(records_for({"A": 1})).html
 
 
 def test_alert_text_is_escaped():
     evil = '<script>alert(1)</script> & "quotes"'
-    html = render([rec("A", diagnosis=evil, component="<b>x</b>", system="<i>S</i>")]).html
+    recs = [stats.AlertRecord(unit="<b>U</b>", when=BASE, system="<i>S</i>", component="", source="", is_multi=False,
+                              diagnosis="", event=evil)]
+    html = render(recs).html
     assert "<script>" not in html and "&lt;script&gt;" in html
-    assert "<b>x</b>" not in html and "<i>S</i>" not in html
+    assert "<b>U</b>" not in html and "<i>S</i>" not in html
 
 
 def test_email_is_email_safe_html():
     html = render(records_for(WORKED_EXAMPLE) + [rec("M", multi=True)]).html
     for forbidden in ("display:flex", "display: flex", "display:grid", "<svg", "<script", "<link", "@import",
-                      "<style", "@font-face", "javascript:", "Priorice", "mantenimiento", "border-left"):
+                      "<style", "@font-face", "javascript:", "<img"):
         assert forbidden not in html, forbidden
     assert "Arial,Helvetica,sans-serif" in html and 'width="640"' in html and "max-width:640px" in html
-    assert "#1d4ed8" in html and 'height="6"' in html  # solid blue top bar
+    assert "#0f172a" in html and "#1d4ed8" in html          # header band and button
+    assert "padding:15px 24px" in html and "line-height:20px" in html  # button 15 + 20 + 15 = 50 px high
     assert "http://" not in html and "src=" not in html  # no external assets
-
-
-def test_chips_carry_their_source_name_as_text():
-    html = render(records_for({"A": 2}, source="Telemetría") + [rec("B", multi=True), rec("C", source="Tribología")]).html
-    for label, bg, fg in (("Telemetría", "#dbeafe", "#1e40af"), ("Tribología", "#fef3c7", "#92400e"),
-                          ("Multitécnica", "#ede9fe", "#5b21b6")):
-        assert re.search(rf"background-color:{bg};color:{fg};\">{label}<", html), label
-
-
-def test_unit_bars_are_navy_and_otras_is_gray():
-    html = render(records_for({f"U_{i:02d}": 40 - i for i in range(20)})).html
-    unit_section = html.split(">Alertas por Unidad<")[1].split(">Alertas por Sistema<")[0]
-    assert "#2f5675" in unit_section and "#1d4ed8" not in unit_section  # not the KPI/button blue
-    assert "#94a3b8" in unit_section  # the `Otras` row
 
 
 def test_system_bar_colors_are_the_fixed_system_colors_of_the_dashboard():
@@ -473,16 +490,25 @@ def test_system_bar_colors_are_the_fixed_system_colors_of_the_dashboard():
     names = ["Motor", "Tren de fuerza", "Frenos", "Dirección", "Sistema Raro", "Otro Más"]
     recs = sum((records_for({f"U{i}": 6 - i}, system=name) for i, name in enumerate(names)), [])
     colors = alert_summary.system_colors(names)
-    # Known systems: the one colour the page draws them in (the table matches case and accents).
     assert colors["Motor"] == SISTEMA_COLORS["Motor"] == "#257de0"
     assert colors["Tren de fuerza"] == SISTEMA_COLORS["Tren de Fuerza"] == "#00b894"
     assert colors["Frenos"] == SISTEMA_COLORS["Frenos"] == "#f47230"
     assert colors["Dirección"] == SISTEMA_COLORS["Direccion"] == "#6a4ce2"
-    # A system the table does not list is light grey, always the same one (no cycling palette).
     assert colors["Sistema Raro"] == colors["Otro Más"] == UNMAPPED_SYSTEM_COLOR
     html = render(recs).html
     for color in colors.values():
         assert color in html
+    for name in names:  # colour is never the only carrier
+        assert name in plain(html)
+
+
+def test_an_unmapped_system_is_grey_and_logged(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        html = render([rec("A", system="Sistema Raro")]).html
+    assert "#d0d5db" in html and "Sistema Raro" in plain(html)
+    assert any("no fixed colour" in r.getMessage() for r in caplog.records)
 
 
 def test_system_colors_come_from_the_stored_system_not_the_label():
@@ -491,26 +517,14 @@ def test_system_colors_come_from_the_stored_system_not_the_label():
     colors = alert_summary.system_colors(names, {"Powertrain": "Tren de Fuerza"})
     assert colors["Sistema de Motor"] == "#257de0"
     assert colors["Sistema de Frenado"] == "#f47230"
-    assert colors["Powertrain"] == "#00b894"  # looked up by what the alert stores, not by the label
-    assert colors[stats.MISSING] == "#d0d5db"  # an alert without a system: the light grey of "not in the table"
+    assert colors["Powertrain"] == "#00b894"
+    assert colors[stats.MISSING] == "#d0d5db"
 
 
 def test_the_mail_carries_the_stored_system_of_each_alert(page_alerts):
     records = alert_summary.load_period_records("capstone", date(2026, 7, 1), date(2026, 7, 15))
     assert records
     assert {(record.system_key, record.system) for record in records} == {("motor", "Motor"), ("frenos", "Frenos")}
-
-
-def test_at_most_fifteen_unit_rows_plus_otras_in_the_html():
-    html = render(records_for({f"U_{i}": 40 - i for i in range(30)})).html
-    assert "Otras (15)" in html
-    unit_section = html.split(">Alertas por Unidad<")[1].split(">Alertas por Sistema<")[0]
-    assert unit_section.count('width="26%"') == 16  # one label cell per row: 15 groups + Otras
-
-
-def test_missing_system_or_component_shows_a_dash():
-    html = render([rec("A", system="", component="")]).html
-    assert html.count("—") >= 2
 
 
 # --------------------------------------------------------------------------- data + page parity
@@ -618,9 +632,9 @@ def test_builder_end_to_end_matches_the_service_contract(page_alerts, monkeypatc
     monkeypatch.setattr(config, "DASHBOARD_URL", "https://dash.example/app/")
     request = report.ReportRequest("capstone", "weekly", date(2026, 7, 9), date(2026, 7, 15), date(2026, 7, 16))
     content = alert_summary.build_alert_summary(request)
-    assert content.subject == "[CODDI] Monitoreo de Alertas 16/07/2026"
+    assert content.subject == "Capstone · Resumen semanal de alertas · 09-07-2026 al 15-07-2026"
     assert content.meta["total_alerts"] == 6 and content.meta["affected_units"] == 4
-    assert "6 alertas en 4 unidades" in content.html and "https://dash.example/app/monitoring/alerts" in content.html
+    assert "6 alertas en 4 equipos" in content.html and "https://dash.example/app/monitoring/alerts" in content.html
     # same inputs, same email: what the preview shows is what the send delivers
     assert alert_summary.build_alert_summary(request).html == content.html
 
@@ -628,7 +642,7 @@ def test_builder_end_to_end_matches_the_service_contract(page_alerts, monkeypatc
 def test_builder_for_an_unconfigured_client_is_refused():
     from src.mailing.errors import MailingError
 
-    request = report.ReportRequest("cda", "weekly", date(2026, 7, 9), date(2026, 7, 15), date(2026, 7, 16))
+    request = report.ReportRequest("enex", "weekly", date(2026, 7, 9), date(2026, 7, 15), date(2026, 7, 16))
     with pytest.raises(MailingError):
         alert_summary.build_alert_summary(request)
 
@@ -638,7 +652,7 @@ def test_builder_with_no_alert_file_yields_the_empty_email(monkeypatch):
 
     monkeypatch.setattr(loaders, "load_alerts_for_scope", lambda client, **kwargs: pd.DataFrame())
     request = report.ReportRequest("emin", "daily", date(2026, 7, 9), date(2026, 7, 9), date(2026, 7, 10))
-    assert "Sin alertas registradas en el período." in alert_summary.build_alert_summary(request).html
+    assert "No hubo alertas en el período del 09-07-2026" in alert_summary.build_alert_summary(request).html
 
 
 def test_button_points_at_the_alertas_page_under_the_dashboard_url(monkeypatch):

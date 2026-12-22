@@ -189,7 +189,9 @@ def due_scheduled_date(
     jitter and a quick restart; a longer outage is a missed run, not a catch-up).
     """
     if grace_minutes is None:
-        grace_minutes = config.get_scheduler_grace_minutes()
+        from . import config_store
+
+        grace_minutes = config_store.grace_minutes()
     local_now = now.astimezone(chile_tz())
     day = local_now.date()
     if not is_due_day(schedule, day):

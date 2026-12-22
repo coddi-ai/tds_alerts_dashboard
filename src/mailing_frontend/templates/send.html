@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Vista previa y envío manual</h2>
+<form method="get"><select name="client" onchange="this.form.submit()">
+{% for c in clients %}<option value="{{ c }}" {% if c == client %}selected{% endif %}>{{ c }}</option>{% endfor %}
+</select></form>
+{% if environment != "production" %}<p class="muted">Fuera de producción solo se permiten contactos Coddi.</p>{% endif %}
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="client" value="{{ client }}">
+{% for c in contacts %}
+ <div><label><input type="checkbox" name="emails" value="{{ c.email }}" {% if c.selected_by_default and not c.disabled %}checked{% endif %} {% if c.disabled %}disabled{% endif %}> {{ c.name }} &lt;{{ c.email }}&gt; <span class="muted">{{ c.group_label }}</span></label></div>
+{% endfor %}
+<button type="submit">Enviar ahora</button></form>
+{% if preview %}
+<h3>{{ preview.subject }}</h3>
+<iframe srcdoc="{{ preview.html }}" style="width:100%;height:900px;border:1px solid #d9e2ec;background:#fff"></iframe>
+{% endif %}
+{% endblock %}

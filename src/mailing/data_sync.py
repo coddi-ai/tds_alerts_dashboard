@@ -12,6 +12,8 @@ Rules:
 - Honors the app's own `SYNC_DATA=false` switch and `config.SYNC_DATA_BEFORE_SCHEDULED_SEND`.
 - Only scheduled sends sync. A manual send answers an admin who is waiting, and the admin sees the
   preview; it uses the data the dashboard is showing.
+- ``MAILING_PRESEND_PULL=targeted`` (mailing Spec 2, change 4) replaces the full mirror by the targeted pull
+  (``targeted_pull``): this function then does nothing. ``mirror`` (default) is today's behaviour and the rollback.
 """
 
 from __future__ import annotations
@@ -54,6 +56,13 @@ def sync_before_send(
     if not sync_enabled():
         logger.info("mailing: data sync before send is disabled")
         return False
+    from . import targeted_pull
+
+    if targeted_pull.targeted():
+        # Spec 2, change 4: no full mirror from a mail path. The gate pulls the client's partitions when they do not
+        # match the run record, and the fleet mails pull their week package; nothing local is deleted.
+        logger.info("mailing: targeted pre-send pull in force: the full S3 mirror is not run (date=%s)", scheduled_date)
+        return True
     with _LOCK:
         marker = scheduled_date if key is None else key
         if marker in _DONE:

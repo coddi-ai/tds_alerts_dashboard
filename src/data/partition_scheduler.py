@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo
 
-from src.mailing import config as env_config
+from src.utils import environment as env_config
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -229,32 +229,198 @@ def latest_slot_before(send_time: day_time, settings: Optional[Settings] = None)
     return max(earlier) if earlier else None
 
 
-def partition_run_problem(client: str, send_date: date, send_time: day_time) -> Optional[str]:
-    """Why the e-mail of ``client`` due on ``send_date`` at ``send_time`` must NOT be built from the partitions, or None.
+GATE_MARKER, GATE_RECORD = "marker", "record"
 
-    The newest partitioner run scheduled at or before ``send_time`` that day decides. It must exist (otherwise
-    "did not run"), be ``ok`` (otherwise "failed" / "not finished") and have found the client complete, locally
-    and in S3 (otherwise the e-mail would be built on alerts the partitions may not hold).
-    """
+
+def gate_source() -> str:
+    """Where the gate reads the run status: ``marker`` (default: ``logs/partitions``) or ``record`` (the run record in
+    the state store, Spec 2 change 3). ``MAILING_GATE_SOURCE``; ``marker`` is the rollback."""
+    value = (env_config.get_env("MAILING_GATE_SOURCE", GATE_MARKER) or GATE_MARKER).lower()
+    return GATE_RECORD if value == GATE_RECORD else GATE_MARKER
+
+
+@dataclass
+class GateDecision:
+    """One gate decision, logged as plan §8.5 and stored in the slot's record."""
+
+    service: str
+    client: str
+    check_at: str
+    result: str = "gated"                 # pass | gated
+    reason: Optional[str] = None
+    slot_used: Optional[str] = None
+    run_id: Optional[str] = None
+    run_status: Optional[str] = None
+    client_status: Optional[str] = None
+    s3: Optional[str] = None
+    fingerprint: str = "n/a"              # match | mismatch | n/a
+    source: str = GATE_MARKER
+
+    def as_dict(self) -> dict:
+        return {key: value for key, value in self.__dict__.items()}
+
+    def log_line(self) -> str:
+        return (f"mail gate | service={self.service} client={self.client} check_at={self.check_at} "
+                f"slot_used={self.slot_used or '-'} run_id={self.run_id or '-'} run_status={self.run_status or '-'} "
+                f"client_status={self.client_status or '-'} s3={self.s3 or '-'} fingerprint={self.fingerprint} "
+                f"source={self.source} | result={self.result}" + (f" reason={self.reason}" if self.reason else ""))
+
+
+_LAST_DECISIONS: dict = {}
+_LAST_LOCK = threading.Lock()
+
+
+def last_decision(service: str, client: str, send_date: date) -> Optional[GateDecision]:
+    """The newest decision taken for ``(service, client, date)`` in this process (to store it in the slot's record)."""
+    with _LAST_LOCK:
+        return _LAST_DECISIONS.get((service, client, send_date))
+
+
+def _decide_from_run(decision: GateDecision, client: str, label: str, status: Optional[str], clients: dict,
+                     exit_code, finished: bool, crashed: bool) -> GateDecision:
+    """The per-client rule (Spec 1, change 2), shared by the marker and the run record."""
+    if not finished:
+        decision.reason = f"the {label} has not finished (status {status!r}): still running or interrupted (client {client})"
+        return decision
+    if not clients:
+        if crashed:
+            decision.reason = f"the {label} failed (exit status {exit_code}) with no per-client result (client {client})"
+        else:
+            decision.reason = f"the {label} has no result recorded for any client (client {client})"
+        return decision
+    info = clients.get(client)
+    decision.client_status = (info or {}).get("status", "no result recorded")
+    decision.s3 = (info or {}).get("s3", "unknown")
+    if not client_complete(info):
+        decision.reason = (f"{client} was not complete in the {label} (alerts: {decision.client_status}, S3: {decision.s3}): "
+                           "the partitions may be missing alerts")
+        return decision
+    failed = crashed or (exit_code not in (None, 0))
+    if failed or status == STATUS_FAILED:
+        others = sorted(name for name, other in clients.items() if name != client and not client_complete(other))
+        if not others:
+            decision.reason = (f"the {label} failed (exit status {exit_code}) although every client is complete in it: "
+                               f"the cause is not a client's partitions, so no e-mail goes (client {client})")
+            return decision
+        logger.info("partitioner gate: the %s failed (exit status %s) because %s not complete; %s is complete in it, "
+                    "its e-mail may go", label, exit_code, ", ".join(others), client)
+    decision.result = "pass"
+    return decision
+
+
+def _gate_from_marker(decision: GateDecision, client: str, send_date: date, send_time: day_time) -> GateDecision:
     slot = latest_slot_before(send_time)
     if slot is None:
-        return f"no partitioner run is scheduled at or before {send_time.strftime('%H:%M')}"
+        decision.reason = f"no partitioner run is scheduled at or before {send_time.strftime('%H:%M')} (client {client})"
+        return decision
     job = slot_job(slot)
+    decision.slot_used = slot.strftime("%H:%M")
     label = f"partitioner run of {send_date.isoformat()} {slot.strftime('%H:%M')}"
     data = read(job, send_date)
     if not data:
-        return f"the {label} was not found: it did not run"
+        decision.reason = f"the {label} was not found: it did not run (client {client})"
+        return decision
     status = data.get("status")
-    if status == STATUS_FAILED:
-        return f"the {label} failed (exit status {data.get('exit_code')})"
-    if status != STATUS_OK:
-        return f"the {label} has not finished (status {status!r}): still running or interrupted"
-    info = (data.get("clients") or {}).get(client)
-    if not client_complete(info):
-        found = (info or {}).get("status", "no result recorded")
-        return (f"{client} was not complete in the {label} (alerts: {found}, S3: {(info or {}).get('s3', 'unknown')}): "
-                "the partitions may be missing alerts")
-    return None
+    decision.run_status = status
+    decision.run_id = f"{send_date.isoformat()}_{job}"
+    finished = status in (STATUS_OK, STATUS_FAILED)
+    clients = data.get("clients") or {}
+    exit_code = data.get("exit_code")
+    crashed = status == STATUS_FAILED and not clients
+    if status == STATUS_FAILED and exit_code is None and clients:
+        exit_code = 1
+    return _decide_from_run(decision, client, label, status, clients, exit_code if status == STATUS_FAILED else 0,
+                            finished, crashed)
+
+
+def _gate_from_record(decision: GateDecision, client: str, send_date: date, send_time: day_time,
+                      check_moment: datetime, verify_fingerprint: bool) -> GateDecision:
+    from src.data import partition_run_record as run_record
+
+    try:
+        records = run_record.records_of_day(send_date)
+    except Exception as exc:  # noqa: BLE001 - an unreadable store gates (fail closed)
+        decision.reason = f"the partitioner run records could not be read ({type(exc).__name__}) (client {client})"
+        return decision
+    slots_in_force = None
+    for item in records:
+        if item.get("scheduled_slots"):
+            slots_in_force = item["scheduled_slots"]
+    try:
+        slots = sorted({parse_time(value) for value in slots_in_force}) if slots_in_force else list(load_settings().times)
+    except ValueError:
+        slots = list(load_settings().times)
+    earlier = [at for at in slots if at <= send_time]
+    if not earlier:
+        decision.reason = f"no partitioner run is scheduled at or before {send_time.strftime('%H:%M')} (client {client})"
+        return decision
+    slot = max(earlier)
+    job = slot_job(slot)
+    decision.slot_used = slot.strftime("%H:%M")
+    label = f"partitioner run of {send_date.isoformat()} {slot.strftime('%H:%M')}"
+    record = next((item for item in records if item.get("slot") == job), None)
+    if record is None:
+        decision.reason = f"the {label} was not found: it did not run (client {client})"
+        return decision
+    decision.run_id = record.get("run_id")
+    decision.run_status = record.get("status")
+    status = record.get("status")
+    finished = status in (run_record.STATUS_FINISHED, run_record.STATUS_CRASHED)
+    if finished and record.get("finished_at"):
+        try:
+            if datetime.fromisoformat(record["finished_at"]) > check_moment.astimezone(timezone.utc):
+                finished = False  # it finished after the check instant: at the check it had not
+        except ValueError:
+            pass
+    crashed = status == run_record.STATUS_CRASHED
+    decision = _decide_from_run(decision, client, label, status, record.get("clients") or {}, record.get("exit_code"),
+                                finished, crashed)
+    if decision.result != "pass" or not verify_fingerprint:
+        return decision
+    expected = ((record.get("clients") or {}).get(client) or {}).get("index_fingerprint")
+    if not expected:
+        return decision
+    from src.data import partition_pull
+
+    matches = partition_pull.ensure_partitions_match(client, record, expected)
+    decision.fingerprint = "match" if matches else "mismatch"
+    if not matches:
+        decision.result = "gated"
+        decision.reason = f"local partitions do not match run {decision.run_id} (client {client})"
+    return decision
+
+
+def gate_decision(client: str, send_date: date, send_time: day_time, service: str = "mail",
+                  verify_fingerprint: bool = True) -> GateDecision:
+    """Decide whether the mail of ``client`` checked at ``send_time`` on ``send_date`` may read the partitions.
+
+    The newest partitioner run scheduled at or before the check that day decides, judged PER CLIENT (Spec 1,
+    change 2): running/unfinished or no per-client result blocks every client; otherwise the client's own record
+    decides, and a ``failed`` run lets a complete client through only when other clients explain the failure. With
+    ``MAILING_GATE_SOURCE=record`` the slot comes from the run records of that day (``scheduled_slots``), the run must
+    have finished before the check, and the local partitions must match the run's ``index_fingerprint`` (after a
+    targeted pull from S3 when they do not). Every decision is logged (plan §8.5) and kept for the slot's record."""
+    zone = ZoneInfo(load_settings().timezone)
+    check_moment = datetime.combine(send_date, send_time, tzinfo=zone)
+    decision = GateDecision(service=service, client=client, check_at=check_moment.isoformat(), source=gate_source())
+    if decision.source == GATE_RECORD:
+        decision = _gate_from_record(decision, client, send_date, send_time, check_moment, verify_fingerprint)
+    else:
+        decision = _gate_from_marker(decision, client, send_date, send_time)
+    (logger.info if decision.result == "pass" else logger.error)("%s", decision.log_line())
+    with _LAST_LOCK:
+        _LAST_DECISIONS[(service, client, send_date)] = decision
+        if len(_LAST_DECISIONS) > 500:
+            for key in list(_LAST_DECISIONS)[:250]:
+                _LAST_DECISIONS.pop(key, None)
+    return decision
+
+
+def partition_run_problem(client: str, send_date: date, send_time: day_time, service: str = "mail") -> Optional[str]:
+    """Why the e-mail of ``client`` due on ``send_date`` at ``send_time`` must NOT be built from the partitions, or None.
+    See :func:`gate_decision`. The reason always names the run (date and slot) and the client."""
+    decision = gate_decision(client, send_date, send_time, service)
+    return None if decision.result == "pass" else decision.reason
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +457,8 @@ def _run_subprocess(command: Sequence[str], timeout_seconds: float) -> int:
     """Run the script, stream its log lines into the app log, return its exit status."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     label = "fleet status" if str(FLEET_SCRIPT_PATH) in command else "partitioner"
+    if any(Path(str(part)).name == "build_alert_followup.py" for part in command):
+        label = "alert follow-up"
     process = subprocess.Popen(
         list(command), cwd=str(REPOSITORY_ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
@@ -323,7 +491,8 @@ def _read_result(job: str, day: date) -> Optional[dict]:
             path.unlink(missing_ok=True)
         except OSError:
             pass
-    keep = ("status", "s3", "source_rows", "partition_rows", "index_rows", "missing", "extra", "different", "repaired")
+    keep = ("status", "s3", "source_rows", "partition_rows", "index_rows", "missing", "extra", "different", "repaired",
+            "source", "index_fingerprint", "weeks_written")
     return {name: {key: info[key] for key in keep if key in info} for name, info in raw.items() if isinstance(info, dict)}
 
 
@@ -341,6 +510,9 @@ def run_job(job: str, day: Optional[date] = None, runner: Optional[Runner] = Non
         return "skipped"
 
     command = build_command(job, settings, day)
+    from src.data import partition_run_record  # the run record in the state store (Spec 2, change 3; off by default)
+
+    record = partition_run_record.start(day, job, settings.times) if is_partition_job(job) else None
     with _RUN_LOCK:
         logger.info("partitioner: %s run started (date=%s clients=all)", job, day)
         started = datetime.now(timezone.utc)
@@ -349,9 +521,12 @@ def run_job(job: str, day: Optional[date] = None, runner: Optional[Runner] = Non
         except Exception as exc:  # noqa: BLE001 - a scheduler thread must survive anything
             logger.exception("partitioner: %s run crashed (date=%s)", job, day)
             finish(job, day, STATUS_FAILED, detail=type(exc).__name__)
+            partition_run_record.finish(record, partition_run_record.STATUS_CRASHED, None, None)
             return "failed"
     seconds = (datetime.now(timezone.utc) - started).total_seconds()
     clients = None if job in FLEET_JOBS else _read_result(job, day)
+    partition_run_record.finish(record, partition_run_record.STATUS_FINISHED if clients else partition_run_record.STATUS_CRASHED,
+                                code, clients)
     not_complete = sorted(name for name, info in (clients or {}).items() if not client_complete(info))
     if code == 0 and not not_complete:
         finish(job, day, STATUS_OK, exit_code=0, clients=clients)
@@ -408,8 +583,14 @@ class PartitionScheduler:
         poll_seconds: float = POLL_SECONDS,
         runner: Optional[Callable[[str, date], str]] = None,
         clock: Optional[Callable[[], datetime]] = None,
+        followup: bool = False,
+        followup_runner: Optional[Callable[[str, date], str]] = None,
     ):
+        """``followup`` also schedules the hourly alert follow-up refresh (``alert_followup_job``: 08:15 - 17:15 on working
+        days): opt-in, so a scheduler built for the partition jobs alone (tests, tools) behaves exactly as before."""
         self.poll_seconds = poll_seconds
+        self._followup = followup
+        self._followup_runner = followup_runner
         self._runner = runner or (lambda job, day: run_job(job, day))
         self._clock = clock or now_local
         self._stop = threading.Event()
@@ -421,7 +602,10 @@ class PartitionScheduler:
         """Start every job due at ``now`` in its own thread. Returns the ``(job, date)`` started."""
         now = now or self._clock()
         started = []
-        for job, day in due_job_dates(now):
+        due = list(due_job_dates(now))
+        if self._followup:
+            due += self._followup_due(now)
+        for job, day in due:
             if (job, day) in self._handled:
                 continue
             self._handled.add((job, day))
@@ -433,8 +617,23 @@ class PartitionScheduler:
         self._handled = {(j, d) for (j, d) in self._handled if (now.date() - d).days <= 2}
         return started
 
+    @staticmethod
+    def _followup_due(now: datetime) -> list:
+        try:
+            from src.data import alert_followup_job as followup_job
+
+            return followup_job.due_jobs(now) if followup_job.enabled() else []
+        except Exception:  # noqa: BLE001 - a follow-up problem must never stop the partition jobs
+            logger.exception("partitioner: the alert follow-up schedule could not be evaluated")
+            return []
+
     def _run_one(self, job: str, day: date) -> None:
         try:
+            from src.data import alert_followup_job as followup_job
+
+            if followup_job.is_followup_job(job):
+                (self._followup_runner or followup_job.run_job)(job, day)
+                return
             self._runner(job, day)
         except Exception:  # noqa: BLE001
             logger.exception("partitioner: scheduled run crashed (job=%s date=%s)", job, day)
@@ -481,7 +680,7 @@ def start_partition_scheduler() -> Optional[PartitionScheduler]:
         if reason is not None:
             logger.info("partitioner scheduler not started: %s", reason)
             return None
-        _SCHEDULER = PartitionScheduler().start()
+        _SCHEDULER = PartitionScheduler(followup=True).start()
         return _SCHEDULER
 
 

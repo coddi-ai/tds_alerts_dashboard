@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% macro weekday_select(name, value) %}<select name="{{ name }}">{% for d in weekdays %}<option value="{{ d }}" {% if d == value %}selected{% endif %}>{{ d }}</option>{% endfor %}</select>{% endmacro %}
+{% block content %}
+<h2>Configuración</h2>
+<p class="muted">Versión {{ doc.version }}. Aplica a los envíos que aún no comienzan.</p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="version" value="{{ doc.version }}">
+<fieldset><legend>Resumen semanal</legend>
+{% for client, e in doc.services.weekly_summary.clients.items() %}
+ <div><strong>{{ client }}</strong>
+  <label><input type="checkbox" name="weekly.{{ client }}.enabled" {% if e.enabled %}checked{% endif %}> activo</label>
+  {{ weekday_select("weekly." ~ client ~ ".weekday", e.weekday) }}
+  <input name="weekly.{{ client }}.time" value="{{ e.time }}" size="5">
+  <label><input type="checkbox" name="weekly.{{ client }}.require_alerts" {% if e.require_alerts %}checked{% endif %}> exigir alertas</label></div>
+{% endfor %}
+</fieldset>
+<fieldset><legend>Correo por alerta</legend>
+{% for client, e in doc.services.per_alert.clients.items() %}
+ <div><strong>{{ client }}</strong><input type="hidden" name="per_alert.{{ client }}.present" value="1">
+  <label><input type="checkbox" name="per_alert.{{ client }}.enabled" {% if e.enabled %}checked{% endif %}> activo</label></div>
+{% endfor %}
+</fieldset>
+<fieldset><legend>Flota</legend>
+{% for client, e in doc.services.fleet.clients.items() %}
+ <div><strong>{{ client }}</strong><input type="hidden" name="fleet.{{ client }}.present" value="1">
+  <label><input type="checkbox" name="fleet.{{ client }}.enabled" {% if e.enabled %}checked{% endif %}> activo</label>
+  {% for kind, label in kinds.items() %}
+   <div>{{ label }}: {{ weekday_select("fleet." ~ client ~ "." ~ kind ~ ".weekday", e[kind].weekday) }}
+    <input name="fleet.{{ client }}.{{ kind }}.time" value="{{ e[kind].time }}" size="5"></div>
+  {% endfor %}</div>
+{% endfor %}
+</fieldset>
+<fieldset><legend>Técnico</legend>
+ <label>Tolerancia (minutos) <input name="technical.grace_minutes" value="{{ doc.technical.grace_minutes }}" size="3"></label>
+ <label>Reintentos (segundos, separados por coma) <input name="technical.retry_delays" value="{{ doc.technical.retry_delays|join(', ') }}"></label>
+</fieldset>
+<button type="submit">Guardar</button>
+</form>
+<h3>Valores fijos</h3>
+<table>{% for label, value in fixed %}<tr><td>{{ label }}</td><td>{{ value }}</td></tr>{% endfor %}</table>
+{% endblock %}

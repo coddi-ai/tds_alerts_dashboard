@@ -39,8 +39,8 @@ from typing import Callable, List, Optional, Tuple
 from src.data import emin_historical
 from src.utils.logger import get_logger
 
-from . import config, data_sync, delivery, fleet_history as fh, fleet_history_store as store, periods, recipients
-from . import fleet_mail
+from . import config, config_store, data_sync, delivery, fleet_history as fh, fleet_history_store as store, periods, recipients
+from . import fleet_mail, targeted_pull
 from .report import ReportContent
 
 logger = get_logger(__name__)
@@ -52,6 +52,7 @@ SCHEDULE_KEY = {KIND_CRITICAL: "critical", KIND_EVOLUTION: "evolution", KIND_PRO
 MAIL_LABEL = {KIND_CRITICAL: "Problemas críticos", KIND_EVOLUTION: "Evolución", KIND_PROBE: "Disponibilidad"}
 
 STATUS_OK, STATUS_FAILED, STATUS_GATED, STATUS_SKIPPED = store.STATUS_OK, store.STATUS_FAILED, store.STATUS_GATED, "skipped"
+STATUS_UNKNOWN = store.STATUS_UNKNOWN
 
 
 class FleetMailStopped(Exception):
@@ -95,28 +96,32 @@ class CheckResult:
 # When
 # ---------------------------------------------------------------------------
 
-def slot_moment(kind: str, send_date: date) -> datetime:
+def _schedule(kind: str, client: str = "emin") -> dict:
+    """``{weekday, time}`` of the slot: from the config store when ``MAILING_CONFIG_SOURCE=store``, else the constant."""
+    return config_store.fleet_schedule(client, SCHEDULE_KEY[kind]) or dict(config.FLEET_HISTORY_SCHEDULES[SCHEDULE_KEY[kind]])
+
+
+def slot_moment(kind: str, send_date: date, client: str = "emin") -> datetime:
     """The wall-clock instant (Santiago) at which ``kind`` leaves on ``send_date``."""
-    return datetime.combine(send_date, periods.parse_time(config.FLEET_HISTORY_SCHEDULES[SCHEDULE_KEY[kind]]["time"]),
-                            tzinfo=periods.chile_tz())
+    return datetime.combine(send_date, periods.parse_time(_schedule(kind, client)["time"]), tzinfo=periods.chile_tz())
 
 
-def is_send_day(kind: str, day: date) -> bool:
-    return day.weekday() == config.WEEKDAYS.index(config.FLEET_HISTORY_SCHEDULES[SCHEDULE_KEY[kind]]["weekday"])
+def is_send_day(kind: str, day: date, client: str = "emin") -> bool:
+    return day.weekday() == config.WEEKDAYS.index(_schedule(kind, client)["weekday"])
 
 
 def due_checks(now: datetime, grace_minutes: Optional[int] = None) -> List[Tuple[str, str, date]]:
     """``(client, kind, send_date)`` due at ``now``: from the send time until ``grace_minutes`` later (scheduler jitter
     and a quick restart; a longer outage is a missed mail, never a late one)."""
-    grace = timedelta(minutes=config.get_scheduler_grace_minutes() if grace_minutes is None else grace_minutes)
+    grace = timedelta(minutes=config_store.grace_minutes() if grace_minutes is None else grace_minutes)
     local = now.astimezone(periods.chile_tz())
     day = local.date()
     due = []
-    for client in sorted(config.FLEET_HISTORY_CLIENTS):
+    for client in config_store.fleet_clients():
         for kind in SLOTS:
-            if not is_send_day(kind, day):
+            if not is_send_day(kind, day, client):
                 continue
-            start = slot_moment(kind, day)
+            start = slot_moment(kind, day, client)
             if start <= local < start + grace:
                 due.append((client, kind, day))
     return due
@@ -309,10 +314,12 @@ def run_check(
     prepared: Optional[Prepared] = None
     try:
         data_sync.sync_before_send(send_date, key=(send_date, kind))  # fresh files; a failure only logs
+        if targeted_pull.targeted():  # Spec 2, change 4: only the week package the mail reads, nothing deleted
+            targeted_pull.pull_fleet_week(week_of((send_date - timedelta(days=1)).isoformat()), key)
         prepared = prepare(key, kind, send_date, data_root=data_root)
         result.reference_day = prepared.reference.day
         result.baseline_day = prepared.baseline.day if prepared.baseline else None
-        emails = recipients.scheduled_emails(key)
+        emails = recipients.scheduled_emails(key, service=recipients.fleet_list(kind))
         try:
             outcome = (send or delivery.send_email)(prepared.content.subject, prepared.content.html, emails)
         except Exception as exc:  # noqa: BLE001 - the transport must never take the check down
@@ -320,6 +327,9 @@ def run_check(
             outcome = delivery.DeliveryResult(False, type(exc).__name__)
         if outcome.ok:
             result.status = STATUS_OK
+        elif getattr(outcome, "unknown", False):
+            # The transport did not answer in time: the mail may have gone out. Recorded, never re-sent.
+            result.status, result.detail = STATUS_UNKNOWN, outcome.reason
         else:
             result.status, result.detail = STATUS_FAILED, outcome.reason
     except FleetMailStopped as exc:

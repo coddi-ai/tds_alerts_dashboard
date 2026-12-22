@@ -349,7 +349,9 @@ def test_email_for_a_period_without_partitions_is_the_empty_email(data_root, his
     from src.mailing.report import ReportRequest
 
     request = ReportRequest(CLIENT, "weekly", date(2019, 1, 7), date(2019, 1, 13), date(2019, 1, 16))
-    assert "Sin alertas registradas en el período." in alert_summary.build_alert_summary(request).html
+    html = alert_summary.build_alert_summary(request).html
+    assert "Sin alertas esta semana" in html
+    assert "No hubo alertas en la semana del 07-01-2019 al 13-01-2019." in html
 
 
 def test_a_client_without_any_partition_is_data_unavailable_not_an_empty_email(data_root):

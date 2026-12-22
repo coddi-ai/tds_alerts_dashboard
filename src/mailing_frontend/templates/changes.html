@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Cambios</h2>
+<table>
+<tr><th>Fecha</th><th>Administrador</th><th>Versión</th><th>Cambios</th></tr>
+{% for e in entries %}
+<tr><td>{{ e.at }}</td><td>{{ e.actor }}</td><td>{{ e.version }}</td>
+<td>{% for d in e.changes %}<div><code>{{ d.path }}</code>: {{ d.old }} → {{ d.new }}</div>{% endfor %}</td></tr>
+{% else %}<tr><td colspan="4">Sin cambios registrados.</td></tr>{% endfor %}
+</table>
+{% endblock %}

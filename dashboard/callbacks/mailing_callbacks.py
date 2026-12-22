@@ -414,6 +414,9 @@ def send_now(trigger, client, user_data, client_value, tech_value, mgmt_value, r
         logger.exception("mailing page: unexpected send error (ref=%s)", ref)
         return _feedback_data("error", t("mailing.send.failure"), detail=t("mailing.send.reference", ref=ref))
 
+    if result.get("status") == "unknown":
+        # The mail service did not answer: the mail may have gone out. Never presented as a failure to retry.
+        return _feedback_data("warning", t("mailing.send.unknown"), detail=t("mailing.send.unknown_detail"))
     total = result["total"]
     ok = result["sent"]
     failed = [r["email"] for r in result["recipients"] if r["status"] != "sent"]

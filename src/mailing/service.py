@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 from src.utils.logger import get_logger
 
-from . import config, data_sync, delivery, periods, recipients, report, state
+from . import config, config_store, data_sync, delivery, periods, recipients, report, state
 from .errors import (
     MailingBusyError,
     MailingError,
@@ -39,6 +39,11 @@ logger = get_logger(__name__)
 
 NOT_CONFIGURED_MESSAGE = "Este cliente no tiene envío de resúmenes configurado."
 GENERIC_BUILD_ERROR = "No se pudo generar el resumen."
+
+UNKNOWN_OUTCOME_MESSAGE = (
+    "Resultado desconocido: el servicio de correo no confirmó el envío. Revise la bandeja de los destinatarios "
+    "antes de volver a enviar."
+)
 
 TRIGGER_SCHEDULED = "scheduled"
 TRIGGER_MANUAL = "manual"
@@ -53,14 +58,14 @@ def require_admin(user_data: Optional[dict]) -> str:
     """Return the verified admin username or raise MailingPermissionError.
 
     Never trusts the `role` inside `user_data`: the username is resolved from the Flask
-    session (or the signed identity proof) and the role comes from `config.users.USERS`.
+    session (or the signed identity proof) and the role from the user registry, by the frontend's own access check
+    (`access.verified_admin`; mailing Spec 3, change 1.3).
     """
-    from config.users import is_admin
-    from dashboard.auth import resolve_authenticated_username
+    from . import access
 
-    username = resolve_authenticated_username(user_data)
-    if not username or not is_admin(username):
-        logger.warning("mailing: denied non-admin call (user=%s)", username or "anonymous")
+    username = access.verified_admin(user_data)
+    if not username:
+        logger.warning("mailing: denied non-admin call (user=%s)", (user_data or {}).get("username") if isinstance(user_data, dict) else "anonymous")
         raise MailingPermissionError()
     return username
 
@@ -196,11 +201,35 @@ def _manual_lock(client: str) -> threading.Lock:
         return _manual_locks.setdefault(client, threading.Lock())
 
 
+def _record_followup(client: str, trigger: str, content: Optional[report.ReportContent]) -> None:
+    """Log what an e-mail that just went out carried, for "Seguimiento de alertas" (spec §3.3).
+
+    Called only after a successful send. Whatever goes wrong here is logged and swallowed: it must never fail,
+    retry or delay the e-mail."""
+    try:
+        meta = content.meta if content else None
+        items = (meta or {}).get("followup_items")
+        if not items:
+            return
+        from src.data import alert_followup_store
+
+        alert_followup_store.record_delivery(
+            client, kind="manual" if trigger == TRIGGER_MANUAL else "scheduled", items=items,
+            period={"start": meta.get("period_start"), "end": meta.get("period_end")},
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("mailing: could not log the delivery for the alert follow-up (client=%s)", client)
+
+
 def _result(status: str, subject: str, emails: Sequence[str], reason: Optional[str]) -> dict:
+    """What the admin screen shows. `status`: `sent`, `failed` or `unknown` (the transport did not answer: the mail may
+    have gone out, so the screen asks the admin to check before an explicit second send; nothing re-sends it)."""
     ok = status == "sent"
     count = len(emails)
     if ok:
         message = f"Resumen enviado a {count} destinatario{'s' if count != 1 else ''}."
+    elif status == "unknown":
+        message = UNKNOWN_OUTCOME_MESSAGE
     else:
         message = "No se pudo enviar el resumen. Intente nuevamente."
     return {
@@ -211,7 +240,7 @@ def _result(status: str, subject: str, emails: Sequence[str], reason: Optional[s
         "total": count,
         "message": message,
         "recipients": [
-            {"email": e, "status": "sent" if ok else "failed", "error": None if ok else reason}
+            {"email": e, "status": "sent" if ok else status, "error": None if ok else reason}
             for e in emails
         ],
     }
@@ -276,7 +305,15 @@ def send_manual(
         )
         if outcome.ok:
             _manual_last_success[key] = time.monotonic()
+            _record_followup(key, TRIGGER_MANUAL, content)
             return _result("sent", content.subject, final, None)
+        if outcome.unknown:
+            # The mail may have gone out: the cooldown starts as after a success, so a quick second click cannot
+            # resend it; a second send is the admin's explicit decision after checking the inbox.
+            _manual_last_success[key] = time.monotonic()
+            logger.error("mailing: manual send outcome UNKNOWN (client=%s requested_by=%s subject=%r): not retried",
+                         key, requested_by, content.subject)
+            return _result("unknown", content.subject, final, outcome.reason)
         return _result("failed", content.subject, final, outcome.reason)
     finally:
         lock.release()
@@ -347,13 +384,17 @@ def send_manual_fleet(
             "mailing send | client=%s trigger=%s requested_by=%s kind=%s environment=%s host=%s subject=%r recipients=%s "
             "result=%s | reference_day=%s baseline_day=%s run=%s critical=%d without_evidence=%d%s",
             key, TRIGGER_MANUAL, requested_by, kind, config.environment_name(), config.get_hostname(), content.subject,
-            list(final), "sent" if outcome.ok else "failed", prepared.reference.day,
+            list(final), "sent" if outcome.ok else outcome.outcome, prepared.reference.day,
             prepared.baseline.day if prepared.baseline else "-", prepared.reference.run, prepared.critical,
             prepared.without_evidence, "" if outcome.ok else f" reason={outcome.reason!r}",
         )
         if outcome.ok:
             _manual_last_success[key] = time.monotonic()
             return _result("sent", content.subject, final, None)
+        if outcome.unknown:
+            _manual_last_success[key] = time.monotonic()
+            logger.error("mailing: manual %s outcome UNKNOWN (client=%s requested_by=%s): not retried", kind, key, requested_by)
+            return _result("unknown", content.subject, final, outcome.reason)
         return _result("failed", content.subject, final, outcome.reason)
     finally:
         lock.release()
@@ -380,7 +421,8 @@ def partition_dependency_problem(client: str, scheduled_date: date) -> Optional[
         return None
     from src.data import partition_scheduler  # imported here: the data layer imports this package's config
 
-    return partition_scheduler.partition_run_problem(key, scheduled_date, periods.parse_time(schedule["time"]))
+    return partition_scheduler.partition_run_problem(key, scheduled_date, periods.parse_time(schedule["time"]),
+                                                     service=state.SERVICE_WEEKLY)
 
 
 def alerts_generated_problem(client: str, scheduled_date: date) -> Optional[str]:
@@ -396,7 +438,7 @@ def alerts_generated_problem(client: str, scheduled_date: date) -> Optional[str]
     week sends the (empty) e-mail, like Emin's empty days. The number never leaves this function.
     """
     key = config.normalize_client(client)
-    if key not in config.MAILING_REQUIRE_ALERTS:
+    if not config_store.require_alerts(key):
         return None
     schedule = config.get_schedule(key)
     period = periods.compute_period(schedule["frequency"], scheduled_date)
@@ -415,18 +457,28 @@ def alerts_generated_problem(client: str, scheduled_date: date) -> Optional[str]
     return None
 
 
+def _gate_record(client: str, scheduled_date: date) -> Optional[dict]:
+    """The gate decision taken for this slot (plan §8.5 fields), to store in its record; None when no gate ran."""
+    from src.data import partition_scheduler
+
+    decision = partition_scheduler.last_decision(state.SERVICE_WEEKLY, client, scheduled_date)
+    return decision.as_dict() if decision else None
+
+
 def run_scheduled(
     client: str,
     scheduled_date: Optional[date] = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
-    """Run one scheduled send. Returns `sent`, `failed` or `skipped`.
+    """Run one scheduled send. Returns `sent`, `failed`, `unknown` or `skipped`.
 
     `skipped` means another process/thread (or an earlier run) already owns the marker for
     `(client, scheduled_date)`: this is what makes the send exactly-once across workers and
     restarts. The partitioner run it depends on must have finished OK, and (capstone) the period must have
     alerts, or nothing is sent. The data is synced from S3 once before the first build (data_sync.py). Failures are retried with growing
-    waits (`MAILING_RETRY_DELAYS`), then logged.
+    waits (`MAILING_RETRY_DELAYS`), then logged. Only build failures and `rejected` deliveries are retried: an
+    `unknown` delivery (the Lambda did not answer, the mail may have gone out) stops the run, the marker says `unknown`
+    and nothing re-sends it (mailing Spec 1, change 3).
     """
     key = config.normalize_client(client)
     schedule = config.get_schedule(key)
@@ -434,9 +486,12 @@ def run_scheduled(
         logger.error("mailing: scheduled run for unconfigured client %s", key)
         return "failed"
     scheduled_date = scheduled_date or periods.today_local()
+    # Never twice in one week: the claim is keyed by the ISO week of the period, so moving the send day after a send
+    # in the same week cannot send again (mailing Spec 2, change 5).
+    week = state.period_week(periods.compute_period(schedule["frequency"], scheduled_date).start)
 
-    if not state.claim(key, scheduled_date):
-        logger.info("mailing: scheduled run already claimed (client=%s date=%s)", key, scheduled_date)
+    if not state.claim(key, scheduled_date, week=week):
+        logger.info("mailing: scheduled run already claimed (client=%s date=%s week=%s)", key, scheduled_date, week)
         return "skipped"
 
     # The partitions this e-mail reads must come from a partitioner run that FINISHED OK. Checked before
@@ -447,7 +502,7 @@ def run_scheduled(
             "mailing: scheduled send NOT SENT, partitioner dependency not met (client=%s date=%s): %s",
             key, scheduled_date, problem,
         )
-        state.finish(key, scheduled_date, "failed", f"partitioner dependency: {problem}")
+        state.finish(key, scheduled_date, "failed", f"partitioner dependency: {problem}", week=week, gate=_gate_record(key, scheduled_date))
         return "failed"
 
     # Fresh data first (the app's own S3 sync, once per date); a failure only logs and the email goes out.
@@ -459,11 +514,11 @@ def run_scheduled(
         logger.error(
             "mailing: scheduled send NOT SENT, no alerts generated (client=%s date=%s): %s", key, scheduled_date, problem
         )
-        state.finish(key, scheduled_date, "failed", f"no alerts: {problem}")
+        state.finish(key, scheduled_date, "failed", f"no alerts: {problem}", week=week, gate="no alerts")
         return "failed"
 
     emails = recipients.scheduled_emails(key)
-    delays = list(config.get_retry_delays())
+    delays = list(config_store.retry_delays())
     attempts = len(delays) + 1
     last_reason = GENERIC_BUILD_ERROR
     subject = periods.build_subject(scheduled_date)
@@ -484,8 +539,18 @@ def run_scheduled(
             meta=content.meta if content else None,
         )
         if outcome.ok:
-            state.finish(key, scheduled_date, "sent")
+            state.finish(key, scheduled_date, "sent", week=week, attempts=attempt, recipients=len(emails),
+                         gate=_gate_record(key, scheduled_date))
+            _record_followup(key, TRIGGER_SCHEDULED, content)
             return "sent"
+        if outcome.unknown:
+            logger.error(
+                "mailing: scheduled send outcome UNKNOWN (client=%s date=%s subject=%s attempt=%d): the mail may have been "
+                "sent; it is NOT retried, check the recipients' inbox and the mail service log",
+                key, scheduled_date, subject, attempt,
+            )
+            state.finish(key, scheduled_date, "unknown", outcome.reason, week=week, attempts=attempt)
+            return "unknown"
         last_reason = outcome.reason or last_reason
         if attempt < attempts:
             sleep(delays[attempt - 1])
@@ -494,7 +559,7 @@ def run_scheduled(
         "mailing: scheduled send FAILED after %d attempts (client=%s date=%s subject=%s)",
         attempts, key, scheduled_date, subject,
     )
-    state.finish(key, scheduled_date, "failed", last_reason)
+    state.finish(key, scheduled_date, "failed", last_reason, week=week, attempts=attempts)
     return "failed"
 
 
@@ -522,7 +587,7 @@ def build_erratum_preview(client: str, send_date: date) -> dict:
 
 
 def send_erratum(client: str, send_date: date) -> str:
-    """Send the corrected summary with the FE DE ERRATA notice, once. Returns `sent`, `failed` or `skipped`.
+    """Send the corrected summary with the FE DE ERRATA notice, once. Returns `sent`, `failed`, `unknown` or `skipped`.
 
     Same builder, same recipients (`recipients.scheduled_emails`) and same delivery function as the
     regular scheduled e-mail; only the notice and the subject prefix are added. It has its own
@@ -551,7 +616,12 @@ def send_erratum(client: str, send_date: date) -> str:
     _log_attempt(key, TRIGGER_ERRATUM, None, subject, emails, outcome, attempt=1, meta=content.meta if content else None)
     if outcome.ok:
         state.finish(key, send_date, "sent", kind=state.KIND_ERRATUM)
+        _record_followup(key, TRIGGER_SCHEDULED, content)
         return "sent"
+    if outcome.unknown:
+        logger.error("mailing: erratum send outcome UNKNOWN (client=%s date=%s subject=%s): not retried", key, send_date, subject)
+        state.finish(key, send_date, "unknown", outcome.reason, kind=state.KIND_ERRATUM)
+        return "unknown"
     logger.error("mailing: erratum send FAILED (client=%s date=%s subject=%s)", key, send_date, subject)
     state.finish(key, send_date, "failed", outcome.reason, kind=state.KIND_ERRATUM)
     return "failed"
@@ -579,7 +649,7 @@ def _log_attempt(
     left after the filters, affected units). Without it (the build failed, so nothing was built) the line
     says so instead of leaving the data out silently.
     """
-    result = "sent" if outcome.ok else "failed"
+    result = "sent" if outcome.ok else ("unknown" if outcome.unknown else "failed")
     per_recipient: List[str] = [f"{email}={result}" for email in emails]
     logger.info(
         "mailing send | client=%s trigger=%s requested_by=%s environment=%s host=%s attempt=%d "

@@ -152,7 +152,7 @@ def test_the_expected_cut_is_the_day_before_and_its_iso_week_is_read(world):
     result = _run(world, job.KIND_CRITICAL, MONDAY)
     assert result.status == "ok" and result.reference_day == "2026-12-13" and world.reads == ["2026-W50"]
     subject, html, recipients = world.sent[0]
-    assert subject == "Emin · Problemas críticos · 1 equipo en estado crítico"
+    assert subject == "EMIN · Problemas críticos · 1 equipo en estado crítico"
     assert recipients == ["tds@coddi.ai", "warren@coddi.ai"]  # the weekly summary's recipients (technical only)
 
 
@@ -211,6 +211,16 @@ def test_a_transport_that_raises_ends_failed_without_crashing(world):
         raise RuntimeError("secret ARN")
     result = job.run_check("emin", job.KIND_CRITICAL, MONDAY, send=boom, data_root=world.root)
     assert result.status == "failed" and "ARN" not in result.detail
+
+
+def test_a_send_with_outcome_unknown_is_recorded_unknown_and_never_resent(world):
+    """Spec 1, change 3: the transport did not answer in time; the mail may have gone out."""
+    _monday_world(world)
+    unknown = lambda *a: delivery.unknown_result()
+    result = job.run_check("emin", job.KIND_CRITICAL, MONDAY, send=unknown, data_root=world.root)
+    assert result.status == "unknown"
+    assert store.read(job.KIND_CRITICAL, "emin", MONDAY)["status"] == "unknown"
+    assert _run(world, job.KIND_CRITICAL, MONDAY).status == "skipped" and world.sent == []
 
 
 def test_client_switch_and_production_only(world, monkeypatch):
@@ -497,7 +507,7 @@ def test_a_unit_without_evidence_on_either_day_is_not_compared():
 def test_critical_mail_lists_every_critical_unit_sorted_with_the_four_columns_and_no_evidence_flags():
     day = _fleet_day("2026-12-13", {"CT-1": (31, 4.0), "CT-2": (40, 40.0), "CT-3": (31, 7.0), "CT-4": (3, 3.0)})
     content = fleet_mail.build_critical("emin", day, "https://poc.tds.coddi.ai/alerts-dashboard/")
-    assert content.subject == "Emin · Problemas críticos · 3 equipos en estado crítico"
+    assert content.subject == "EMIN · Problemas críticos · 3 equipos en estado crítico"
     text = _text(content.html)
     assert "3 equipos en estado crítico" in text and "Jornada del 13-12-2026 · Evidencia al 10-12-2026 07:00" in text
     rows = re.findall(r"<td valign=\"top\"[^>]*>\s*<div style=\"font-weight:bold;white-space:nowrap;\">(CT-\d)</div>", content.html)
@@ -513,8 +523,9 @@ def test_critical_mail_lists_every_critical_unit_sorted_with_the_four_columns_an
 def test_the_freshness_line_and_the_partial_week_chip():
     html = fleet_mail.build_critical("emin", _fleet_day("2026-12-13", {"CT-1": (31, 4.0)}, complete=False)).html
     text = _text(html)
-    assert ("Vigencia de las fuentes: Alertas al 13-12-2026; Mantención al 15-12-2026; Eventos al 16-12-2026; "
-            "Horómetro al 16-12-2026; Aceite al 30-11-2026 · antigua") in text
+    # Spec 3, change 3.6: a box titled "Vigencia de las fuentes" with "{Fuente} al {dd-mm-aaaa}" items.
+    assert ("Vigencia de las fuentes Alertas al 13-12-2026 · Mantención al 15-12-2026 · Eventos al 16-12-2026 · "
+            "Horómetro al 16-12-2026 · Aceite al 30-11-2026 · antigua") in text
     assert "Jornada del 13-12-2026 · Evidencia al 10-12-2026 07:00 Semana parcial" in text
     complete = _text(fleet_mail.build_critical("emin", _fleet_day("2026-12-13", {"CT-1": (31, 4.0)}, complete=True)).html)
     assert "Semana parcial" not in complete and "Vigencia de las fuentes" in complete
@@ -535,7 +546,7 @@ def test_critical_singular_none_and_empty_states():
     assert one.subject.endswith("1 equipo en estado crítico") and "<h1" in one.html
     none = fleet_mail.build_critical("emin", _fleet_day("2026-12-13", {"CT-1": (5, 4.0)}))
     text = _text(none.html)
-    assert none.subject == "Emin · Problemas críticos · Sin unidades críticas"
+    assert none.subject == "EMIN · Problemas críticos · Sin unidades críticas"
     assert "Ningún equipo alcanzó 29 Puntos de Riesgo en la jornada del 13-12-2026." in text
     assert "Sin unidades críticas." in text and "Posición en la Flota" in text
 
@@ -548,7 +559,7 @@ def test_the_chart_is_html_inside_the_mail_not_an_image_and_its_alt_text_names_t
     assert label == ("Gráfico de dispersión de la flota. Equipos por zona: verde 1, amarilla 0, roja 2. "
                      "Equipos críticos: CT-2, CT-1.") and "stimada" not in label
     chart = html[html.index('<div role="img"'):html.index("</table>", html.index('<div role="img"'))]
-    assert "Puntaje del corte (Puntos de Riesgo)" in html and "Promedio histórico anterior" in html
+    assert "Puntos de Riesgo (puntaje del corte)" in html and "Promedio histórico anterior" in html
     assert chart.count('background-color:#dc2626') == 2 and "border-left:1px dashed" in chart and "border-top:1px dashed" in chart
     assert len(chart) < 40_000 and "CT-2" in chart and "CT-1" in chart
 
@@ -572,7 +583,7 @@ def test_evolution_mail_summary_table_and_scatter_elements(monkeypatch):
     monkeypatch.setattr(chart_html, "render_scatter", lambda limits, **kw: seen.update(kw) or real(limits, **kw))
     content = fleet_mail.build_evolution("emin", comparison, "https://poc.tds.coddi.ai/alerts-dashboard/")
     text = _text(content.html)
-    assert content.subject == "Emin · Evolución de equipos críticos · de 2 a 2"
+    assert content.subject == "EMIN · Evolución de equipos críticos · de 2 a 2"
     assert "De 2 a 2 equipos críticos" in text and "Comparación entre las jornadas del 13-12-2026 y del 16-12-2026" in text
     assert (comparison.still_critical, comparison.new_critical, comparison.left_critical, comparison.other_changes) == (1, 1, 1, 1)
     assert [c.unit for c in comparison.changes] == ["CT-3", "CT-1", "CT-2", "CT-4"]  # new, still, left, down

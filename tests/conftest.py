@@ -26,6 +26,15 @@ def _unit_filter_off(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_dotenv_for_the_neutral_environment(monkeypatch):
+    """``src/utils/environment.py`` (mailing Spec 3, change 1.1) must not load the developer's real ``.env`` into a
+    test, the same way the mailing tests already keep ``src.mailing.config`` from loading it."""
+    from src.utils import environment
+
+    monkeypatch.setattr(environment, "_DOTENV_LOADED", True)
+
+
+@pytest.fixture(autouse=True)
 def _page_view_capture_off(monkeypatch):
     """Page-view capture is ON by default in the app; no test may start recording (and flushing, even at exit)
     to whatever storage `.env` points at. The tests of the capture itself set AUTH_EVENTS_PAGE_VIEWS=1."""

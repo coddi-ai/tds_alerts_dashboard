@@ -36,6 +36,10 @@ Scheduled run (default; the app starts it four times a day)
     (alerts and telemetry are checked separately: the alerts marker does not unlock telemetry).
     ``--result-file`` writes the per-client outcome the scheduler records for the e-mail that depends on it.
 
+    The index keeps, per alert id, ``first_seen_at``: the start of the first run that listed it (UTC). It is carried
+    forward by every later run, repair and ``--backfill`` and never recomputed (``alert_partition_builder``); the
+    per-alert mail measures an alert's age from it.
+
 ``--backfill``
     The first execution: partitions for *all* historical data. Local only unless ``--sync-s3``
     is passed explicitly. Validate the local output first (``--validate`` runs by default),
@@ -78,6 +82,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -159,6 +164,8 @@ def _process(
                 first_publication_ok=first_publication_ok and not backfill,
             )
             record["uploaded"] = len(sync.uploaded)
+            # The weeks this run rewrote (run record, mailing Spec 2 change 3): what a mail pulls on a fingerprint mismatch.
+            record["weeks_written"] = sorted({rel.split("/", 1)[0] for rel in sync.uploaded if "/" in rel})
         except Exception as exc:  # noqa: BLE001
             logger.error("%s: %s S3 sync failed: %s", name, label, exc)
             record["s3"] = "failed"
@@ -186,13 +193,16 @@ def _refresh_source(name: str, root: str | None, config, client) -> bool:
     return True
 
 
-def _run_alerts(name: str, root: str | None, common: dict, refresh: bool, record: dict) -> int:
-    """One client's alerts: refresh the source, reconcile, then validate / sync / verify (see ``_process``)."""
+def _run_alerts(name: str, root: str | None, common: dict, refresh: bool, record: dict,
+                seen_at: datetime | None = None) -> int:
+    """One client's alerts: refresh the source, reconcile, then validate / sync / verify (see ``_process``).
+
+    ``seen_at`` is the run's start (UTC): the ``first_seen_at`` the index gives the alert ids it lists for the first time."""
     if refresh and common["client"] is not None and not _refresh_source(name, root, common["config"], common["client"]):
         record.update(status="error", s3="failed", problems=["the source CSV could not be refreshed from S3"])
         return EXIT_S3_ERROR
     try:
-        result, report = builder.reconcile_client(name, root)
+        result, report = builder.reconcile_client(name, root, seen_at=seen_at)
     except Exception as exc:  # noqa: BLE001 - one broken client must not stop the others
         logger.exception("%s: partitioning failed", name)
         record.update(status="error", problems=[f"{type(exc).__name__}: {exc}"])
@@ -209,7 +219,23 @@ def _run_alerts(name: str, root: str | None, common: dict, refresh: bool, record
     )
     if status != EXIT_OK:
         record["status"] = "error"  # complete locally, but the validation or S3 said otherwise: not complete
+    _describe_output(name, root, record)
     return status
+
+
+def _describe_output(name: str, root: str | None, record: dict) -> None:
+    """Fingerprint of the index as written (and verified in S3 when ``s3 == ok``) and the source it came from: the mail
+    compares its local index with it before building (run record, mailing Spec 2 change 3). Never raises."""
+    from src.data.partition_run_record import file_fingerprint
+
+    try:
+        directory = builder.layout.client_dir(name, root)
+        record["index_fingerprint"] = file_fingerprint(builder.layout.index_path(directory))
+        source_path = directory / builder.layout.SOURCE_FILE
+        record["source"] = {"sha256": (file_fingerprint(source_path) or "").removeprefix("sha256:") or None,
+                            "rows": record.get("source_rows")}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s: could not describe the partitions for the run record: %s", name, exc)
 
 
 def run(
@@ -234,6 +260,7 @@ def run(
     ``results[client]["alerts"]["status"]`` is ``complete``, ``repaired``, ``incomplete`` or ``error``.
     """
     results = results if results is not None else {}
+    seen_at = datetime.now(timezone.utc)  # one instant per run: the first_seen_at of every id this run is the first to list
     names = clients or builder.discover_clients(root)
     if not names:
         logger.error("No client with a consolidated_alerts.csv under data/alerts/golden/")
@@ -256,7 +283,7 @@ def run(
         entry = results.setdefault(name, {})
         if "alerts" in datasets:
             entry["alerts"] = {}
-            status = max(status, _run_alerts(name, root, common, refresh_source, entry["alerts"]))
+            status = max(status, _run_alerts(name, root, common, refresh_source, entry["alerts"], seen_at))
         if "telemetry" in datasets:
             entry["telemetry"] = {}
             status = max(status, _run_telemetry(name, root, common, entry["telemetry"]))

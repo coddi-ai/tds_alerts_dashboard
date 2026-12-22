@@ -455,8 +455,10 @@ def test_marker_survives_a_restart(builder, sent):
     run_scheduled("emin", day)
     # "Reinicio": nada en memoria, solo el archivo en disco.
     assert run_scheduled("emin", day) == "skipped"
-    # otro dia u otro cliente si corren
-    assert run_scheduled("emin", day + timedelta(days=1)) == "sent"
+    # otro dia de la MISMA semana no (Spec 2, cambio 5: la clave es la semana ISO del periodo); otra semana u otro
+    # cliente si corren
+    assert run_scheduled("emin", day + timedelta(days=1)) == "skipped"
+    assert run_scheduled("emin", day + timedelta(days=7)) == "sent"
     assert run_scheduled("capstone", day) == "sent"
 
 
@@ -576,7 +578,7 @@ def test_the_sync_runs_once_for_both_clients_of_the_same_date(builder, sent, syn
 
 def test_the_sync_runs_again_for_another_date(builder, sent, sync):
     run_scheduled("emin", date(2026, 11, 10))
-    run_scheduled("emin", date(2026, 11, 11))
+    run_scheduled("emin", date(2026, 11, 17))  # another week (the same week would be one claim)
     assert sync["events"] == ["sync", "sync"]
 
 
@@ -752,9 +754,10 @@ def test_failed_manual_send_can_be_retried_immediately(builder, sent, flask_app,
 
 
 def test_manual_send_for_unconfigured_client_is_refused(builder, sent, flask_app):
+    # CDA is configured since mailing Spec 1 (present but disabled); a client with no weekly mail at all is refused.
     admin = as_user(flask_app, ADMIN)
     with pytest.raises(MailingError) as info:
-        send_manual("cda", [], admin)
+        send_manual("enex", [], admin)
     assert info.value.user_message == "Este cliente no tiene envío de resúmenes configurado."
     assert sent["calls"] == []
 
@@ -840,7 +843,7 @@ def test_context_for_emin_is_weekly_like_capstone(flask_app):
 
 def test_context_for_unconfigured_client_says_so(flask_app):
     admin = as_user(flask_app, ADMIN)
-    ctx = get_mailing_context("cda", admin)
+    ctx = get_mailing_context("enex", admin)
     assert ctx["configured"] is False
     assert ctx["message"] == "Este cliente no tiene envío de resúmenes configurado."
 
@@ -1319,7 +1322,7 @@ def test_regression_emin_summary_has_content_when_its_alerts_arrive_late(monkeyp
     assert alert_summary_module().load_period_records("emin", old_period.start, old_period.end) == []  # the bug
 
     preview = build_preview("emin", as_user(flask_app, ADMIN), now=at(send_day))
-    assert "3 alertas en 2 unidades" in preview["html"]
+    assert "3 alertas en 2 equipos" in preview["html"]
     assert "Sin alertas registradas en el período." not in preview["html"]
 
 
@@ -1436,8 +1439,8 @@ def test_a_successful_load_with_zero_alerts_sends_the_empty_state_email(monkeypa
         assert run_scheduled("emin", date(2026, 11, 11)) == "sent"
     assert len(sent["calls"]) == 1
     html = sent["calls"][0]["html"]
-    assert "0 alertas en 0 unidades" in html and "Sin alertas registradas en el período." in html
-    assert "02/11/2026 – 08/11/2026" in html  # the period dates stay in the empty state
+    assert "Sin alertas esta semana" in html and "No hubo alertas en la semana del" in html  # Spec 1, change 3.2
+    assert "Semana del 02-11-2026 al 08-11-2026" in html  # the period dates stay in the empty state (dd-mm-aaaa, C-1)
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "ZERO alerts" in r.getMessage()]
     assert len(warnings) == 1 and "client=emin" in warnings[0] and "period=2026-11-02..2026-11-08" in warnings[0]
 
@@ -1456,7 +1459,7 @@ def test_every_send_logs_the_data_behind_it(monkeypatch, tmp_path, sent, flask_a
     assert len(lines) == 2  # scheduled + manual
     for line in lines:
         assert "client=emin period=2026-11-02..2026-11-08 alerts_loaded=4 alerts_after_filters=3 affected_units=2" in line
-    assert "3 alertas en 2 unidades" in sent["calls"][0]["html"]  # the e-mail shows what the log says
+    assert "3 alertas en 2 equipos" in sent["calls"][0]["html"]  # the e-mail shows what the log says
 
 
 def test_a_send_log_without_a_built_report_says_so_instead_of_inventing_numbers(builder, sent, caplog):
@@ -1490,3 +1493,76 @@ def test_builder_totals_equal_the_alertas_page_for_emin_and_capstone(monkeypatch
     meta = alert_summary_module().build_alert_summary(request).meta
     assert (meta["total_alerts"], meta["affected_units"]) == (4, 3)
     assert meta["alerts_after_filters"] == 4 and meta["alerts_loaded"] >= 4
+
+
+# --------------------------------------------------------------------------- Spec 1, change 3: outcome unknown
+
+
+def _connection_closed():
+    from botocore.exceptions import ConnectionClosedError
+
+    return ConnectionClosedError(endpoint_url=SECRET_ARN)
+
+
+def _connect_timeout():
+    from botocore.exceptions import ConnectTimeoutError
+
+    return ConnectTimeoutError(endpoint_url=SECRET_ARN)
+
+
+def _endpoint_unreachable():
+    from botocore.exceptions import EndpointConnectionError
+
+    return EndpointConnectionError(endpoint_url=SECRET_ARN)
+
+
+def _no_credentials():
+    from botocore.exceptions import NoCredentialsError
+
+    return NoCredentialsError()
+
+
+@pytest.mark.parametrize("error", [_read_timeout(), _connection_closed()])
+def test_a_request_that_left_and_got_no_answer_is_outcome_unknown(lambda_client, error):
+    lambda_client["client"] = FakeLambdaClient(error=error)
+    result = delivery.send_email("s", "h", ["a@x.cl"])
+    assert not result.ok and result.unknown and result.outcome == delivery.OUTCOME_UNKNOWN
+
+
+@pytest.mark.parametrize("error", [_connect_timeout(), _endpoint_unreachable(), _no_credentials(),
+                                   _client_error("AccessDeniedException")])
+def test_a_request_that_never_reached_the_lambda_is_rejected(lambda_client, error):
+    lambda_client["client"] = FakeLambdaClient(error=error)
+    result = delivery.send_email("s", "h", ["a@x.cl"])
+    assert not result.ok and not result.unknown and result.outcome == delivery.OUTCOME_REJECTED
+
+
+def test_a_result_built_without_an_outcome_derives_it_from_ok():
+    assert delivery.DeliveryResult(True).outcome == delivery.OUTCOME_ACCEPTED
+    assert delivery.DeliveryResult(False, "x").outcome == delivery.OUTCOME_REJECTED
+    with pytest.raises(ValueError):
+        delivery.DeliveryResult(True, outcome=delivery.OUTCOME_UNKNOWN)
+
+
+def test_a_scheduled_summary_with_outcome_unknown_is_recorded_and_never_resent(builder, sent, caplog):
+    day = date(2026, 11, 10)
+    sent["results"] = [delivery.unknown_result()] + [delivery.DeliveryResult(True)] * 5
+    waits = []
+    with caplog.at_level(logging.ERROR):
+        assert run_scheduled("emin", day, sleep=waits.append) == "unknown"
+    assert len(sent["calls"]) == 1 and waits == []  # no retry inside the run
+    assert state.read("emin", day)["status"] == "unknown"
+    assert run_scheduled("emin", day) == "skipped" and len(sent["calls"]) == 1  # nor on the next tick
+    assert any("UNKNOWN" in r.getMessage().upper() for r in caplog.records if r.levelno >= logging.ERROR)
+
+
+def test_a_rejected_scheduled_summary_is_still_retried(builder, sent):
+    sent["results"] = [delivery.DeliveryResult(False, "rechazado", delivery.OUTCOME_REJECTED), delivery.DeliveryResult(True)]
+    assert run_scheduled("emin", date(2026, 11, 10), sleep=lambda s: None) == "sent"
+    assert len(sent["calls"]) == 2
+
+
+def test_a_manual_send_with_outcome_unknown_says_so(builder, sent, flask_app):
+    sent["results"] = [delivery.unknown_result()]
+    result = send_manual("emin", [], as_user(flask_app, ADMIN))
+    assert result["status"] == "unknown" and len(sent["calls"]) == 1
