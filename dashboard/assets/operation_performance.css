@@ -311,3 +311,32 @@
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: help;
 }
 .opp-alerts__go { white-space: nowrap; }
+
+/* ---- GPS Analytics views (tab_operation_performance_gps.py) ------------------------------------ */
+.opp-gps__notice { font-size: 0.875rem; }
+.opp-gps__caption { display: flex; gap: 6px 10px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.opp-gps__chip { font-size: 0.75rem; border: 1px solid transparent; white-space: nowrap; }
+.opp-gps__chip[title] { cursor: help; }
+.opp-gps__table th, .opp-gps__table td { white-space: nowrap; vertical-align: middle; }
+.opp-gps__table tbody tr.is-selected > * { background: #e8f0f6; }
+.opp-gps__help { border-bottom: 1px dotted #94a3b8; cursor: help; }
+.opp-gps__swatch { display: inline-block; width: 11px; height: 11px; margin-right: 6px; border-radius: 3px; vertical-align: -1px; }
+.opp-gps__legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0; font-size: 12.5px; color: var(--oil-muted, #475569); }
+.opp-gps__bar { height: 10px; border-radius: 3px; }
+.opp-gps__fuel { font-size: 0.9rem; }
+.opp-gps__subtitle { font-size: 14px; font-weight: 700; color: var(--oil-ink, #0f172a); }
+.opp-gps__headline { font-size: 1.1rem; font-weight: 700; }
+.opp-gps__dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 0.85rem; }
+.opp-gps__dl dt { font-weight: 600; color: #334155; }
+.opp-gps__dl dd { margin: 0; color: #475569; }
+@media (max-width: 575.98px) { .opp-gps__dl { grid-template-columns: 1fr; } }
+.opp-lazy { min-height: 240px; }
+.opp-load__bands { display: inline-flex; width: 120px; height: 12px; vertical-align: middle; border-radius: 3px; overflow: hidden; }
+.opp-load__rel { color: var(--oil-muted, #475569); }
+/* Recorridos */
+.opp-rec__play { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
+.opp-rec__slider { flex: 1 1 240px; }
+.opp-rec__clock { min-width: 170px; font-variant-numeric: tabular-nums; font-size: 0.85rem; color: #334155; }
+.opp-rec__swatch { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.opp-stats--three { grid-template-columns: repeat(3, 1fr); }
+.opp-gps__table .oil-col-right { text-align: right; font-variant-numeric: tabular-nums; }
