@@ -252,7 +252,12 @@ publica `scripts/publicar_s3.py --tablas todo` de GPS-Analytics.
 - **Fuera de la página**: el ranking de causas, la red completa y los enlaces sin simplificar del tablero local.
 
 **Recorridos** no usa tablas del período para el movimiento: lee `senales`, `pasadas` y `detenciones` de la ventana pedida
-(hasta 8 camiones), en hora local de faena.
+(hasta 8 camiones), en hora local de faena. Al abrir la pestaña consulta sola: último día de la semana en que, de 04:00 a
+06:00, hay señal de al menos la mitad de los camiones del día con más camiones; hasta 8, primero la unidad de la página y luego
+los de más señales. **Detenido sin cargar ni descargar** suma espera, otras detenciones y detenido (< 2 km/h) sin clasificar,
+como parte del tiempo con señal; ordena la tabla. Un camión con señal en menos de un cuarto de la ventana va al final y no se
+compara. El tono de las celdas compara a los camiones elegidos: no es un umbral. El color de cada viaje usa las bandas de Carga
+con la carga nominal de ficha.
 
 ## Reglas que aplica el dashboard
 

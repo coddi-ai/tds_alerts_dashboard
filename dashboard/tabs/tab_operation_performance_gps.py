@@ -204,13 +204,14 @@ def _trend_card(gps: gd.GpsData) -> dbc.Card:
 # ------------------------------------------------------------------------------------------------
 
 HORIZONS = (-480, -240, -120, -60, 60, 120, 240, 480, 720, 1440)     # minutes
+OPENING_HOUR, OPENING_HORIZON = "04:00", 120
 SPEEDS = (30, 120, 600)                                              # seconds of the window per second
 
 
 def routes_tab(data: op.WeekData, unit: Optional[str]) -> list:
-    # The query (day, hour, horizon, trucks, "Ver recorrido") on top; then the map with its playback clock; the
-    # summary; the timeline of each truck; the material moved (with onboard weighing). The query runs on "Ver
-    # recorrido" (show_routes); the clock moves the trucks in the browser.
+    # The query (day, hour, horizon, trucks, "Ver recorrido") on top; then what stands out; the map with its playback
+    # clock; the timeline; how each truck spent its time; the material moved (with onboard weighing). It opens on a day
+    # with trucks moving; the query runs then and on "Ver recorrido" (show_routes). The clock runs in the browser.
     span = routes.routes_for(data.client).rango()
     if not span:
         return [views.empty_state(t("opp.rec.no_signals_title"), t("opp.rec.no_signals_text"), icon="fa-route")]
@@ -218,16 +219,19 @@ def routes_tab(data: op.WeekData, unit: Optional[str]) -> list:
     first = max(pd.Timestamp(span["desde"]), pd.Timestamp(data.week.monday))
     default_day = last.date() if last >= first else data.week.monday
     selected = [unit] if unit and unit in span["unidades"] else span["unidades"][:1]
+    if last >= first:
+        day, active = routes.routes_for(data.client).sugerencia(first, last, OPENING_HOUR, OPENING_HORIZON, unit)
+        default_day, selected = day or default_day, active or selected
     form = dbc.Row([
         dbc.Col(views.control(t("opp.rec.day"), dcc.DatePickerSingle(
             id="opp-rec-day", date=default_day, min_date_allowed=pd.Timestamp(span["desde"]).date(),
             max_date_allowed=pd.Timestamp(span["hasta"]).date(), display_format="DD-MM-YYYY", first_day_of_week=1),
             "opp-rec-day"), xs=6, md="auto"),
         dbc.Col(views.control(t("opp.rec.hour"), dcc.Dropdown(
-            id="opp-rec-hour", value="04:00", clearable=False,
+            id="opp-rec-hour", value=OPENING_HOUR, clearable=False,
             options=[f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]), "opp-rec-hour", width=110), xs=6, md="auto"),
         dbc.Col(views.control(t("opp.rec.horizon"), dcc.Dropdown(
-            id="opp-rec-horizon", value=120, clearable=False,
+            id="opp-rec-horizon", value=OPENING_HORIZON, clearable=False,
             options=[{"label": t("opp.rec.horizon_option", sign="+" if m > 0 else "−",
                                  h=f"{abs(m) / 60:g}".replace(".", ",")), "value": m} for m in HORIZONS]),
             "opp-rec-horizon", width=150), xs=6, md="auto"),
@@ -238,14 +242,15 @@ def routes_tab(data: op.WeekData, unit: Optional[str]) -> list:
                             id="opp-rec-go", n_clicks=0, type="button", className="btn btn-primary"),
                 xs=12, md="auto", className="d-flex align-items-end"),
     ], className="g-3 align-items-end")
-    note = html.P(t("opp.rec.range", start=span["desde"][:16].replace("T", " "), end=span["hasta"][:16].replace("T", " ")),
+    note = html.P(t("opp.rec.range", start=_stamp(span["desde"]), end=_stamp(span["hasta"])),
                   className="opp-hint mt-2 mb-0")
     query = dbc.Card(dbc.CardBody([form, note]), className="shadow-sm mb-4 opp-panel")
     play = html.Div([
-        html.Button("▶", id="opp-rec-play", n_clicks=0, type="button", className="btn btn-outline-secondary btn-sm",
+        html.Button(html.I(id="opp-rec-play-icon", className="fas fa-play", **{"aria-hidden": "true"}), id="opp-rec-play", n_clicks=0,
+                    type="button", className="btn btn-primary opp-rec__button",
                     title=t("opp.rec.play"), **{"aria-label": t("opp.rec.play")}),
         html.Div(dcc.Slider(id="opp-rec-t", min=0, max=1, step=1, value=0, marks=None, updatemode="drag",
-                            tooltip=None), className="opp-rec__slider"),
+                            allow_direct_input=False), className="opp-rec__slider"),
         html.Span("—", id="opp-rec-clock", className="opp-rec__clock"),
         dcc.Dropdown(id="opp-rec-speed", value=SPEEDS[1], clearable=False, searchable=False, style={"width": "90px"},
                      options=[{"label": f"×{s}", "value": s} for s in SPEEDS]),
@@ -254,7 +259,7 @@ def routes_tab(data: op.WeekData, unit: Optional[str]) -> list:
     ], className="opp-rec__play")
     route_map = views.panel_card(
         t("opp.panel.routes_map.title"), t("opp.panel.routes_map.question"),
-        html.Div([play, views.graph("opp-rec-map", figure=routes_view.route_map(None))]),
+        html.Div([play, views.graph("opp-rec-map", figure=routes_view.route_map(None)), routes_view.map_legend()]),
         caption=html.Span(id="opp-rec-caption"), how_to_read=t("opp.panel.routes_map.how"),
         icon="fa-route", panel_id="opp-rec-map-card")
     summary = views.panel_card(
@@ -265,7 +270,11 @@ def routes_tab(data: op.WeekData, unit: Optional[str]) -> list:
         t("opp.panel.routes_timeline.title"), t("opp.panel.routes_timeline.question"),
         views.graph("opp-rec-timeline", figure=routes_view.timeline(None)),
         how_to_read=t("opp.panel.routes_timeline.how"), icon="fa-timeline")
-    return [query, route_map, summary, line, html.Div(id="opp-rec-payload")]
+    return [query, html.Div(id="opp-rec-top", className="mb-4"), route_map, line, summary, html.Div(id="opp-rec-payload")]
+
+
+def _stamp(value: str) -> str:
+    return pd.Timestamp(value).strftime("%d-%m-%Y %H:%M")
 
 
 # ------------------------------------------------------------------------------------------------

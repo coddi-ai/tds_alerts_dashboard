@@ -325,34 +325,39 @@ def update_unit_gps(unit, client):
     Output("opp-rec-t", "max"),
     Output("opp-rec-t", "value"),
     Output("opp-rec-caption", "children"),
+    Output("opp-rec-t", "marks"),
+    Output("opp-rec-top", "children"),
     Input("opp-rec-go", "n_clicks"),
     State("opp-rec-day", "date"),
     State("opp-rec-hour", "value"),
     State("opp-rec-horizon", "value"),
     State("opp-rec-units", "value"),
     State("client-selector", "value"),
-    prevent_initial_call=True,
 )
 def show_routes(_clicks, day, hour, horizon, units, client):
-    """The trucks' paths from (horizon > 0) or up to (horizon < 0) the chosen hour. The clock starts at the
-    chosen hour; the clientside callbacks below move the trucks with it."""
+    """The trucks' paths from (horizon > 0) or up to (horizon < 0) the chosen hour. The clock starts at the chosen
+    hour; the clientside callbacks below move the trucks with it. It also runs when the tab opens, on the day and
+    trucks proposed there."""
     if not client or not day or not hour or not units:
         raise PreventUpdate
     try:
         result = routes.routes_for(client).consultar(list(units), f"{str(day)[:10]}T{hour}", float(horizon))
     except routes.ConsultaInvalida as exc:
-        return (no_update,) * 7 + (html.Span(str(exc), className="text-danger"),)
+        return (no_update,) * 7 + (html.Span(str(exc), className="text-danger"), no_update, no_update)
     gps = gd.load_gps(client)
     duration = (pd.Timestamp(result["hasta"]) - pd.Timestamp(result["desde"])).total_seconds()
     start = 0 if result["horizonte_min"] > 0 else duration
     caption = t("opp.rec.caption", direction=t("opp.rec.from" if result["horizonte_min"] > 0 else "opp.rec.until"),
-                hour=result["hora"].replace("T", " ")[:16], start=result["desde"][11:16], end=result["hasta"][11:16])
-    payload = routes_view.payload_block(result)
+                hour=pd.Timestamp(result["hora"]).strftime("%d-%m-%Y %H:%M"), start=result["desde"][11:16], end=result["hasta"][11:16])
+    stretches = routes.intervalos(result)
+    use = routes.uso_del_tiempo(result, stretches)
+    payload = routes_view.payload_block(result, gd.nominal_load(gps))
     if payload is not None:
         payload = views.panel_card(t("opp.panel.routes_payload.title"), t("opp.panel.routes_payload.question"), payload,
                                    how_to_read=t("opp.panel.routes_payload.how"), icon="fa-weight-hanging")
-    return (routes_view.route_map(result, gps), routes_view.timeline(result), routes_view.summary_table(result),
-            payload, routes_view.client_store(result), duration, start, caption)
+    return (routes_view.route_map(result, gps), routes_view.timeline(result, stretches), routes_view.summary_table(result, use),
+            payload, routes_view.client_store(result), duration, start, caption, routes_view.clock_marks(result),
+            routes_view.highlights(result, use))
 
 
 # The clock, in the browser: the trucks at the clock (the map's last trace), the timeline's cursor and the
@@ -384,7 +389,7 @@ clientside_callback(
         }
         const when = new Date(new Date(store.desde).getTime() + seconds * 1000);
         const clock = when.toLocaleString("es-CL", {weekday: "short", day: "2-digit", month: "2-digit",
-                                                     hour: "2-digit", minute: "2-digit", second: "2-digit"});
+                                                     hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
         return [map, line, clock];
     }
     """,
@@ -420,7 +425,8 @@ clientside_callback(
     """
     function(_n, value, max, speed) {
         const next = Math.min(max, (value || 0) + speed * 0.2);
-        return [next, next >= max];
+        // only the end stops it: writing "false" here would undo a pause pressed during this tick
+        return [next, next >= max ? true : window.dash_clientside.no_update];
     }
     """,
     Output("opp-rec-t", "value", allow_duplicate=True),
@@ -435,9 +441,9 @@ clientside_callback(
 clientside_callback(
     """
     function(disabled) {
-        return disabled === false ? "⏸" : "▶";
+        return disabled === false ? "fas fa-pause" : "fas fa-play";
     }
     """,
-    Output("opp-rec-play", "children"),
+    Output("opp-rec-play-icon", "className"),
     Input("opp-rec-tick", "disabled"),
 )

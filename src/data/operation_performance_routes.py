@@ -36,6 +36,11 @@ VEL_MOVIMIENTO = 2.0       # km/h; bajo esto el camión cuenta como detenido (mi
 ESTADOS = {"cargado": 1, "vacío": 2}   # 0: sin dato o fuera de una pasada
 PAYLOAD_CARGADO_T = 20.0  # sobre esto el camión va cargado (el pesaje vacío marca 0 t)
 HORA_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$")
+# What a truck does at each moment, in the order it is drawn. The stops keep GPS Analytics' type.
+MOVIENDO = ("cargado", "vacio", "movimiento")
+DETENCIONES = ("carga", "descarga", "espera", "otra")
+TIPOS = MOVIENDO + DETENCIONES + ("detenido",)
+IMPRODUCTIVO = ("espera", "otra", "detenido")     # stopped, and neither loading nor dumping
 CARPETA_RE = re.compile(r"^Week(\d{2})Year(\d{4})$")
 
 
@@ -117,6 +122,27 @@ class Recorridos:
             semanas=[dict(carpeta=w["carpeta"], desde=w["desde"].isoformat(timespec="seconds"),
                           hasta=w["hasta"].isoformat(timespec="seconds")) for w in valid],
             unidades=sorted({u for w in valid for u in w["unidades"]}, key=_natural))
+
+    def activos(self, hora, horizonte_min) -> pd.Series:
+        """Signals with a valid position of each truck in the window, the most first: which trucks are worth asking for."""
+        start, end = ventana(hora, horizonte_min)
+        found = [pd.read_parquet(w["ruta"], columns=["unidad", "lat", "lon", "gps_fresco"], filters=[("t", ">=", start), ("t", "<=", end)])
+                 for w in self.index() if w["desde"] is not None and w["desde"] <= end and w["hasta"] >= start]
+        found = [f.loc[f["lat"].notna() & f["lon"].notna() & f["gps_fresco"].fillna(True).astype(bool), "unidad"] for f in found]
+        return pd.concat(found).astype(str).value_counts() if found else pd.Series(dtype=int)
+
+    def sugerencia(self, desde, hasta, hora, horizonte_min, unidad=None):
+        """(day, trucks) to open with: the last day of the span with, in that window, at least half of the trucks of
+        its busiest day; up to EQUIPOS_MAX trucks, the asked one and then those with the most signals."""
+        days = [d.date() for d in pd.date_range(pd.Timestamp(desde).normalize(), pd.Timestamp(hasta).normalize())]
+        active = {d: self.activos(f"{d.isoformat()}T{hora}", horizonte_min) for d in days}
+        most = max((len(a) for a in active.values()), default=0)
+        if not most:
+            return None, []
+        day = max(d for d, a in active.items() if 2 * len(a) >= most)
+        units = active[day].index.tolist()
+        units.sort(key=lambda u: u != unidad)                      # stable: the asked truck first, then by signals
+        return day, sorted(units[:EQUIPOS_MAX], key=_natural)
 
     # --- consulta ------------------------------------------------------------------------------------
     def consultar(self, unidades, hora, horizonte_min):
@@ -253,6 +279,51 @@ def trips(t, secs, lat, lon, payload, step, cut):
                         km_cargado=float(step[i + 1: j + 1].sum() / 1000)))
         i = j + 1
     return out
+
+
+def _tipo(e: dict, i: int) -> str:
+    s = e["t"][i]
+    for d in e["detenciones"]:
+        if d["s"] <= s <= d["s"] + d["segundos"]:
+            return d["tipo"] if d["tipo"] in DETENCIONES else "otra"
+    if e["v"][i] < VEL_MOVIMIENTO:
+        return "detenido"
+    return {1: "cargado", 2: "vacio"}.get(e["estado"][i], "movimiento")
+
+
+def intervalos(result) -> pd.DataFrame:
+    """What each truck did, one row per stretch of the same kind (TIPOS): `unidad`, `tipo`, `inicio` (s of the
+    window) and `segundos`. A signal gap belongs to no stretch."""
+    rows = []
+    for e in (result or {}).get("equipos", []):
+        t, cuts, n = e["t"], set(e["corte"]), len(e["t"])
+        if not n:
+            continue
+        first, kind = 0, _tipo(e, 0)
+        for i in range(1, n + 1):
+            new = _tipo(e, i) if i < n else None
+            if new != kind or i in cuts:
+                end = t[i] if i < n and i not in cuts else t[i - 1]
+                if end > t[first]:
+                    rows.append((e["unidad"], kind, t[first], end - t[first]))
+                first, kind = i, new
+    return pd.DataFrame(rows, columns=["unidad", "tipo", "inicio", "segundos"])
+
+
+def uso_del_tiempo(result, stretches=None) -> pd.DataFrame:
+    """Per truck with signal: minutes of each kind, minutes with signal (`total`), those stopped without loading or
+    dumping (`improductivo`) and their share (`parte`); the largest share first. `suficiente`: a quarter of the
+    window or more with signal, so its share can be compared."""
+    stretches = intervalos(result) if stretches is None else stretches
+    if stretches.empty:
+        return pd.DataFrame()
+    out = (stretches.pivot_table(index="unidad", columns="tipo", values="segundos", aggfunc="sum", fill_value=0)
+           .reindex(columns=list(TIPOS), fill_value=0) / 60)
+    out["total"] = out[list(TIPOS)].sum(axis=1)
+    out["improductivo"] = out[list(IMPRODUCTIVO)].sum(axis=1)
+    out["parte"] = out["improductivo"] / out["total"]
+    out["suficiente"] = out["total"] >= 0.25 * abs(result["horizonte_min"])
+    return out.reset_index().sort_values(["suficiente", "parte"], ascending=False).reset_index(drop=True)
 
 
 @lru_cache(maxsize=8)

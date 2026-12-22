@@ -361,3 +361,7 @@
 .opp-trend__headline { font-size: 1.15rem; font-weight: 700; line-height: 1.4; }
 .opp-trend__detail { font-size: 0.85rem; }
 .opp-trend__reading { border-left: 6px solid #cbd2d9; border-radius: 8px; padding: 10px 14px; font-size: 0.9rem; }
+.opp-rec__button { width: 42px; height: 38px; padding: 0; }
+.opp-rec__unit { margin-right: 10px; }
+.opp-rec__use { display: flex; width: 100%; min-width: 220px; height: 18px; border-radius: 3px; overflow: hidden; }
+.opp-rec__details summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; padding: 6px 0; }
