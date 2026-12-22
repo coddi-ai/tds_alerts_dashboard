@@ -30,3 +30,13 @@ def test_emin_without_type_excludes_all():
     frame = pd.DataFrame({"id": [1, 2]})
     assert scope_alerts(frame, " EMIN ").empty
     assert len(scope_alerts(frame, "ENEX")) == 2
+
+def test_emin_query_with_no_mechanical_alerts(tmp_path):
+    import json
+
+    path = tmp_path / "alerts" / "golden" / "emin" / "consolidated_alerts.csv"
+    path.parent.mkdir(parents=True)
+    pd.DataFrame({"Timestamp": ["2026-01-01"], "tipo_alerta": ["Operacional"]}).to_csv(path, index=False)
+    result = json.loads(DashboardDataRepository(tmp_path).query_alerts("EMIN"))
+    assert result["total"] == 0
+    assert result["records"] == []

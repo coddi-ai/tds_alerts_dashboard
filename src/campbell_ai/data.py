@@ -2157,13 +2157,16 @@ class DashboardDataRepository:
         trigger_col = self._resolve_column(frame, ("Trigger_type", "Trigger", "trigger_type"))
         trigger_var_col = self._resolve_column(frame, ("Trigger_Var", "Trigger", "trigger_var"))
         alert_id_col = self._resolve_column(frame, ("FusionID", "AlertID", "alert_id"))
-        frame, dates, window = self.filter_date_window(
-            frame,
-            date_col,
-            days=days,
-            start_date=start_date,
-            end_date=end_date,
-        )
+        if frame.empty and str(client).strip().lower() == 'emin':
+            dates, window = None, {"mode": "unavailable"}
+        else:
+            frame, dates, window = self.filter_date_window(
+                frame,
+                date_col,
+                days=days,
+                start_date=start_date,
+                end_date=end_date,
+            )
         windowed = frame
         if unit_id and unit_col:
             frame = self._filter_unit(frame, unit_col, unit_id)
