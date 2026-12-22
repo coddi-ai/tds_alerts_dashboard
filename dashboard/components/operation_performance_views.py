@@ -652,11 +652,122 @@ def _checked_summary(checked: dict) -> str:
 
 
 def unit_causes(data: op.WeekData, unit: Optional[str]) -> html.Div:
-    """The possible causes of the unit chosen at the top of the page: one row each (cause, verdict, the telemetry and oil evidence, since when, and the pipeline's note), with how
-    many hypotheses were checked below."""
+    """The possible causes of the unit chosen at the top of the page. First the engine causes (OP-PE
+    `verificacion`): one row each (cause, verdict, the telemetry and oil evidence, since when, and the pipeline's
+    note), with how many hypotheses were checked below. Then, when GPS Analytics published the week's modes, a
+    second table with the operational causes (`operational_causes`)."""
+    mechanical = _mechanical_causes(data, unit)
+    if data.modos is None:
+        return mechanical
+    return html.Div([
+        html.H6(t("opp.causes.mechanical.title"), className="opp-causes__section-title"),
+        mechanical,
+        html.H6(t("opp.causes.operational.title"), className="opp-causes__section-title mt-4"),
+        operational_causes(data, unit),
+    ])
+
+
+def _mechanical_causes(data: op.WeekData, unit: Optional[str]) -> html.Div:
     if data.verificacion is None:
         return html.P(t("opp.causes.not_verified"), className="text-muted mb-0")
     return html.Div(_unit_causes_body(data, unit))
+
+
+# --- Operational causes (GPS Analytics `modos_unidad`) -----------------------------------------------------
+# Verdict: can the loss be put down to the mode? Sí red, Revisar en terreno amber, No and Sin datos neutral.
+OPERATIONAL_VERDICT_TONE = {op.OP_SI: SEVERITY_TIERS["alto"], op.OP_REVISAR: SEVERITY_TIERS["atencion"]}
+OPERATIONAL_VERDICT_KEY = {op.OP_SI: "si", op.OP_REVISAR: "revisar", op.OP_NO: "no", op.OP_SIN_DATOS: "sin_datos"}
+
+
+def operational_chip(verdict) -> html.Span:
+    tone = OPERATIONAL_VERDICT_TONE.get(verdict, NEUTRAL)
+    key = OPERATIONAL_VERDICT_KEY.get(verdict, "sin_datos")
+    return html.Span(t(f"opp.causes.operational.verdict.{key}"), className="kpi-chip opp-causes__verdict",
+                     style={"background": tone["bg"], "color": tone["text"], "borderColor": tone.get("border")},
+                     title=t(f"opp.causes.operational.verdict.{key}.help"))
+
+
+def _number(row, name) -> Optional[float]:
+    value = pd.to_numeric(row.get(name), errors="coerce")
+    return None if pd.isna(value) else float(value)
+
+
+def _lines(*lines) -> html.Div:
+    return html.Div([html.Div(x) for x in lines if x], className="opp-causes__evidence")
+
+
+def operational_causes(data: op.WeekData, unit: Optional[str]) -> html.Div:
+    """One row per operational mode of the unit (GPS Analytics): the verdict and, instead of telemetry and oil,
+    the evidence of the mode: its time, what it loses against the fleet, where it stands among the trucks of its
+    model, what it slows down (the climb speed or the cycles) and since which week."""
+    if not unit:
+        return html.P(t("opp.causes.select_unit"), className="text-muted mb-0")
+    modes = op.unit_operational_causes(data.modos, unit)
+    if modes.empty:
+        return html.P(t("opp.causes.operational.unit_missing", unit=unit), className="text-muted mb-0")
+    since = op.operational_since(data.client, data.week, unit)
+    header = html.Tr([
+        html.Th(t("opp.causes.col.cause"), className="oil-col-left"),
+        html.Th(t("opp.causes.col.verdict")),
+        html.Th(t("opp.causes.operational.col.time"), className="oil-col-left"),
+        html.Th(t("opp.causes.operational.col.loss"), className="oil-col-left"),
+        html.Th(t("opp.causes.operational.col.rank"), className="oil-col-left"),
+        html.Th(t("opp.causes.col.since"), className="oil-col-left"),
+    ])
+    body = []
+    for _, row in modes.iterrows():
+        mode, verdict = row["modo"], row["veredicto"]
+        hours, minutes = _number(row, "horas_observadas"), _number(row, "minutos")
+        share = minutes / 60 / hours * 100 if hours and minutes is not None else None
+        time = _lines(t("opp.causes.operational.time", hours=fmt((minutes or 0) / 60, 1), pct=fmt(share, 0)),
+                      t("opp.causes.operational.events", n=int(_number(row, "n_eventos") or 0),
+                        what=t(f"opp.causes.operational.unit.{'tramos' if mode.startswith('movimiento_') else 'detenciones'}")))
+        loss = _lines(
+            t("opp.causes.operational.lost", minutes=fmt(_number(row, "minutos_perdidos"), 0),
+              rate=fmt(_number(row, "perdidos_por_hora"), 1)),
+            t("opp.causes.operational.fleet", rate=fmt(_number(row, "perdidos_por_hora_flota_p50"), 1),
+              top=fmt(_number(row, "perdidos_por_hora_flota_p80"), 1)),
+            t("opp.causes.operational.excess", minutes=fmt(_number(row, "minutos_exceso"), 0))
+            if (_number(row, "minutos_exceso") or 0) >= 1 else t("opp.causes.operational.no_excess"),
+        )
+        # `rango_flota` is the unit's percentile rank among the trucks compared (1 = the one that loses most).
+        rank, n = _number(row, "rango_flota"), int(_number(row, "unidades_flota") or 0)
+        rank_text = (t("opp.causes.operational.rank", k=max(1, n - int(round(rank * n)) + 1), n=n)
+                     if rank is not None and n else t("opp.causes.operational.rank_missing"))
+        start = since.get(mode)
+        if verdict in (op.OP_SI, op.OP_REVISAR) and start is not None:
+            since_cell = (t("opp.causes.operational.since", n=start.number) if start != data.week
+                          else t("opp.causes.operational.this_week"))
+        else:
+            since_cell = html.Span("—", className="oil-cell-empty")
+        cause = [html.Span(t(f"opp.causes.mode.{mode}"), title=t(f"opp.causes.mode.{mode}.help")),
+                 html.Div(t(f"opp.causes.mode.{mode}.help"), className="opp-causes__note"),
+                 html.Div(t("opp.causes.operational.affects",
+                            what=t(f"opp.causes.operational.affects.{op.MODE_AFFECTS.get(mode, 'ciclo')}")),
+                          className="opp-causes__affects")]
+        body.append(html.Tr([
+            html.Th(cause, scope="row", className="oil-col-left"),
+            html.Td(operational_chip(verdict), className="oil-col-center"),
+            html.Td(time, className="oil-col-left"),
+            html.Td(loss, className="oil-col-left"),
+            html.Td(rank_text, className="oil-col-left"),
+            html.Td(since_cell, className="oil-col-left"),
+        ], className="opp-causes__op-row"
+                    + (" opp-causes__row--quiet" if verdict in (op.OP_NO, op.OP_SIN_DATOS) else "")))
+    table = html.Div(
+        html.Table([html.Thead(header), html.Tbody(body)], className="oil-table opp-causes__table opp-causes__table--operational",
+                   **{"aria-label": t("opp.causes.operational.title")}),
+        className="opp-ftable__scroll",
+    )
+    counts = modes["veredicto"].value_counts()
+    summary = " · ".join([t("opp.causes.operational.checked", n=len(modes))]
+                         + [f"{t('opp.causes.operational.verdict.' + OPERATIONAL_VERDICT_KEY[v])}: {int(counts[v])}"
+                            for v in op.OPERATIONAL_VERDICTS if v in counts])
+    return html.Div([
+        html.P(t("opp.causes.operational.hint"), className="opp-hint mb-2"),
+        table,
+        html.P(summary, className="opp-hint mt-2 mb-0"),
+    ])
 
 
 def _unit_causes_body(data: op.WeekData, unit: Optional[str]):

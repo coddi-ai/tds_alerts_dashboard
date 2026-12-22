@@ -1427,6 +1427,100 @@ def test_unit_causes_callback_follows_the_unit(data_root):
 
 
 # ------------------------------------------------------------------------------------------------
+# Operational causes (GPS Analytics `gps_analytics/WeekNNYearYYYY/modos_unidad.parquet`)
+# ------------------------------------------------------------------------------------------------
+
+def _mode(unit, modo, *, rate, excess, p50=1.0, p80=2.0, hours=40.0, fleet=4, rank=0.5, minutos=120.0):
+    return dict(cliente="testco", semana="", modelo="M1", unidad=unit, modo=modo, agrega=False, minutos=minutos,
+                minutos_perdidos=rate * hours, n_eventos=50, horas_observadas=hours, perdidos_por_hora=rate,
+                perdidos_por_hora_flota_p50=p50, perdidos_por_hora_flota_p80=p80, unidades_flota=fleet,
+                minutos_exceso=excess, rango_flota=rank, destaca=rate >= p80 and excess >= 30)
+
+
+def _modos(week):
+    """T3 loses in loading (Sí) and waiting (both criteria, but waiting needs the field: Revisar); T4 only over
+    the p80 in dumping (Revisar). An aggregate row is never a cause."""
+    rows = [
+        _mode("T3", "carga", rate=3.0, excess=80, rank=1.0),
+        _mode("T3", "espera", rate=2.5, excess=40, rank=0.9),
+        _mode("T3", "movimiento_cargado", rate=0.5, excess=0, rank=0.2),
+        _mode("T4", "descarga", rate=2.2, excess=10, rank=0.85),
+        _mode("T4", "carga", rate=1.0, excess=0, hours=3.0, rank=None),
+        dict(_mode("T3", "movimiento_lento", rate=9.0, excess=200, rank=1.0), agrega=True),
+    ]
+    return pd.DataFrame(rows).assign(semana=op.Week.parse(week).iso)
+
+
+@pytest.fixture
+def modes_root(data_root):
+    base = data_root / "operation-performance" / "testco" / op.GPS_ANALYTICS
+    for folder in ("Week46Year2026", "Week47Year2026"):
+        (base / folder).mkdir(parents=True)
+        _modos(folder).to_parquet(base / folder / "modos_unidad.parquet")
+        (base / folder / "manifest.json").write_text("{}", encoding="utf-8")
+    return data_root
+
+
+def test_operational_verdict_needs_both_criteria():
+    assert op.operational_verdict(_mode("T", "carga", rate=3.0, excess=40)) == op.OP_SI
+    assert op.operational_verdict(_mode("T", "carga", rate=3.0, excess=10)) == op.OP_REVISAR   # only the p80
+    assert op.operational_verdict(_mode("T", "carga", rate=1.5, excess=40)) == op.OP_REVISAR   # only the minutes
+    assert op.operational_verdict(_mode("T", "carga", rate=1.0, excess=0)) == op.OP_NO
+    # GPS alone cannot pin a wait on the truck (it may be a queue): to the field, even with both criteria.
+    assert op.operational_verdict(_mode("T", "espera", rate=3.0, excess=40)) == op.OP_REVISAR
+    assert op.operational_verdict(_mode("T", "carga", rate=3.0, excess=40, hours=2)) == op.OP_SIN_DATOS
+    assert op.operational_verdict(_mode("T", "carga", rate=3.0, excess=40, fleet=2)) == op.OP_SIN_DATOS
+
+
+def test_load_week_reads_the_modes_and_lists_the_unit_ones(modes_root):
+    week47 = op.load_week(CLIENT, op.Week(2026, 47))
+    causes = op.unit_operational_causes(week47.modos, "T3")
+    assert causes["modo"].tolist() == ["carga", "espera", "movimiento_cargado"]     # no aggregate row
+    assert causes["veredicto"].tolist() == [op.OP_SI, op.OP_REVISAR, op.OP_NO]
+    assert causes.set_index("modo").loc["movimiento_cargado", "afecta"] == "iv"
+    assert op.unit_operational_causes(week47.modos, "T2").empty
+    assert set(op.filter_fleet(week47, "F2").modos["unidad"]) == {"T4"}
+    assert op.load_week(CLIENT, op.Week(2026, 48)).modos is None
+
+
+def test_operational_since_follows_the_unbroken_run(modes_root):
+    since = op.operational_since(CLIENT, op.Week(2026, 47), "T3")
+    assert since == {"carga": op.Week(2026, 46), "espera": op.Week(2026, 46)}
+    assert op.operational_since(CLIENT, op.Week(2026, 46), "T3")["carga"] == op.Week(2026, 46)
+
+
+def test_possible_causes_card_has_a_mechanical_and_an_operational_table(modes_root):
+    from dashboard.components import operation_performance_views as views
+    from src.i18n import t
+
+    week47 = op.load_week(CLIENT, op.Week(2026, 47))
+    card = views.unit_causes(week47, "T3")
+    tables = [n for n in _walk(card) if type(n).__name__ == "Table"]
+    assert len(tables) == 2
+    mechanical, operational = tables
+    assert t("opp.causes.col.oil") in str(mechanical) and t("opp.causes.col.oil") not in str(operational)
+    rows = [n for n in _walk(operational) if type(n).__name__ == "Tr"]
+    assert len(rows) == 4                                                   # header + 3 modes
+    text = str(operational)
+    assert t("opp.causes.mode.carga") in text and t("opp.causes.operational.verdict.si") in text
+    assert t("opp.causes.operational.verdict.revisar") in text
+    assert t("opp.causes.operational.excess", minutes="80") in text
+    assert t("opp.causes.operational.since", n=46) in text
+    assert t("opp.causes.operational.affects", what=t("opp.causes.operational.affects.iv")) in text
+    assert t("opp.causes.operational.rank", k=1, n=4) in text
+    assert t("opp.causes.operational.title") in str(card) and t("opp.causes.mechanical.title") in str(card)
+    # The mechanical rows still open their evidence; the operational ones do not.
+    assert len([n for n in _walk(card) if isinstance(getattr(n, "id", None), dict)]) == 2
+    # A unit without modes: the mechanical table and a note.
+    assert t("opp.causes.operational.unit_missing", unit="T1") in str(views.unit_causes(week47, "T1"))
+    # A week without verification but with modes: the note and the operational table.
+    week46 = op.load_week(CLIENT, op.Week(2026, 46))
+    card46 = views.unit_causes(week46, "T3")
+    assert t("opp.causes.not_verified") in str(card46)
+    assert len([n for n in _walk(card46) if type(n).__name__ == "Table"]) == 1
+
+
+# ------------------------------------------------------------------------------------------------
 # The evidence of a cause (back of the "Posibles causas" card), read from gold
 # ------------------------------------------------------------------------------------------------
 

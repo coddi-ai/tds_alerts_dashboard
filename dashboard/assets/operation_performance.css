@@ -264,6 +264,13 @@
 .opp-causes__verdict { border: 1px solid transparent; font-weight: 700; white-space: nowrap; cursor: help; }
 .opp-causes__evidence > div + div { margin-top: 2px; }
 .opp-causes__none { color: #15803d; font-weight: 600; }
+.opp-causes__section-title { font-size: 13px; font-weight: 700; color: var(--oil-text, #0f172a); margin-bottom: 6px; }
+.opp-causes__table--operational td:nth-child(3) { min-width: 140px; }
+.opp-causes__table--operational td:nth-child(4) { min-width: 230px; }
+.opp-causes__table--operational td:nth-child(5) { min-width: 90px; }
+.opp-causes__affects { font-weight: 500; font-size: 11.5px; color: #5b21b6; margin-top: 4px; }
+.opp-causes__row--quiet th, .opp-causes__row--quiet td { color: var(--oil-muted, #475569); }
+.opp-causes__row--quiet th > span:first-child { font-weight: 500; }
 
 /* "Posibles causas" turns over: a row of the table shows its evidence on the back. Only the face on
    show is in the layout, and it comes in with a turn; no 3D transform stays on the charts (Plotly
