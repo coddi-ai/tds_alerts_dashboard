@@ -2103,3 +2103,18 @@ def test_signal_against_its_own_history_says_so_and_draws_its_base():
     [base] = [tr for tr in fig.data if tr.name == t_("opp.cause_detail.own.base")]
     assert list(base.y) == [70.2, 70.2]
     assert charts._signal_title(replace(signal, abnormal=False)).count(t_("opp.cause_detail.own.stable")) == 1
+
+
+def test_the_hover_box_is_dark_on_white_in_every_figure():
+    import re
+    from pathlib import Path
+
+    import plotly.graph_objects as go
+
+    from dashboard.components import operation_performance_charts as charts
+
+    label = charts._style(go.Figure(), height=200).layout.hoverlabel
+    assert (label.font.color, label.bgcolor) == ("#1f2933", "#ffffff")
+    # No figure sets its own: without a text color plotly takes the border's, pale on white.
+    for path in Path(charts.__file__).parent.glob("operation_performance*.py"):
+        assert set(re.findall(r"hoverlabel=(\w+|\{)", path.read_text(encoding="utf-8"))) <= {"HOVER"}, path.name

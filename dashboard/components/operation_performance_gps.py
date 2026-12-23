@@ -17,7 +17,7 @@ import plotly.graph_objects as go
 from dash import html
 
 from dashboard.components.oil_ui import NEUTRAL
-from dashboard.components.operation_performance_charts import _map_layout, _style, empty_figure, fmt
+from dashboard.components.operation_performance_charts import HOVER, _map_layout, _style, empty_figure, fmt
 from dashboard.components.operation_performance_views import _stat, graph
 from shared.severity import SEVERITY_TIERS
 from src.data import operation_performance_gps as gd
@@ -28,7 +28,6 @@ PARTIAL_TONE = {"bg": "#fef9c3", "text": "#854d0e", "border": "#fde68a"}
 SOURCE_TONE = {"bg": "#dcfce7", "text": "#166534", "border": "#bbf7d0"}
 # Loading and dumping are work: amber and green; the reds are the time stopped without either.
 STOP_COLOR = {"carga": "#e09f3e", "descarga": "#2a9d8f", "espera": "#b3261e", "otra": "#dc8d80"}
-HOVER = {"font": {"color": "#1f2933"}, "align": "left"}      # plotly takes the text color from the mark: pale on pale
 # (bar, cell background, cell text) of each class: from well under the median of the model to well over it.
 FUEL_COLOR = {"low2": ("#1f5f8b", "#c5dcea", "#123a56"), "low1": ("#8fb8d0", "#e6f0f6", "#1f4e6e"), "mid": ("#cbd2d9", "#f4f5f7", "#334155"),
               "high1": ("#f0c566", "#fdf0cd", "#6b4a00"), "high2": ("#e07b39", "#f9cfae", "#7a3300"), "high3": ("#b3261e", "#e79a90", "#5c0f0a"),
@@ -465,7 +464,7 @@ def grade_map_figure(cells: Optional[pd.DataFrame], reading: str, base: str = "s
                                 text=texts, hoverinfo="text", showlegend=False))
     _map_layout(fig, cells, base, revision=revision, legend=True)
     fig.update_layout(height=GPS_MAP_HEIGHT, legend={"title": {"text": t(f"opp.gps.reading.{reading}")}},
-                      hoverlabel={"font": {"color": "#1f2933"}, "align": "left"})      # not the invisible marker's color
+                      hoverlabel=HOVER)
     _set_view(fig, _fit(cells["lat"], cells["lon"]))
     return fig
 

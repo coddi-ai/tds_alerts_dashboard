@@ -81,6 +81,12 @@ def _axis(title: Optional[str] = None, **extra) -> dict:
     return axis
 
 
+# The box shown on hover, in every figure and map. Its text color is always set: without it plotly takes the border's
+# (or the mark's), pale on white.
+HOVER = {"bgcolor": "#ffffff", "bordercolor": "#64748b", "align": "left",
+         "font": {"size": 13, "family": FONT_FAMILY, "color": "#1f2933"}}
+
+
 def _style(fig: go.Figure, *, height: int, x: Optional[str] = None, y: Optional[str] = None,
            legend: bool = True, xaxis: Optional[dict] = None, yaxis: Optional[dict] = None) -> go.Figure:
     fig.update_layout(
@@ -94,7 +100,7 @@ def _style(fig: go.Figure, *, height: int, x: Optional[str] = None, y: Optional[
         showlegend=legend,
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.01, "xanchor": "left", "x": 0, "font": {"size": 11}},
         hovermode="closest",
-        hoverlabel={"bgcolor": "#ffffff", "bordercolor": BRAND_AXIS, "font": {"size": 12, "family": FONT_FAMILY}},
+        hoverlabel=HOVER,
         xaxis=_axis(x, **(xaxis or {})),
         yaxis=_axis(y, **(yaxis or {})),
     )
@@ -548,7 +554,7 @@ def _map_layout(fig: go.Figure, segments: pd.DataFrame, base: str, revision: str
     fig.update_layout(
         map={**map_layout, **view}, height=MAP_HEIGHT, margin={"l": 0, "r": 0, "t": 0, "b": 0},
         separators=separators(), font={"family": FONT_FAMILY, "size": 12, "color": INK},
-        hoverlabel={"bgcolor": "#ffffff", "bordercolor": BRAND_AXIS}, showlegend=legend,
+        hoverlabel=HOVER, showlegend=legend,
         legend={"x": 0.01, "y": 0.99, "xanchor": "left", "yanchor": "top", "bgcolor": "rgba(255,255,255,0.88)",
                 "bordercolor": BRAND_AXIS, "borderwidth": 1, "font": {"size": 11},
                 "title": {"text": t("opp.map.legend_demand"), "font": {"size": 11}}},
