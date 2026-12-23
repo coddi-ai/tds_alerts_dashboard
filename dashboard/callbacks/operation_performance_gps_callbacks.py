@@ -300,7 +300,7 @@ def update_trends(signal, unit, client):
     unit = unit if unit in set(summary["unidad"]) else summary.iloc[0]["unidad"]
     caption = t("opp.trend.caption", units=len(summary), days=days["dia"].nunique(), flagged=int((summary["dias_alto"] > 0).sum()))
     return (cards, load.trends_figure(days, signal, summary["unidad"].tolist(), unit), load.trends_legend(signal),
-            load.trends_table(summary, signal, unit), load.trend_reading(summary, signal, unit), load.trend_series(days, signal, unit),
+            load.trends_table(summary, signal, unit), [load.trend_reading(summary, signal, unit), load.trend_series_legend(days, signal, unit)], load.trend_series(days, signal, unit),
             caption, t(f"opp.trend.rule.{signal}", n=gd.MIN_DAY_SECTIONS))
 
 

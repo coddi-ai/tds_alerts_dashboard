@@ -337,12 +337,15 @@ def trends_figure(days: pd.DataFrame, signal: str, units: Sequence[str] = (), se
         fig.add_vline(x=i - 0.5, line={"color": "#94a3b8", "width": 1})
     if selected in y:
         fig.add_shape(type="rect", x0=-0.5, x1=len(dates) - 0.5, y0=y[selected] - 0.5, y1=y[selected] + 0.5, line={"color": BLUE, "width": 2})
-    fig.update_layout(hoverlabel=HOVER, margin={"l": 48, "r": 8, "t": 28, "b": 6})
+    fig.update_layout(hoverlabel=HOVER, margin={"l": 48, "r": 8, "t": TREND_ROW, "b": 6})
     return fig
 
 
+TREND_ROW = 37          # px of a row of the map and of its table (operation_performance.css): side by side, they line up
+
+
 def trends_height(trucks: int) -> int:
-    return 34 + 32 * trucks
+    return TREND_ROW * (trucks + 1) + 6
 
 
 def trends_legend(signal: str) -> html.Div:
@@ -395,6 +398,24 @@ def trend_reading(summary: pd.DataFrame, signal: str, unit: Optional[str]) -> ht
                     style={"background": background, "borderLeftColor": accent, "color": ink})
 
 
+def trend_series_legend(days: pd.DataFrame, signal: str, unit: Optional[str]) -> Optional[html.Div]:
+    """The legend of `trend_series`, outside the figure: inside it, it covered the truck's line in a wide window."""
+    mine = days[days["unidad"] == unit] if not days.empty else days
+    if mine.empty:
+        return None
+    enough = mine["tramos"] >= gd.MIN_DAY_SECTIONS
+    marked = mine[enough & mine["alto"].astype(bool)]
+    items = [("━●━", BLUE, t("opp.trend.reading.unit", unit=unit))]
+    if not marked.empty:
+        items.append(("▲" if marked["tope"].any() else "●", FLAG, t("opp.trend.flagged")))
+    items += [("┅┅", FLAG, t("opp.trend.series_limit")), ("╌╌", "#6b7785", t("opp.trend.series_fleet")),
+              ("■", "#d9dee5", t("opp.trend.series_range"))]
+    if not enough.all():
+        items.append(("○", "#64748b", t("opp.trend.series_few", n=gd.MIN_DAY_SECTIONS)))
+    return html.Div([html.Span([html.Span(mark, className="opp-trend__mark", style={"color": color}, **{"aria-hidden": "true"}), text])
+                     for mark, color, text in items], className="opp-gps__legend mt-3")
+
+
 def trend_series(days: pd.DataFrame, signal: str, unit: Optional[str]) -> go.Figure:
     """The selected truck's days over the fleet's usual range (band) and the limit from which a day is flagged. A day
     with few sections is a hollow point, out of the line: that day the fleet's figure is not reliable either."""
@@ -418,17 +439,18 @@ def trend_series(days: pd.DataFrame, signal: str, unit: Optional[str]) -> go.Fig
                              hovertemplate=f"%{{x|%d-%m}}: %{{y:{value}}}<extra></extra>"))
     marked = enough[enough["alto"].astype(bool)]
     if not marked.empty:
-        fig.add_trace(go.Scatter(x=marked["dia"], y=marked["valor"], mode="markers", name=t("opp.trend.flagged"), hoverinfo="skip",
+        fig.add_trace(go.Scatter(x=marked["dia"], y=marked["valor"], mode="markers", cliponaxis=False, name=t("opp.trend.flagged"), hoverinfo="skip",
                                  marker={"color": FLAG, "size": 11, "symbol": ["triangle-up" if v else "circle" for v in marked["tope"]],
                                          "line": {"color": "#ffffff", "width": 1}}))
     if not few.empty:
         fig.add_trace(go.Scatter(x=few["dia"], y=few["valor"], mode="markers", name=t("opp.trend.series_few", n=gd.MIN_DAY_SECTIONS),
                                  marker={"color": "#94a3b8", "size": 8, "symbol": "circle-open", "line": {"width": 1.5}},
                                  hovertemplate=f"%{{x|%d-%m}}: %{{y:{value}}}<extra></extra>"))
-    axis = {"rangemode": "tozero"}
+    highest = max([v for v in (limits["limite"].max(), mine["valor"].max()) if pd.notna(v)], default=1.0)
+    axis = {"range": [-0.03 * highest, 1.1 * highest], "zeroline": False}       # room for the marks at 0 and at the ceiling
     if signal == "freno_p95" and not enough.empty:                              # a cold day with few sections does not set the scale
         axis = {"range": [min(limits["bajo"].min(), enough["valor"].min()) - 5, max(limits["limite"].max(), enough["valor"].max()) + 5]}
     _style(fig, height=300, y=t(f"opp.trend.short.{signal}") + ("" if signal in gd.SLIP else " (°C)"),
            xaxis={"tickformat": "%d-%m", "dtick": 7 * 86400000, "tick0": "2026-01-05"}, yaxis=axis)
-    fig.update_layout(hoverlabel=HOVER)
+    fig.update_layout(hoverlabel=HOVER, showlegend=False, margin={"t": 12, "b": 28})
     return fig

@@ -188,10 +188,10 @@ def _trend_card(gps: gd.GpsData) -> dbc.Card:
         html.Div(load.signal_cards(overview, signal), id="opp-trend-cards"),
         html.P(id="opp-trend-rule", className="opp-hint mb-2"),
         dbc.Row([
-            dbc.Col([_graph("opp-trend-days", config=plain), html.Div(id="opp-trend-legend")], xs=12, xl=6),
-            dbc.Col(html.Div(id="opp-trend-table"), xs=12, xl=6)], className="g-3"),
+            dbc.Col([_graph("opp-trend-days", scroll="x", config=plain), html.Div(id="opp-trend-legend")], xs=12, xxl=6),
+            dbc.Col(html.Div(id="opp-trend-table"), xs=12, xxl=6)], className="g-3"),
         html.Div(id="opp-trend-reading", className="mt-3"),
-        views.graph("opp-trend-series", config=plain),
+        views.graph("opp-trend-series", scroll="x", config=plain),
     ]
     return views.panel_card(t("opp.panel.slip.title"), t("opp.panel.slip.question"), html.Div(body),
                             caption=parts.source_badge(gps, html.Span(id="opp-trend-caption")), how_to_read=t("opp.panel.slip.how"),

@@ -331,6 +331,9 @@ def test_trend_and_unit_callbacks(folder):
     assert figure.data and series.data and caption and rule and "9" in _text(table) and "9" in _text(reading)
     assert len([n for n in _walk(cards) if isinstance(getattr(n, "id", None), dict)]) == 1         # only the signals with days
     assert list(figure.layout.yaxis.ticktext)[-1] == "<b>9</b>"                # the worst truck, on top and selected
+    assert series.layout.showlegend is False and "▲" in _text(reading)        # its legend never covers the line
+    low, high = series.layout.yaxis.range
+    assert low < 0 and high > 1.6                                              # the marks at 0 and at the ceiling fit
     assert cb.update_trends("freno_p95", None, CLIENT)[3] == ""                # a signal without days
     assert _text(cb.update_unit_gps("9", CLIENT)) and _text(cb.update_unit_gps("99", CLIENT))
 

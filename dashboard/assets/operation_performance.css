@@ -352,7 +352,15 @@
 .opp-fuel__extra { font-weight: 600; }
 .opp-fuel__badge { display: inline-block; min-width: 26px; padding: 1px 6px; border-radius: 10px; font-size: 0.75rem; font-weight: 700; }
 /* Patinaje y frenos */
-.opp-trend__cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 10px; }
+.opp-trend__cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 10px; }
+@media (max-width: 1199.98px) { .opp-trend__cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 575.98px) { .opp-trend__cards { grid-template-columns: minmax(0, 1fr); } }
+/* The map of days and its table share the height of their rows (TREND_ROW); on a phone they scroll instead of shrinking. */
+#opp-trend-table .oil-table tr { height: 37px; }
+#opp-trend-table .oil-table th, #opp-trend-table .oil-table td { padding-top: 0; padding-bottom: 0; white-space: nowrap; }
+#opp-trend-days { min-width: 600px; }
+#opp-trend-series { min-width: 520px; }
+.opp-trend__mark { margin-right: 6px; font-weight: 700; letter-spacing: -1px; }
 .opp-trend__card { text-align: left; border: 1px solid transparent; border-left: 6px solid #cbd2d9; border-radius: 8px; padding: 12px 14px; }
 .opp-trend__card:hover { filter: brightness(0.97); }
 .opp-trend__card:focus-visible { outline: 3px solid #1f5f8b; outline-offset: 2px; }
