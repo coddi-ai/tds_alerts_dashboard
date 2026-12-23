@@ -9,7 +9,8 @@ fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **
 combustible y frenos y Recorridos, que salen de GPS Analytics (ver "Vistas de GPS Analytics").
 
 - **Flota** (la decisión): los **indicadores de la semana** (desempeño ligado a la operación, con su
-  color contra las semanas anteriores); una tarjeta a todo el ancho con un selector de vista: el
+  color contra las semanas anteriores); **Qué revisar primero** (los camiones con señales en más áreas a la
+  vez; ver "Reglas"); una tarjeta a todo el ancho con un selector de vista: el
   **scatter litros/km vs IV contra la curva, con el radio según las alertas** (vista principal; eje
   horizontal en un desplegable: litros/km —por defecto, si GPS Analytics los publicó—, carga de motor
   cargado, payload medio (CDA) o distancia en rampa; eje vertical siempre el IV contra la curva, con
@@ -316,6 +317,21 @@ con la carga nominal de ficha.
 - **Por unidad** (`unit_operation`, tabla de fondo de mina y ficha): viajes, km y horas subiendo
   cargado, carga de motor mediana en la población base (`carga_motor_pct_media`) y pérdida por viaje
   (s). Carga alta con IV bajo apunta al motor/propulsión; carga baja con IV bajo, a operación o derrateo.
+- **Qué revisar primero** (`operation_performance_priority.py`). Junta por camión las señales que ya muestran las
+  otras pestañas, en cinco áreas; no lee archivos ni crea datos. Las señales de un área cuentan una vez:
+
+  | Área | Señal | De dónde sale |
+  |---|---|---|
+  | Velocidad | decisión Revisar; bajo sus pares en todo el período (confirmado, o por confirmar); lento en su red ≥ 10 puntos más que su modelo | semana; `vista_camion`; `ficha_camion` |
+  | Motor | causa Confirmada o Apoyada; hallazgo en aceite (preventiva) | `verificacion` de la semana |
+  | Consumo | L/km ≥ +5 % sobre la mediana de su modelo | `consumo_camion` |
+  | Carga | ≥ 20 % de sus viajes sobre 110 % de la carga de ficha (el doble de lo que admite 10/10/20) | `viajes` |
+  | Patinaje y frenos | estado "marcado" (3 días marcados o más) | `tendencias` |
+
+  Orden: más áreas; luego más áreas con una señal fuerte (no "por confirmar" ni preventiva); luego menor IV
+  relativo. Un área sin datos del cliente no se muestra (Capstone: Carga ni Patinaje y frenos). Solo la decisión y
+  el motor siguen la semana elegida; el resto es del período. **Umbrales y orden provisorios, por validar con
+  Operaciones**: dice dónde mirar, no prueba una falla. La carga usa el objetivo de ficha, no el que se escriba en Carga.
 - **Estrés operacional** (`unit_stress`: scatter y tabla de la pestaña Flota; las figuras de
   desempeño según la carga y de ranking de una variable quedan fuera de la página). Por unidad, solo las
   señales que el cliente tiene: viajes, km en rampa (toda pasada), carga (payload medio por viaje en
@@ -396,6 +412,7 @@ IV / mediana de la flota en la misma rampa (es el que decide). **HP en pendiente
 | `src/data/operation_performance_gps.py`, `operation_performance_routes.py` | Tablas del período de GPS Analytics y sus reglas; consulta de Recorridos |
 | `dashboard/components/operation_performance_gps.py`, `_load.py`, `_routes.py` | Figuras y tablas de Caminos, ficha GPS y supuestos; de Carga; de Recorridos |
 | `dashboard/tabs/tab_operation_performance_gps.py`, `dashboard/callbacks/operation_performance_gps_callbacks.py` | Layout y callbacks de esas pestañas; se llenan al abrirlas |
+| `src/data/operation_performance_priority.py`, `dashboard/components/operation_performance_priority.py` | Qué revisar primero: reglas y tarjeta (`tests/test_operation_performance_priority.py`) |
 | `tests/test_operation_performance_gps.py`, `tests/test_operation_performance_routes.py` | Pruebas de esas vistas |
 | `tests/test_operation_performance.py` | Reglas, figuras, layout, callbacks y registro |
 

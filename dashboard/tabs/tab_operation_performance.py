@@ -6,13 +6,14 @@ pit and which ones are reviewed, and why. Five views, the last three in tab_oper
     Flota (the decision for the whole fleet)
         1. the week in figures that tie performance to the operation (minutes lost, engine hours at
            high load, IV per km climbed, km climbed loaded);
-        2. engine load on loaded climbs against IV (or the payload, or the distance on ramps), one
+        2. which trucks to review first: the signals of every view, by area; a click opens the truck's evidence;
+        3. engine load on loaded climbs against IV (or the payload, or the distance on ramps), one
            bubble per unit, or the table of who goes to the bottom of the pit; for a client with a
            window of weeks (Capstone: 2) both read the window (op.fleet_window): unit, decision, load and
            relative IV pinned on the left, the other operation figures behind a "Más variables" button
            (the table scrolls both ways, like the oil monitor's "Estado por Componente y Máquina"). A
            click on a unit in either opens its evidence;
-        3. the map, demand and performance in one figure: the real GPS path of the busiest climb
+        4. the map, demand and performance in one figure: the real GPS path of the busiest climb
            ramps over satellite imagery, a band as steep as each 100 m (wider and darker = more
            demanding) under the path colored by the fleet's IV on that ramp or by its speed on each
            100 m (chosen in a dropdown; a click selects the ramp), next to one box per truck on the
@@ -51,6 +52,7 @@ import dash_bootstrap_components as dbc
 from dash import dcc, html
 
 from dashboard.components import operation_performance_charts as charts
+from dashboard.components import operation_performance_priority as priority
 from dashboard.components import operation_performance_views as views
 from dashboard.tabs import tab_operation_performance_gps as gps_tab
 from src.data import operation_performance as op
@@ -125,6 +127,7 @@ def _fleet_view(data: op.WeekData, unit: Optional[str], all_fleets: bool = True)
     baseline = op.kpi_baseline(data.client, data.week, fleet)
     children = [
         views.kpi_row(op.week_kpis(data.camiones, data.pasadas), data.measured_payload, baseline),
+        priority.priority_card(data, gd.load_gps(data.client)),
         _fleet_card(window, stress),
         dbc.Row([
             dbc.Col(_map_card(), xs=12, xl=6),

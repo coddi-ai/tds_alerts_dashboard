@@ -29,6 +29,7 @@ from dash.exceptions import PreventUpdate
 from dashboard.callbacks import operation_performance_gps_callbacks  # noqa: F401  (registers its callbacks)
 from dashboard.components import operation_performance_charts as charts
 from dashboard.components import operation_performance_views as views
+from dashboard.components.operation_performance_priority import UNIT_BUTTON
 from dashboard.components.source_status import render_service_data_sources
 from dashboard.tabs import tab_operation_performance as tab
 from src.data import operation_performance as op
@@ -216,6 +217,24 @@ def select_unit(click, _unit_clicks, options):
     else:
         unit = _clicked_unit(click)
     if not unit or unit not in {o["value"] for o in options or []}:
+        raise PreventUpdate
+    return unit, "unidad"
+
+
+@callback(
+    Output("opp-unit", "value", allow_duplicate=True),
+    Output("opp-view-tabs", "value", allow_duplicate=True),
+    Input({"type": UNIT_BUTTON, "unit": ALL, "place": ALL}, "n_clicks"),
+    State("opp-unit", "options"),
+    prevent_initial_call=True,
+)
+def open_priority_unit(_clicks, options):
+    """A truck of "Qué revisar primero" (its card or its row) opens its evidence."""
+    trigger = ctx.triggered_id
+    if not isinstance(trigger, dict) or not (ctx.triggered and ctx.triggered[0].get("value")):     # drawn, not clicked
+        raise PreventUpdate
+    unit = trigger.get("unit")
+    if unit not in {o["value"] for o in options or []}:
         raise PreventUpdate
     return unit, "unidad"
 

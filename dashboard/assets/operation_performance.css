@@ -373,3 +373,9 @@
 /* A redrawn responsive figure gets height 100% of a parent without height (0 px) when the window changes size: its
    first layer stays in the flow, so the figure always keeps its own height. */
 .opp-panel .js-plotly-plot .svg-container > .main-svg:first-child { position: static !important; display: block; }
+/* Qué revisar primero */
+#opp-priority-card .opp-trend__card { display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; }
+.opp-priority__reasons { margin: 6px 0 0; padding-left: 1.1rem; font-size: 0.85rem; line-height: 1.45; }
+#opp-priority-card .oil-table tbody th { vertical-align: top; }
+#opp-priority-card .oil-table td { vertical-align: top; white-space: normal; min-width: 130px; }
+#opp-priority-card .oil-table td:first-child { min-width: 0; }
