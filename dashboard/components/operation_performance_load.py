@@ -7,15 +7,13 @@ from __future__ import annotations
 
 from typing import Dict, Optional, Sequence
 
-import dash_bootstrap_components as dbc
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from dash import html
 
-from dashboard.components.oil_ui import kpi_tile
 from dashboard.components.operation_performance_charts import _style, empty_figure, fmt
-from dashboard.components.operation_performance_gps import cell, chip, legend_row, missing, pct, signed, table, week_label
+from dashboard.components.operation_performance_gps import FUEL_COLOR, HOVER, ORANGE_RGB, cell, chip, highlight, highlights, legend_row, missing, pct, shade, signed, table, week_label
 from shared.severity import SEVERITY_TIERS
 from src.data import operation_performance as op
 from src.data import operation_performance_gps as gd
@@ -23,7 +21,7 @@ from src.i18n import t
 
 LOAD_BUTTON, TREND_BUTTON = "opp-load-unit-btn", "opp-trend-unit-btn"      # pattern id types of the tables' units
 RED, ORANGE, BLUE, LIGHT = "#c8553d", "#e09f3e", "#1f5f8b", "#a9c4d6"
-HOVER = {"font": {"color": "#1f2933"}, "align": "left"}      # plotly takes the text color from the mark: pale on pale
+RED_RGB = "179,38,30"
 BAND_COLOR = {"b1": LIGHT, "b2": BLUE, "b3": ORANGE, "b4": RED}
 
 
@@ -36,17 +34,22 @@ def _unit_button(kind: str, unit: str) -> html.Button:
 # Load per trip
 # ------------------------------------------------------------------------------------------------
 
-def load_tiles(rule: Optional[dict]) -> dbc.Row:
+def load_tiles(rule: Optional[dict], rules: Optional[Dict[str, dict]] = None) -> html.Div:
+    """The three limits of the rule, green when met; and how many trucks meet it, with the one that overloads the most."""
     if rule is None:
-        return dbc.Row()
+        return html.Div()
     tiles = [
-        (t("opp.load.kpi.mean"), f"{fmt(rule['media'], 0)} t", t("opp.load.kpi.mean_caption", pct=pct(rule["media_rel"])),
-         "fa-weight-hanging", rule["falla_media"]),
-        (t("opp.load.kpi.over110"), pct(rule["sobre110"], 1), t("opp.load.kpi.over110_caption"), "fa-arrow-trend-up", rule["falla_110"]),
-        (t("opp.load.kpi.over120"), fmt(rule["sobre120"], 0), t("opp.load.kpi.over120_caption"), "fa-triangle-exclamation", rule["falla_120"]),
+        highlight("high1" if rule["falla_media"] else "ok", t("opp.load.kpi.mean"), None, f"{fmt(rule['media'], 0)} t",
+                  t("opp.load.kpi.mean_caption", pct=pct(rule["media_rel"]))),
+        highlight("high2" if rule["falla_110"] else "ok", t("opp.load.kpi.over110"), None, pct(rule["sobre110"], 1), t("opp.load.kpi.over110_caption")),
+        highlight("high3" if rule["falla_120"] else "ok", t("opp.load.kpi.over120"), None, fmt(rule["sobre120"], 0), t("opp.load.kpi.over120_caption")),
     ]
-    return dbc.Row([dbc.Col(kpi_tile(label, value, icon=icon, caption=caption, tier="alto" if fails else "bajo"), xs=12, sm=4)
-                    for label, value, caption, icon, fails in tiles], className="g-3 mb-3")
+    if rules and len(rules) > 1:
+        meet = sum(r["cumple"] for r in rules.values())
+        worst = max(rules, key=lambda u: rules[u]["sobre110"])
+        tiles.append(highlight("ok" if meet == len(rules) else "mid", t("opp.load.kpi.meet"), None, t("opp.load.kpi.meet_value", n=meet, total=len(rules)),
+                               t("opp.load.kpi.meet_caption", unit=worst, pct=pct(rules[worst]["sobre110"], 1))))
+    return highlights(tiles)
 
 
 BIN_T = 5
@@ -96,19 +99,28 @@ def _failures(rule: dict) -> str:
     return " · ".join(p for p in parts if p)
 
 
+def _limit_cell(text: str, fails: bool, tone: str) -> html.Td:
+    _bar, background, ink = FUEL_COLOR[tone]
+    return cell(text, style={"background": background, "color": ink} if fails else None)
+
+
 def load_table(rules: Dict[str, dict], fuel: pd.DataFrame, selected: Optional[str]) -> html.Div:
-    """One row per truck against the 10/10/20 rule; a flag marks the weeks its scale was discarded."""
+    """One row per truck against the 10/10/20 rule, the one with the most trips over 110 % first; a flag marks the
+    weeks its scale was discarded."""
     doubtful = {} if fuel.empty else dict(zip(fuel["unidad"], fuel["semanas_pesaje_dudoso"].fillna("")))
     rows = []
-    for unit, rule in rules.items():
+    most120 = max([r["sobre120"] for r in rules.values()] or [0]) or 1
+    for unit, rule in sorted(rules.items(), key=lambda item: (-item[1]["sobre110"], -item[1]["sobre120"])):
         weeks = str(doubtful.get(unit) or "")
         flag = html.Span(" ⚑", title=t("opp.load.doubtful", weeks=", ".join(week_label(w) for w in weeks.split(","))), className="opp-gps__help") if weeks else None
         verdict = (chip(t("opp.load.ok"), SEVERITY_TIERS["bajo"]) if rule["cumple"]
                    else chip(t("opp.load.not_ok"), SEVERITY_TIERS["alto"], _failures(rule)))
         rows.append(html.Tr([
             html.Th([_unit_button(LOAD_BUTTON, unit), flag], scope="row", className="oil-col-left"),
-            cell(fmt(rule["viajes"], 0)), cell(f"{fmt(rule['media'], 0)} t ({pct(rule['media_rel'])})"),
-            cell(_bands_bar(rule["bandas"]), "center"), cell(pct(rule["sobre110"], 1)), cell(fmt(rule["sobre120"], 0)),
+            cell(fmt(rule["viajes"], 0)), _limit_cell(f"{fmt(rule['media'], 0)} t ({pct(rule['media_rel'])})", rule["falla_media"], "high1"),
+            cell(_bands_bar(rule["bandas"]), "center"),
+            cell(pct(rule["sobre110"], 1), style=shade(ORANGE_RGB, 1.6 * rule["sobre110"]) if rule["falla_110"] else None),
+            cell(fmt(rule["sobre120"], 0), style=shade(RED_RGB, rule["sobre120"] / most120) if rule["falla_120"] else None),
             cell(verdict, "center"),
         ], className="is-selected" if unit == selected else None))
     return table([(t("opp.gps.col.unit"), "left"), (t("opp.load.col.trips"), "right"), (t("opp.load.col.mean"), "right"),
@@ -121,9 +133,6 @@ def load_table(rules: Dict[str, dict], fuel: pd.DataFrame, selected: Optional[st
 # ------------------------------------------------------------------------------------------------
 
 FUEL_DECIMALS = {"l_h": 0, "l_km": 2, "l_ciclo": 0, "l_t": 3}
-# (bar, cell background, cell text) of each class: from well under the median of the model to well over it.
-FUEL_COLOR = {"low2": ("#1f5f8b", "#c5dcea", "#123a56"), "low1": ("#8fb8d0", "#e6f0f6", "#1f4e6e"), "mid": ("#cbd2d9", "#f4f5f7", "#334155"),
-              "high1": ("#f0c566", "#fdf0cd", "#6b4a00"), "high2": ("#e07b39", "#f9cfae", "#7a3300"), "high3": ("#b3261e", "#e79a90", "#5c0f0a")}
 FUEL_TOP = 3
 FUEL_HEIGHT = 560
 

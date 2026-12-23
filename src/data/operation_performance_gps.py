@@ -141,6 +141,31 @@ def sector_weeks(sector) -> pd.DataFrame:
     return pd.DataFrame({"semana": list(weeks), "horas": pd.to_numeric(pd.Series(list(hours)), errors="coerce").fillna(0.0)})
 
 
+def portfolio_weeks(sectors: pd.DataFrame) -> pd.DataFrame:
+    """Hours lost per comparable week on every sector together (semana, horas)."""
+    series = [sector_weeks(row) for _, row in sectors.iterrows()]
+    series = [s for s in series if not s.empty]
+    if not series:
+        return pd.DataFrame(columns=["semana", "horas"])
+    return pd.concat(series).groupby("semana", as_index=False)["horas"].sum()
+
+
+TOP_SECTORS = 5
+
+
+def portfolio_summary(sectors: pd.DataFrame) -> Optional[dict]:
+    """The hours lost per week on all the sectors, the share of the TOP_SECTORS worst ones, the one that loses the
+    most and the ranks of the persistent ones. Not the portfolio's order: a persistent sector can lose little."""
+    if sectors.empty:
+        return None
+    by_time = sectors.sort_values("horas_perdidas_semana", ascending=False)
+    total = float(by_time["horas_perdidas_semana"].sum())
+    top = by_time.head(TOP_SECTORS)
+    return dict(sectores=len(sectors), horas=total, peores=[int(r) for r in top["rango"]],
+                parte_peores=float(top["horas_perdidas_semana"].sum()) / total if total > 0 else None, peor=by_time.iloc[0],
+                persistentes=[int(r) for r in sectors.loc[sectors["persistente"].astype(bool), "rango"]])
+
+
 def stop_zones(gps: Optional[GpsData], kind: Optional[str]) -> pd.DataFrame:
     """The zones whose main type is `kind` ("todas": every type) used by MIN_ZONE_UNITS trucks or more."""
     if gps is None or not present(gps.zonas) or not kind:
@@ -207,7 +232,10 @@ def speed_by_class(cells: pd.DataFrame, reading: str) -> pd.DataFrame:
         part = cells[keys == key]
         rows.append(dict(clase=key, celdas=len(part), secciones=int(part["tramos"].sum()),
                          velocidad=weighted_median(part["v_p50"], part["tramos"])))
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    speeds = pd.to_numeric(out["velocidad"], errors="coerce")
+    out["dif"] = speeds / speeds.max() - 1                # against the fastest class
+    return out
 
 
 # ------------------------------------------------------------------------------------------------
@@ -370,6 +398,21 @@ BUDGET_SPLIT = ("movimiento_cargado", "movimiento_vacio", "movimiento_sin_estado
 BUDGET_WHOLE = ("movimiento", *_REST)           # an export from before the movement was split
 
 
+def _share(part, whole) -> Optional[float]:
+    return float(part) / float(whole) if pd.notna(whole) and whole else None
+
+
+STOPPED = ("carga", "descarga", "espera", "otras_detenciones")
+
+
+def budget_gaps(sheet: dict) -> pd.DataFrame:
+    """Points of its time each kind takes over (or under) the mean of its model: clave, unidad, flota, dif."""
+    rows = [dict(clave=k, unidad=sheet["unit"].get(k), flota=sheet["fleet"].get(k)) for k in sheet["keys"]]
+    out = pd.DataFrame(rows).dropna().reset_index(drop=True)
+    out["dif"] = 100 * (out["unidad"] - out["flota"]) if not out.empty else None
+    return out
+
+
 def unit_sheet(gps: Optional[GpsData], unit: Optional[str]) -> Optional[dict]:
     """The unit's time budget against the mean of its model, its fuel against its peers and how many links it was
     measured (and is slow) on, over the comparable weeks. None without the unit."""
@@ -396,6 +439,7 @@ def unit_sheet(gps: Optional[GpsData], unit: Optional[str]) -> Optional[dict]:
                 fleet_units=int(len(fleet)), horas=row.get("horas_con_datos"),
                 fuel_routes=row.get("rutas_semana_con_lectura"), fuel_more=row.get("rutas_semana_consume_mas"),
                 fuel_diff=row.get("diferencia_consumo_pct"), fuel_flag=bool(row.get("consumo_sobre_azar") or False),
+                slow_fleet=_share(fleet["enlaces_lentos"].sum(), fleet["enlaces_medidos"].sum()) if "enlaces_medidos" in fleet else None,
                 links=int(row.get("enlaces_medidos") or 0), slow_links=int(row.get("enlaces_lentos") or 0))
 
 

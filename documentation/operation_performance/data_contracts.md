@@ -234,6 +234,14 @@ publica `scripts/publicar_s3.py --tablas todo` de GPS-Analytics.
   tiene filas, el cliente no mide esa señal, y la página lo dice (Capstone: sin pesaje, patinaje ni temperatura de frenos).
 - **Regla 10/10/20**: cumple si la media no pasa del objetivo, a lo más el 10 % de los viajes supera el 110 % y ninguno
   supera el 120 %. El objetivo parte en la carga nominal de la ficha (177 t en CDA), se edita en pantalla y todo se recalcula.
+- **Lo que se destaca en Caminos, Carga y ficha GPS** (cortes de color provisorios, por validar con Operaciones):
+  - *Zonas*: el sector con más `horas_perdidas_semana` (no es siempre el #1: la cartera ordena por prioridad), el total de
+    todos, los persistentes y la zona con más `horas_espera`. El mapa numera los 5 que más tiempo quitan. La columna Terreno
+    aparece cuando algún sector deja de estar «pendiente».
+  - *Pendiente y velocidad*: cada clase frente a la más rápida, con las medianas ponderadas de las celdas visibles.
+  - *Carga*: la tabla va del camión con más viajes sobre 110 % al que menos; solo se colorea lo que pasa un límite.
+  - *Ficha GPS*: enlaces lentos frente a la proporción de su modelo (naranja desde 10 puntos más), su enlace más lento (cortes
+    85 y 90 %, los del mapa), la detención que más supera a su modelo y el consumo, en naranja solo si pasa lo esperable por azar.
 - **Celdas visibles**: pendiente dentro del rango elegido (−15 a 15 %) y al menos 3 secciones de 100 m. Una celda sin
   pendiente válida se ve solo al colorear por velocidad o giro. Las velocidades por clase son medianas ponderadas por secciones.
 - **Consumo**: tarjetas con los 3 camiones que más gastan, ranking y tabla en el mismo orden, según la medida elegida (L/h,

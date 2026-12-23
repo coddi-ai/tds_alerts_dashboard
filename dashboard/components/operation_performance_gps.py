@@ -26,7 +26,14 @@ from src.i18n import t
 SECTOR_BUTTON = "opp-road-sector-btn"       # pattern id type of a sector of the portfolio table
 PARTIAL_TONE = {"bg": "#fef9c3", "text": "#854d0e", "border": "#fde68a"}
 SOURCE_TONE = {"bg": "#dcfce7", "text": "#166534", "border": "#bbf7d0"}
-STOP_COLOR = {"carga": "#e09f3e", "descarga": "#c8553d", "espera": "#8e3b46", "otra": "#9aa5b1"}
+# Loading and dumping are work: amber and green; the reds are the time stopped without either.
+STOP_COLOR = {"carga": "#e09f3e", "descarga": "#2a9d8f", "espera": "#b3261e", "otra": "#dc8d80"}
+HOVER = {"font": {"color": "#1f2933"}, "align": "left"}      # plotly takes the text color from the mark: pale on pale
+# (bar, cell background, cell text) of each class: from well under the median of the model to well over it.
+FUEL_COLOR = {"low2": ("#1f5f8b", "#c5dcea", "#123a56"), "low1": ("#8fb8d0", "#e6f0f6", "#1f4e6e"), "mid": ("#cbd2d9", "#f4f5f7", "#334155"),
+              "high1": ("#f0c566", "#fdf0cd", "#6b4a00"), "high2": ("#e07b39", "#f9cfae", "#7a3300"), "high3": ("#b3261e", "#e79a90", "#5c0f0a"),
+              "ok": ("#2a9d8f", "#d9f0eb", "#115e52")}
+ORANGE_RGB, BLUE_RGB, GREEN_RGB = "224,123,57", "95,155,195", "42,157,143"
 
 
 # ------------------------------------------------------------------------------------------------
@@ -64,6 +71,32 @@ def table(headers: Sequence[tuple], rows: list, label: Optional[str] = None, max
 
 def cell(content, align: str = "right", **attrs) -> html.Td:
     return html.Td(content, className=f"oil-col-{align}", **attrs)
+
+
+def shade(rgb: str, share: float) -> dict:
+    """A cell darker the larger its share (0 to 1): a comparison between the rows shown, not a threshold."""
+    return {"background": f"rgba({rgb},{0.08 + 0.6 * min(max(share, 0), 1):.2f})", "fontWeight": 700 if share >= 0.999 else 400}
+
+
+def bar_cell(text: str, share: float, rgb: str = ORANGE_RGB) -> html.Td:
+    """A figure over a bar as long as its share of the largest one."""
+    width = 100 * min(max(share, 0), 1)
+    return cell(text, style={"background": f"linear-gradient(90deg, rgba({rgb},0.45) {width:.0f}%, transparent {width:.0f}%)",
+                             "fontWeight": 700 if share >= 0.999 else 400})
+
+
+def highlight(tone: str, title: str, unit, value: str, detail, help_text: Optional[str] = None) -> html.Div:
+    """A card of what stands out, in the color of its tone; `unit` goes before the figure."""
+    accent, background, ink = FUEL_COLOR[tone]
+    return html.Div([
+        html.Div(title, className="opp-trend__name"),
+        html.Div([html.Span(unit, className="opp-rec__unit") if unit else None, value], className="opp-fuel__rel"),
+        html.Div(detail, className="opp-fuel__value"),
+    ], className="opp-fuel__leader", title=help_text, style={"background": background, "borderColor": accent, "color": ink})
+
+
+def highlights(cards: Sequence) -> html.Div:
+    return html.Div([c for c in cards if c is not None], className="opp-fuel__leaders")
 
 
 def week_label(week) -> str:
@@ -142,8 +175,8 @@ def _set_view(fig: go.Figure, view: dict) -> None:
 # Caminos > Zonas
 # ------------------------------------------------------------------------------------------------
 
-AREA_FILL = {"carga": "rgba(224,159,62,0.45)", "descarga": "rgba(200,85,61,0.45)",
-             "carga y descarga": "rgba(142,59,70,0.45)"}
+AREA_FILL = {"carga": "rgba(224,159,62,0.45)", "descarga": "rgba(42,157,143,0.45)",
+             "carga y descarga": "rgba(125,133,92,0.45)"}
 SECTOR_SCALE = ("#fde68a", "#fbbf24", "#f97316", "#dc2626", "#7f1d1d")     # slow 1 week ... every week
 TRAFFIC_WIDTHS = ((0.0, 1.5), (0.33, 3.0), (0.66, 4.5))                    # share of the busiest section -> px
 SELECTED_ZOOM = 15.5
@@ -197,7 +230,7 @@ def road_map_figure(gps: Optional[gd.GpsData], base: str = "satelite", zones: Op
                                     name=t("opp.gps.map.slow"), text=hover, hoverinfo="text"))
     sectors = gd.sectors(gps)
     if not sectors.empty:
-        _sector_layer(fig, sectors, selected)
+        _sector_layer(fig, sectors, selected, "#ffffff" if base == "satelite" else "#1f2933")
     stops = gd.stop_zones(gps, zones)
     if not stops.empty:
         top = max(float(stops["horas"].max()), 0.01)
@@ -222,14 +255,58 @@ def road_map_figure(gps: Optional[gd.GpsData], base: str = "satelite", zones: Op
     return fig
 
 
-def _sector_layer(fig: go.Figure, sectors: pd.DataFrame, selected: Optional[int]) -> None:
+def road_highlights(gps: Optional[gd.GpsData]) -> html.Div:
+    """What stands out on the roads: the sector that loses the most time, all of them, the persistent ones and the
+    zone where trucks wait the most."""
+    summary = gd.portfolio_summary(gd.sectors(gps))
+    cards = []
+    if summary:
+        worst, lasting = summary["peor"], summary["persistentes"]
+        weeks = len(gd.sector_weeks(worst)) or len(gps.weeks)
+        cards += [
+            highlight("high2", t("opp.gps.top.worst"), f"#{int(worst['rango'])}", lost_time(worst["horas_perdidas_semana"]),
+                      t("opp.gps.top.worst_detail", n=int(worst["semanas_candidato"]), weeks=weeks or "—")),
+            highlight("mid", t("opp.gps.top.total"), None, lost_time(summary["horas"]),
+                      t("opp.gps.top.total_detail", n=summary["sectores"], top=min(gd.TOP_SECTORS, summary["sectores"]), pct=pct(summary["parte_peores"]))),
+            highlight("high3" if lasting else "ok", t("opp.gps.top.persistent"), None, t("opp.gps.top.of", n=len(lasting), total=summary["sectores"]),
+                      t("opp.gps.top.persistent_detail", sectors=_ranks(lasting)) if lasting else t("opp.gps.top.persistent_none")),
+        ]
+    zones = gd.stop_zones(gps, "todas")
+    if not zones.empty and zones["horas_espera"].max() > 0:
+        zone = zones.loc[zones["horas_espera"].idxmax()]
+        cards.append(highlight("high1", t("opp.gps.top.wait"), None, f"{fmt(zone['horas_espera'], 1)} h",
+                               t("opp.gps.top.wait_detail", kind=t(f"opp.gps.zone.{zone['tipo_principal']}").lower(), units=int(zone["unidades"]),
+                                 total=fmt(zones["horas_espera"].sum(), 0))))
+    return highlights(cards)
+
+
+def _ranks(ranks: Sequence[int], most: int = 8) -> str:
+    return ", ".join(f"#{r}" for r in ranks[:most]) + (" …" if len(ranks) > most else "")
+
+
+def _sector_color(weeks: int, top: int) -> str:
+    return SECTOR_SCALE[min(int((weeks - 1) / max(top - 1, 1) * (len(SECTOR_SCALE) - 1)), len(SECTOR_SCALE) - 1)]
+
+
+def sector_legend(sectors: pd.DataFrame) -> Optional[html.Div]:
+    """The color of a sector: how many weeks it was slow."""
+    if sectors.empty:
+        return None
+    top = max(int(sectors["semanas_candidato"].max() or 1), 1)
+    items = [(_sector_color(w, top), t("opp.gps.map.weeks_one" if w == 1 else "opp.gps.map.weeks", n=w)) for w in range(1, top + 1)]
+    return html.Div([html.Span(t("opp.gps.map.weeks_title"), className="opp-hint me-2"), legend_row(items),
+                     html.P(t("opp.gps.map.labels", n=gd.TOP_SECTORS), className="opp-hint mb-0")], className="mt-2")
+
+
+def _sector_layer(fig: go.Figure, sectors: pd.DataFrame, selected: Optional[int], ink: str = "#ffffff") -> None:
     drawn = sectors[[p is not None and np.ndim(p) == 1 and len(p) >= 3 for p in sectors["poli_lats"]]]
     top = max(int(drawn["semanas_candidato"].max() or 1), 1) if not drawn.empty else 1
-    step = ((drawn["semanas_candidato"] - 1) / max(top - 1, 1) * (len(SECTOR_SCALE) - 1)).astype(int).clip(0, len(SECTOR_SCALE) - 1)
+    step = drawn["semanas_candidato"].map(lambda w: _sector_color(int(w), top))
     first = True
-    for (level, persistent), part in drawn.groupby([step, drawn["persistente"].astype(bool)]):
+    groups = drawn.groupby([step, drawn["persistente"].astype(bool)])
+    for (color, persistent), part in sorted(groups, key=lambda g: (SECTOR_SCALE.index(g[0][0]), g[0][1])):
         lats, lons = _joined(part, close=True, lat="poli_lats", lon="poli_lons")
-        fig.add_trace(go.Scattermap(lat=lats, lon=lons, mode="lines", fill="toself", fillcolor=SECTOR_SCALE[level], opacity=0.6,
+        fig.add_trace(go.Scattermap(lat=lats, lon=lons, mode="lines", fill="toself", fillcolor=color, opacity=0.75,
                                     line={"color": "#1f2933", "width": 3 if persistent else 1}, name=t("opp.gps.map.sector"),
                                     legendgroup="sector", showlegend=first, hoverinfo="skip"))
         first = False
@@ -237,6 +314,12 @@ def _sector_layer(fig: go.Figure, sectors: pd.DataFrame, selected: Optional[int]
         lats, lons = _joined(drawn[drawn["rango"] == selected], close=True, lat="poli_lats", lon="poli_lons")
         fig.add_trace(go.Scattermap(lat=lats, lon=lons, mode="lines", line={"color": "#00e5ff", "width": 5},
                                     name=t("opp.gps.map.selected"), showlegend=False, hoverinfo="skip"))
+    # Neighbors get their number on opposite sides: the map drops a text that touches another.
+    named = sectors[sectors["rango"].isin(gd.portfolio_summary(sectors)["peores"])].sort_values("lat")
+    for side, part in (("middle right", named.iloc[::2]), ("middle left", named.iloc[1::2])):
+        fig.add_trace(go.Scattermap(lat=part["lat"], lon=part["lon"], mode="markers+text", marker={"size": 7, "color": "#1f2933"},
+                                    text=[f" #{int(r)} " for r in part["rango"]], textposition=side, textfont={"color": ink, "size": 17},
+                                    legendgroup="sector", showlegend=False, hoverinfo="skip"))
     # The polygon's own hover only answers on its border: a dot on each sector carries it, and the click.
     fig.add_trace(go.Scattermap(
         lat=sectors["lat"], lon=sectors["lon"], mode="markers", marker={"size": 7, "color": "#1f2933"}, legendgroup="sector",
@@ -254,50 +337,73 @@ def road_map_caption(gps: Optional[gd.GpsData]) -> str:
              areas=0 if gps.areas is None else len(gps.areas))
 
 
+def _week_strip(sector, top: float) -> html.Div:
+    """One square per comparable week, darker the more time was lost on the sector."""
+    weeks = gd.sector_weeks(sector)
+    if weeks.empty:
+        return html.Span("—")
+    return html.Div([html.Span(style={"background": f"rgba({ORANGE_RGB},{0.2 + 0.8 * (r.horas / top) ** 0.5:.2f})" if r.horas > 0 else "#eef1f4"},
+                               title=f"{week_label(r.semana)}: {lost_time(r.horas)}") for r in weeks.itertuples()], className="opp-gps__weeks")
+
+
 def sectors_table(sectors: pd.DataFrame, selected: Optional[int] = None) -> html.Div:
-    """The road portfolio; a click on a sector's number shows it on the map, with its weeks."""
+    """The road portfolio in its own order, with a bar for the time lost and a square per week; a click on a sector's
+    number shows it on the map. The state of the field check is a column only once one sector has it."""
     if sectors.empty:
         return html.P(t("opp.gps.sectors.empty"), className="text-muted mb-0")
+    field = sectors["confirmacion_terreno"].fillna("").astype(str) if "confirmacion_terreno" in sectors else pd.Series("", index=sectors.index)
+    checked = not field.isin(["", "pendiente"]).all()
+    most = max(float(sectors["horas_perdidas_semana"].max()), 1e-9)
+    top_week = max([float(gd.sector_weeks(r)["horas"].max()) for _, r in sectors.iterrows() if not gd.sector_weeks(r).empty] or [0.0]) or 1.0
+    tones = {"persistente": FUEL_COLOR["high3"], "intermitente": FUEL_COLOR["high1"]}
     rows = []
-    for r in sectors.itertuples():
-        rank = int(r.rango)
-        routes = [x.strip() for x in str(r.rutas or "").split(",") if x.strip() and x.strip() != "nan"]
+    for i, r in sectors.iterrows():
+        rank = int(r["rango"])
+        accent, background, ink = tones.get("persistente" if r["persistente"] else r["prioridad"], FUEL_COLOR["mid"])
+        routes = [x.strip() for x in str(r["rutas"] or "").split(",") if x.strip() and x.strip() != "nan"]
         rows.append(html.Tr([
             html.Th(html.Button(f"#{rank}", id={"type": SECTOR_BUTTON, "rank": rank}, n_clicks=0, type="button",
                                 className="oil-unit-btn", title=t("opp.gps.sectors.open")), scope="row", className="oil-col-left"),
-            cell(chip(priority_label(r.prioridad), SEVERITY_TIERS["alto"] if r.persistente else PARTIAL_TONE), "center"),
-            cell(fmt(r.semanas_candidato, 0)),
-            cell(lost_time(r.horas_perdidas_semana)),
-            cell(fmt(r.equipos_max, 0)),
-            cell(html.Span(t("opp.gps.sectors.routes", n=len(routes)), title=", ".join(routes), className="opp-gps__help")
-                 if routes else "—", "left"),
-            cell(str(r.confirmacion_terreno or "—"), "center"),
+            cell(chip(priority_label(r["prioridad"]), {"bg": background, "text": ink, "border": accent}), "center"),
+            bar_cell(lost_time(r["horas_perdidas_semana"]), float(r["horas_perdidas_semana"] or 0) / most),
+            cell(_week_strip(r, top_week), "center"),
+            cell(fmt(r["equipos_max"], 0)),
+            cell(html.Span(t("opp.gps.sectors.routes", n=len(routes)), title=", ".join(routes), className="opp-gps__help") if routes else "—"),
+            *([cell(field[i] or "—", "center")] if checked else []),
         ], className="is-selected" if rank == selected else None))
-    return table([("#", "left"), (t("opp.gps.sectors.col.priority"), "center"), (t("opp.gps.sectors.col.weeks"), "right"),
-                  (t("opp.gps.sectors.col.hours"), "right"), (t("opp.gps.sectors.col.units"), "right"),
-                  (t("opp.gps.sectors.col.routes"), "left"), (t("opp.gps.sectors.col.field"), "center")], rows,
-                 label=t("opp.panel.gps_sectors.title"), max_height=520)
+    head = [("#", "left"), (t("opp.gps.sectors.col.priority"), "center"), (t("opp.gps.sectors.col.hours"), "right"),
+            (t("opp.gps.sectors.col.weeks"), "center"), (t("opp.gps.sectors.col.units"), "right"), (t("opp.gps.sectors.col.routes"), "right"),
+            *([(t("opp.gps.sectors.col.field"), "center")] if checked else [])]
+    return html.Div([table(head, rows, label=t("opp.panel.gps_sectors.title"), max_height=430),
+                     None if checked else html.P(t("opp.gps.sectors.unchecked"), className="opp-hint mt-1 mb-0")])
 
 
 def sector_detail(sectors: pd.DataFrame, selected: Optional[int]) -> html.Div:
-    """The selected sector: how slow it gets, and its hours lost in each comparable week."""
+    """The hours lost in each comparable week: on the selected sector, with how slow it gets, or on all of them."""
     chosen = sectors[sectors["rango"] == selected] if not sectors.empty and selected is not None else sectors.iloc[:0]
     if chosen.empty:
-        return html.P(t("opp.gps.sector.choose"), className="opp-hint mt-3 mb-0")
-    row = chosen.iloc[0]
-    weeks = gd.sector_weeks(row)
-    head = [html.Div(t("opp.gps.sector.title", rank=int(row["rango"]), priority=priority_label(row["prioridad"]).lower()),
-                     className="opp-stat__label mt-3 mb-1"),
-            html.P(t("opp.gps.sector.text", ratio=pct(row["razon_min"]), units=fmt(row["equipos_max"], 0),
-                     routes=row["rutas"] or "—"), className="opp-hint mb-1")]
+        weeks = gd.portfolio_weeks(sectors)
+        head = [html.Div(t("opp.gps.sector.all"), className="opp-stat__label mt-3 mb-1"),
+                html.P(t("opp.gps.sector.choose"), className="opp-hint mb-1")]
+    else:
+        row = chosen.iloc[0]
+        weeks = gd.sector_weeks(row)
+        head = [html.Div(t("opp.gps.sector.title", rank=int(row["rango"]), priority=priority_label(row["prioridad"]).lower()),
+                         className="opp-stat__label mt-3 mb-1"),
+                html.P(t("opp.gps.sector.text", ratio=pct(row["razon_min"]), units=fmt(row["equipos_max"], 0),
+                         routes=row["rutas"] or "—"), className="opp-hint mb-1")]
     if weeks.empty:
         return html.Div([*head, html.P(t("opp.gps.sector.no_series"), className="text-muted mb-0")])
-    fig = go.Figure(go.Bar(x=[week_label(w) for w in weeks["semana"]], y=60 * weeks["horas"], marker={"color": STOP_COLOR["descarga"]},
+    top = float(weeks["horas"].max())
+    hours = top >= 2
+    scale = 1 if hours else 60
+    fig = go.Figure(go.Bar(x=[week_label(w) for w in weeks["semana"]], y=scale * weeks["horas"],
+                           marker={"color": [FUEL_COLOR["high2"][0] if h == top and top > 0 else FUEL_COLOR["high1"][0] for h in weeks["horas"]]},
                            text=[lost_time(h) for h in weeks["horas"]], textposition="outside", cliponaxis=False,
                            hovertemplate="%{x}: %{text}<extra></extra>"))
-    _style(fig, height=190, y=t("opp.gps.sector.axis"), legend=False, xaxis={"type": "category"},
-           yaxis={"range": [0, max(60 * float(weeks["horas"].max()) * 1.25, 0.1)]})
-    fig.update_layout(margin={"l": 48, "r": 12, "t": 12, "b": 28}, bargap=0.35)
+    _style(fig, height=190, y=t("opp.gps.sector.axis_hours" if hours else "opp.gps.sector.axis"), legend=False, xaxis={"type": "category"},
+           yaxis={"range": [0, max(scale * top * 1.25, 0.1)]})
+    fig.update_layout(margin={"l": 48, "r": 12, "t": 12, "b": 28}, bargap=0.35, hoverlabel=HOVER)
     return html.Div([*head, graph(figure=fig, config={"displayModeBar": False})])
 
 
@@ -365,30 +471,36 @@ def grade_map_figure(cells: Optional[pd.DataFrame], reading: str, base: str = "s
 
 
 def grade_tiles(cells: pd.DataFrame) -> html.Div:
+    """The network's median grade and speed, and the kind of road (by grade, by turn) where trucks go the slowest."""
     grade, speed = (gd.weighted_median(cells[c], cells["tramos"]) for c in ("pend_p50", "v_p50"))
-    return html.Div([
-        _stat(t("opp.gps.grade.kpi.grade"), "—" if grade is None else f"{signed(grade)} %"),
-        _stat(t("opp.gps.grade.kpi.speed"), "—" if speed is None else f"{fmt(speed, 1)} km/h"),
-        _stat(t("opp.gps.grade.kpi.units"), "—" if cells.empty else fmt(cells["unidades"].max(), 0)),
-    ], className="opp-stats opp-stats--three mb-3")
+    cards = [highlight("mid", t("opp.gps.grade.kpi.grade"), None, "—" if grade is None else f"{signed(grade)} %", t("opp.gps.grade.kpi.shown")),
+             highlight("low1", t("opp.gps.grade.kpi.speed"), None, "—" if speed is None else f"{fmt(speed, 1)} km/h", t("opp.gps.grade.kpi.shown"))]
+    for reading, tone in (("pendiente", "high2"), ("giro", "high1")):
+        frame = gd.speed_by_class(cells, reading).dropna(subset=["velocidad"])
+        if len(frame) < 2:
+            continue
+        slow = frame.loc[frame["velocidad"].astype(float).idxmin()]
+        cards.append(highlight(tone, t(f"opp.gps.grade.kpi.slow.{reading}"), None, f"{fmt(slow['velocidad'], 1)} km/h",
+                               t("opp.gps.grade.kpi.slow_detail", kind=class_label(slow["clase"]), pct=pct(slow["secciones"] / frame["secciones"].sum()))))
+    return highlights(cards)
 
 
 def speed_table(cells: pd.DataFrame, reading: str) -> html.Div:
-    """Speed (weighted median) of the visible cells in each class of grade or turn."""
+    """Speed (weighted median) of the visible cells in each class of grade or turn, against the fastest class."""
     frame = gd.speed_by_class(cells, reading)
     top = max(float(frame["velocidad"].max()) if frame["velocidad"].notna().any() else 1.0, 1.0)
     rows = []
     for r in frame.itertuples():
         color, speed = CLASS_COLOR[r.clase], r.velocidad
-        width = 0 if missing(speed) else round(100 * speed / top)
         rows.append(html.Tr([
             html.Th([html.Span(className="opp-gps__swatch", style={"background": color}), class_label(r.clase)], scope="row",
                     className="oil-col-left"),
-            cell(fmt(r.celdas, 0)), cell(fmt(r.secciones, 0)), cell("—" if missing(speed) else f"{fmt(speed, 1)} km/h"),
-            cell(html.Div(className="opp-gps__bar", style={"width": f"{width}px", "background": color}), "left"),
+            cell(fmt(r.secciones, 0), title=t("opp.gps.grade.cells", n=fmt(r.celdas, 0))),
+            cell("—") if missing(speed) else bar_cell(f"{fmt(speed, 1)} km/h", 0.99 * float(speed) / top, BLUE_RGB),
+            cell("—") if missing(r.dif) else cell(f"{signed(100 * r.dif, 0)} %", style=shade(ORANGE_RGB, -r.dif)),
         ]))
-    return table([(t(f"opp.gps.reading.{reading}"), "left"), (t("opp.gps.grade.col.cells"), "right"),
-                  (t("opp.gps.grade.col.sections"), "right"), (t("opp.gps.reading.velocidad"), "right"), ("", "left")], rows)
+    return table([(t(f"opp.gps.reading.{reading}"), "left"), (t("opp.gps.grade.col.sections"), "right"), (t("opp.gps.reading.velocidad"), "right"),
+                  (t("opp.gps.grade.col.gap"), "right")], rows)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -396,11 +508,11 @@ def speed_table(cells: pd.DataFrame, reading: str) -> html.Div:
 # ------------------------------------------------------------------------------------------------
 
 BUDGET_COLOR = {"movimiento": "#1f5f8b", "movimiento_cargado": "#1f5f8b", "movimiento_vacio": "#7fa7c9",
-                "movimiento_sin_estado": "#c9d8e6", "carga": "#e09f3e", "descarga": "#c8553d", "espera": "#8e3b46",
-                "otras_detenciones": "#b8b08d", "sin_gps": "#d3d9df", "resto": "#eef1f4"}
+                "movimiento_sin_estado": "#c9d8e6", **{k: STOP_COLOR[k] for k in ("carga", "descarga", "espera")},
+                "otras_detenciones": STOP_COLOR["otra"], "sin_gps": "#d3d9df", "resto": "#eef1f4"}
 DARK_BUDGET = ("movimiento", "movimiento_cargado", "descarga", "espera")
 SLOW_BANDS = ((0.85, "#b2182b"), (0.90, "#ef8a62"), (0.95, "#fdb99a"))     # below 85 %, 85-90 %, 90-95 % of peers
-UNIT_MAP_HEIGHT = 460
+UNIT_MAP_HEIGHT = 560
 
 
 def unit_slow_map(gps: gd.GpsData, unit: str) -> go.Figure:
@@ -444,7 +556,7 @@ def budget_figure(sheet: dict) -> go.Figure:
                              hovertemplate="%{y}: %{x:.1f} %<extra>" + name + "</extra>"))
     _style(fig, height=270, x=t("opp.gps.unit.budget_axis"), xaxis={"range": [0, 100], "ticksuffix": " %"},
            yaxis={"autorange": "reversed", "type": "category"})
-    fig.update_layout(barmode="stack", bargap=0.35, margin={"l": 16, "r": 16, "t": 88, "b": 40},
+    fig.update_layout(barmode="stack", bargap=0.35, hoverlabel=HOVER, margin={"l": 16, "r": 16, "t": 88, "b": 40},
                       legend={"traceorder": "normal", "y": 1.02})
     return fig
 
@@ -458,17 +570,53 @@ def _loaded_line(sheet: dict) -> Optional[html.P]:
     return html.P(text, className="opp-hint mb-0")
 
 
-def _fuel_line(sheet: dict) -> html.P:
-    routes, more = sheet["fuel_routes"], sheet["fuel_more"]
+def unit_highlights(gps: gd.GpsData, sheet: dict) -> html.Div:
+    """How much of its network the unit goes slow on, its slowest link, where it stops longer than its model and its
+    fuel against its peers."""
+    cards = []
+    if sheet["links"]:
+        share, fleet = sheet["slow_links"] / sheet["links"], sheet["slow_fleet"]
+        tone = "mid" if fleet is None or share <= fleet else "high2" if share >= fleet + 0.10 else "high1"
+        cards.append(highlight(tone, t("opp.gps.unit.top.slow"), None, pct(share),
+                               t("opp.gps.unit.top.slow_detail", slow=sheet["slow_links"], links=sheet["links"], fleet=pct(fleet))))
+    parts = gd.unit_slow_parts(gps, sheet["unidad"])
+    if not parts.empty:
+        worst = parts.iloc[0]
+        cards.append(highlight("high3" if worst["v_rel_p50"] < 0.85 else "high2" if worst["v_rel_p50"] < 0.90 else "high1",
+                               t("opp.gps.unit.top.worst"), None, pct(worst["v_rel_p50"]),
+                               t("opp.gps.unit.top.worst_detail", climbs=int(worst["pasadas"]), weeks=int(worst["semanas"]))))
+    gaps = gd.budget_gaps(sheet)
+    gaps = gaps[gaps["clave"].isin(gd.STOPPED)] if not gaps.empty else gaps
+    if not gaps.empty:
+        gap = gaps.loc[gaps["dif"].idxmax()]
+        cards.append(highlight("high1" if gap["dif"] >= 1 else "mid", t("opp.gps.unit.top.stop"), None, t("opp.gps.unit.points", n=signed(gap["dif"])),
+                               t("opp.gps.unit.top.stop_detail", kind=t(f"opp.gps.budget.{gap['clave']}"), unit=pct(gap["unidad"], 1), fleet=pct(gap["flota"], 1))))
+    routes, flag = sheet["fuel_routes"], sheet["fuel_flag"]
     if missing(routes) or not routes:
-        return html.P(t("opp.gps.unit.fuel_none"), className="opp-hint mb-0")
-    flag = sheet["fuel_flag"]
-    diff = sheet["fuel_diff"]
-    return html.P([html.I(className="fas fa-gas-pump me-2", **{"aria-hidden": "true"}),
-                   t("opp.gps.unit.fuel", more=int(more or 0), routes=int(routes),
-                     diff="—" if missing(diff) else f"{signed(diff)} %"), " ",
-                   chip(t("opp.gps.unit.fuel_flag" if flag else "opp.gps.unit.fuel_ok"),
-                        SEVERITY_TIERS["atencion"] if flag else NEUTRAL, t("opp.gps.unit.fuel_help"))], className="mb-0 opp-gps__fuel")
+        cards.append(highlight("mid", t("opp.gps.unit.fuel_title"), None, "—", t("opp.gps.unit.fuel_none")))
+    else:
+        cards.append(highlight("high2" if flag else "mid", t("opp.gps.unit.fuel_title"), None, "—" if missing(sheet["fuel_diff"]) else f"{signed(sheet['fuel_diff'])} %",
+                               [t("opp.gps.unit.fuel", more=int(sheet["fuel_more"] or 0), routes=int(routes)), " ",
+                                html.Strong(t("opp.gps.unit.fuel_flag" if flag else "opp.gps.unit.fuel_ok"))], t("opp.gps.unit.fuel_help")))
+    return highlights(cards)
+
+
+def budget_gap_figure(sheet: dict) -> go.Figure:
+    """Points of its time over or under the mean of its model, per kind: right, it spends more."""
+    gaps = gd.budget_gaps(sheet)
+    if gaps.empty:
+        return empty_figure(t("opp.gps.solid.empty"), height=160)
+    labels = [t(f"opp.gps.budget.{k}") for k in gaps["clave"]]
+    span = max(float(gaps["dif"].abs().max()), 1.0) * 1.35
+    fig = go.Figure(go.Bar(y=labels, x=gaps["dif"], orientation="h", marker={"color": [BUDGET_COLOR[k] for k in gaps["clave"]], "line": {"color": "#94a3b8", "width": 0.5}},
+                           text=[signed(v) for v in gaps["dif"]], textposition="outside", cliponaxis=False,
+                           hovertext=[t("opp.gps.unit.gap_hover", kind=label, unit=pct(r.unidad, 1), fleet=pct(r.flota, 1)) for label, r in zip(labels, gaps.itertuples())],
+                           hoverinfo="text"))
+    _style(fig, height=70 + 22 * len(gaps), x=t("opp.gps.unit.gap_axis"), legend=False,
+           xaxis={"range": [-span, span], "zeroline": True, "zerolinecolor": "#1f2933", "zerolinewidth": 1.5},
+           yaxis={"autorange": "reversed", "type": "category", "showgrid": False, "ticksuffix": " "})
+    fig.update_layout(bargap=0.25, hoverlabel=HOVER, margin={"l": 150, "r": 16, "t": 4, "b": 40})
+    return fig
 
 
 def unit_gps(gps: Optional[gd.GpsData], unit: Optional[str]) -> html.Div:
@@ -481,15 +629,14 @@ def unit_gps(gps: Optional[gd.GpsData], unit: Optional[str]) -> html.Div:
     if sheet is None:
         return html.P(t("opp.gps.unit.not_analysed", unit=unit), className="text-muted mb-0")
     left = html.Div([html.Div(t("opp.gps.unit.map_title"), className="opp-stat__label mb-1"),
-                     html.P(t("opp.gps.unit.slow_count", slow=sheet["slow_links"], links=sheet["links"]), className="opp-hint mb-2"),
                      graph(figure=unit_slow_map(gps, unit))])
     right = html.Div([html.Div(t("opp.gps.unit.budget_title"), className="opp-stat__label mb-1"),
                       html.P(t("opp.gps.unit.budget_hint", hours=fmt(sheet["horas"], 0), n=sheet["fleet_units"]), className="opp-hint mb-1"),
                       graph(figure=budget_figure(sheet), config={"displayModeBar": False}),
                       _loaded_line(sheet),
-                      html.Div(t("opp.gps.unit.fuel_title"), className="opp-stat__label mt-3 mb-1"),
-                      _fuel_line(sheet)])
-    return html.Div(dbc.Row([dbc.Col(left, xs=12, xl=7), dbc.Col(right, xs=12, xl=5)], className="g-4"))
+                      html.Div(t("opp.gps.unit.gap_title"), className="opp-stat__label mt-3 mb-1"),
+                      graph(figure=budget_gap_figure(sheet), config={"displayModeBar": False})])
+    return html.Div([unit_highlights(gps, sheet), dbc.Row([dbc.Col(left, xs=12, xl=7), dbc.Col(right, xs=12, xl=5)], className="g-4")])
 
 
 # ------------------------------------------------------------------------------------------------
@@ -553,9 +700,11 @@ def variant_label(variant: str) -> str:
 def sensitivity_table(frame: Optional[pd.DataFrame]) -> html.Div:
     if not gd.present(frame):
         return html.P("—", className="text-muted mb-0")
+    most = max(float(pd.to_numeric(frame["casos_con_estado_distinto"], errors="coerce").max() or 0), 1e-9)
     rows = [html.Tr([html.Th(variant_label(r["variante"]), scope="row", className="oil-col-left"),
                      *[cell(fmt(r.get(c), 0)) for c in ("casos", "casos_entran", "casos_salen")],
-                     cell(pct(r.get("casos_con_estado_distinto")))]) for _, r in frame.iterrows()]
+                     cell(pct(r.get("casos_con_estado_distinto")), style=None if missing(r.get("casos_con_estado_distinto")) else
+                          shade(BLUE_RGB, float(r["casos_con_estado_distinto"]) / most))]) for _, r in frame.iterrows()]
     return table([(t("opp.gps.sens.col.variant"), "left"), *[(t(f"opp.gps.sens.col.{k}"), "right")
                                                             for k in ("cases", "in", "out", "changed")]], rows, max_height=320)
 
@@ -576,7 +725,7 @@ def readings_table(frame: Optional[pd.DataFrame]) -> html.Div:
         rows.append(html.Tr([
             html.Th(html.Span(t(f"opp.gps.criterion.{r['criterio']}"), title=t(f"opp.gps.criterion.{r['criterio']}.help"),
                               className="opp-gps__help"), scope="row", className="oil-col-left"),
-            cell(pct(r["tasa_iv_bajo"])), cell(pct(r["tasa_sin_iv_bajo"])), cell(fmt(r["si_iv_bajo"], 0)),
+            *[cell(pct(r[k]), style=None if missing(r[k]) else shade(BLUE_RGB, 0.99 * float(r[k]))) for k in ("tasa_iv_bajo", "tasa_sin_iv_bajo")], cell(fmt(r["si_iv_bajo"], 0)),
             cell(fmt(r["lift_ruta_semana"], 1)), cell("—" if missing(low) or missing(high) else f"{fmt(low, 1)}–{fmt(high, 1)}"),
             cell(chip(t(f"opp.gps.reading_of.{key}"), SEVERITY_TIERS["atencion"] if key == "distingue_al_camion" else NEUTRAL,
                       t(f"opp.gps.reading_of.{key}.help")), "center"),

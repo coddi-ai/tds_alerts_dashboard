@@ -83,7 +83,7 @@ def zones_body(gps: gd.GpsData) -> list:
                           t("opp.gps.zone"), 200),
                 _radio("opp-road-base", MAP_BASES, "opp.map.base", t("opp.map.base"))]
     road_map = views.panel_card(
-        t("opp.panel.gps_map.title"), t("opp.panel.gps_map.question"), _graph("opp-road-map"), controls=controls,
+        t("opp.panel.gps_map.title"), t("opp.panel.gps_map.question"), html.Div([_graph("opp-road-map"), parts.sector_legend(gd.sectors(gps))]), controls=controls,
         caption=parts.source_badge(gps, html.Span(parts.road_map_caption(gps))), how_to_read=t("opp.panel.gps_map.how"),
         icon="fa-map-location-dot", panel_id="opp-road-map-card")
     sectors = views.panel_card(
@@ -92,7 +92,7 @@ def zones_body(gps: gd.GpsData) -> list:
                   html.Div(parts.sector_detail(gd.sectors(gps), None), id="opp-road-sector-detail"),
                   dcc.Store(id="opp-road-sector", data=None)]),
         caption=parts.source_badge(gps), how_to_read=t("opp.panel.gps_sectors.how"), icon="fa-road-circle-exclamation")
-    return [dbc.Row([dbc.Col(road_map, xs=12, xl=7), dbc.Col(sectors, xs=12, xl=5)], className="opp-row")]
+    return [html.Div(parts.road_highlights(gps), className="mb-3"), dbc.Row([dbc.Col(road_map, xs=12, xl=7), dbc.Col(sectors, xs=12, xl=5)], className="opp-row")]
 
 
 def grade_body(gps: gd.GpsData) -> list:

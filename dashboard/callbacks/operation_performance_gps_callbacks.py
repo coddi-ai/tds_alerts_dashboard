@@ -217,8 +217,9 @@ def update_load(target, unit, client):
         return "", load.load_histogram(tonnes, None), html.P(t("opp.load.empty_hist"), className="text-muted"), ""
     caption = t("opp.load.caption", who=t("opp.gps.fleet_all") if unit in (None, gd.ALL_UNITS) else unit,
                 n=parts.fmt(len(tonnes), 0), target=parts.fmt(target, 0))
-    return (load.load_tiles(gd.load_rule(tonnes, target)), load.load_histogram(tonnes, target),
-            load.load_table(gd.load_by_unit(trips, target), gd.fuel_table(gps), unit), caption)
+    rules = gd.load_by_unit(trips, target)
+    return (load.load_tiles(gd.load_rule(tonnes, target), rules), load.load_histogram(tonnes, target),
+            load.load_table(rules, gd.fuel_table(gps), unit), caption)
 
 
 @callback(

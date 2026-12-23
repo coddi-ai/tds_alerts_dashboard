@@ -110,6 +110,16 @@ def test_sectors_keep_the_portfolio_order_and_their_weekly_hours(folder):
     assert gd.sector_weeks({"rango": 1}).empty                                 # published before the series existed
 
 
+def test_the_portfolio_names_the_sector_that_loses_the_most_time(folder):
+    sectors = gd.sectors(gd.load_gps(CLIENT))
+    sectors["horas_perdidas_semana"] = [0.1, 0.3]                              # the persistent one (#1) loses the least
+    summary = gd.portfolio_summary(sectors)
+    assert int(summary["peor"]["rango"]) == 2 and summary["peores"] == [2, 1] and summary["persistentes"] == [1]
+    assert summary["horas"] == pytest.approx(0.4) and summary["parte_peores"] == pytest.approx(1)
+    assert gd.portfolio_weeks(sectors)["horas"].tolist() == pytest.approx([3.4, 1.0, 1.0, 1.0])
+    assert gd.portfolio_summary(sectors.iloc[:0]) is None and gd.portfolio_weeks(sectors.iloc[:0]).empty
+
+
 def test_stop_zones_need_three_trucks(folder):
     gps = gd.load_gps(CLIENT)
     assert gd.stop_zones(gps, "todas")["zona_id"].tolist() == ["z2", "z1"]
@@ -205,6 +215,8 @@ def test_unit_sheet_splits_loaded_and_empty(folder):
     sheet = gd.unit_sheet(gps, "9")
     assert sheet["keys"] == gd.BUDGET_SPLIT and sheet["fleet_units"] == 2
     assert sheet["loaded"] == pytest.approx(2 / 3) and sheet["loaded_fleet"] == pytest.approx(0.5)
+    gaps = gd.budget_gaps(sheet)
+    assert gaps["dif"].sum() == pytest.approx(100 * (gaps["unidad"].sum() - gaps["flota"].sum())) and 0 <= sheet["slow_fleet"] <= 1
     assert sheet["fuel_flag"] and (sheet["slow_links"], sheet["links"]) == (5, 20)
     assert gd.unit_sheet(gps, "99") is None
     assert gd.unit_slow_parts(gps, "9")["v_rel_p50"].tolist() == [0.8, 0.9]
@@ -288,6 +300,7 @@ def test_the_load_is_worked_out_again_with_another_target(folder):
 
     _tiles, _hist, table, caption = cb.update_load(177, gd.ALL_UNITS, CLIENT)
     assert "177" in caption and t("opp.load.ok") in _text(table)
+    assert _text(table).index("50,0") < _text(table).index("10,0")              # the most trips over 110 % first
     _tiles, _hist, table, caption = cb.update_load(150, "9", CLIENT)
     assert "150" in caption and t("opp.load.ok") not in _text(table)
     for bad in (None, "", 0, "x"):

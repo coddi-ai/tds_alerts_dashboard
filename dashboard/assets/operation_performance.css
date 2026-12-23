@@ -331,7 +331,7 @@
 .opp-gps__dl dd { margin: 0; color: #475569; }
 @media (max-width: 575.98px) { .opp-gps__dl { grid-template-columns: 1fr; } }
 .opp-lazy { min-height: 240px; }
-.opp-load__bands { display: inline-flex; width: 120px; height: 12px; vertical-align: middle; border-radius: 3px; overflow: hidden; }
+.opp-load__bands { display: inline-flex; width: 170px; height: 12px; vertical-align: middle; border-radius: 3px; overflow: hidden; }
 .opp-load__rel { color: var(--oil-muted, #475569); }
 /* Recorridos */
 .opp-rec__play { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
@@ -365,3 +365,6 @@
 .opp-rec__unit { margin-right: 10px; }
 .opp-rec__use { display: flex; width: 100%; min-width: 220px; height: 18px; border-radius: 3px; overflow: hidden; }
 .opp-rec__details summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; padding: 6px 0; }
+/* Caminos y ficha GPS */
+.opp-gps__weeks { display: inline-flex; gap: 3px; vertical-align: middle; }
+.opp-gps__weeks span { width: 16px; height: 16px; border-radius: 3px; }

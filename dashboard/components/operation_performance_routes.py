@@ -16,15 +16,16 @@ import plotly.graph_objects as go
 from dash import dcc, html
 
 from dashboard.components.operation_performance_charts import _map_layout, _style, empty_figure, fmt
-from dashboard.components.operation_performance_gps import _fit, _joined, cell, legend_row, pct, table
-from dashboard.components.operation_performance_load import BAND_COLOR, BLUE, FUEL_COLOR, HOVER
+from dashboard.components.operation_performance_gps import BLUE_RGB, HOVER, ORANGE_RGB, STOP_COLOR, _fit, _joined, cell, highlight, legend_row, pct, shade, table
+from dashboard.components.operation_performance_gps import highlights as cards_row
+from dashboard.components.operation_performance_load import BAND_COLOR, BLUE
 from src.data import operation_performance_gps as gd
 from src.data import operation_performance_routes as routes
 from src.i18n import t
 
 TRUCK_COLORS = ("#00b4ff", "#ff8c1a", "#39d353", "#ff3b6b", "#b388ff", "#ffe14d", "#ff6ef5", "#00e5c3")
 # Blues move, amber loads, green dumps; the reds are the time stopped without loading or dumping.
-STOP_COLORS = {"carga": "#e09f3e", "descarga": "#2a9d8f", "espera": "#b3261e", "otra": "#dc8d80"}
+STOP_COLORS = STOP_COLOR
 TIMELINE_COLORS = {"cargado": "#1f5f8b", "vacio": "#8fb8d0", "movimiento": "#5b7f99", "detenido": "#f3cfc8", **STOP_COLORS}
 ROUTE_MAP_HEIGHT = 620
 POSITIONS = "positions"            # name of the last trace of the map: the trucks at the clock (moved client-side)
@@ -193,14 +194,6 @@ def _swatch(unit: str, palette: dict) -> list:
     return [html.Span(className="opp-rec__swatch", style={"background": palette[unit]}), unit]
 
 
-def _shade(rgb: str, share: float) -> dict:
-    """A cell darker the larger its share (0 to 1): a comparison between the trucks shown, not a threshold."""
-    return {"background": f"rgba({rgb},{0.08 + 0.6 * min(max(share, 0), 1):.2f})", "fontWeight": 700 if share >= 0.999 else 400}
-
-
-ORANGE_RGB, BLUE_RGB = "224,123,57", "95,155,195"
-
-
 def highlights(result: Optional[dict], use: Optional[pd.DataFrame] = None) -> html.Div:
     """What stands out in the window: trucks with signal, the one stopped the longest without loading or dumping,
     the one that went the furthest and the one that moved the most material (without weighing, the longest loaded)."""
@@ -211,35 +204,26 @@ def highlights(result: Optional[dict], use: Optional[pd.DataFrame] = None) -> ht
     trucks = {e["unidad"]: e["resumen"] for e in result["equipos"] if e["resumen"]}
     silent = [e["unidad"] for e in result["equipos"] if not e["resumen"]]
     many = "many" if len(trucks) > 1 else "one"
-    cards = [_card("mid", t("opp.rec.top.signal"), None, t("opp.rec.top.signal_value", n=len(trucks), total=len(result["equipos"])),
+    cards = [highlight("mid", t("opp.rec.top.signal"), None, t("opp.rec.top.signal_value", n=len(trucks), total=len(result["equipos"])),
                    t("opp.rec.top.silent", units=", ".join(silent)) if silent else t("opp.rec.top.all_signal"))]
     idle = use.iloc[0]
     if idle["improductivo"] > 0:
-        cards.append(_card("high2", t(f"opp.rec.top.idle.{many}"), _swatch(idle["unidad"], palette), pct(idle["parte"]),
+        cards.append(highlight("high2", t(f"opp.rec.top.idle.{many}"), _swatch(idle["unidad"], palette), pct(idle["parte"]),
                            t("opp.rec.top.idle_detail", time=_minutes(idle["improductivo"]))))
     unit = max(trucks, key=lambda u: trucks[u]["distancia_km"])
-    cards.append(_card("low2", t(f"opp.rec.top.distance.{many}"), _swatch(unit, palette), f"{fmt(trucks[unit]['distancia_km'], 1)} km",
+    cards.append(highlight("low2", t(f"opp.rec.top.distance.{many}"), _swatch(unit, palette), f"{fmt(trucks[unit]['distancia_km'], 1)} km",
                        t("opp.rec.top.distance_detail", time=_minutes(trucks[unit]["movimiento_min"]))))
     weighed = {u: r for u, r in trucks.items() if r.get("toneladas")}
     if weighed:
         unit = max(weighed, key=lambda u: weighed[u]["toneladas"])
-        cards.append(_card("low1", t(f"opp.rec.top.payload.{many}"), _swatch(unit, palette), f"{fmt(weighed[unit]['toneladas'], 0)} t",
+        cards.append(highlight("low1", t(f"opp.rec.top.payload.{many}"), _swatch(unit, palette), f"{fmt(weighed[unit]['toneladas'], 0)} t",
                            t("opp.rec.top.payload_detail", n=weighed[unit]["viajes"])))
     elif not result.get("payload"):
         unit = max(trucks, key=lambda u: trucks[u]["cargado_min"])
         if trucks[unit]["cargado_min"] > 0:
-            cards.append(_card("low1", t(f"opp.rec.top.loaded.{many}"), _swatch(unit, palette), _minutes(trucks[unit]["cargado_min"]),
+            cards.append(highlight("low1", t(f"opp.rec.top.loaded.{many}"), _swatch(unit, palette), _minutes(trucks[unit]["cargado_min"]),
                                t("opp.rec.top.loaded_detail")))
-    return html.Div(cards, className="opp-fuel__leaders")
-
-
-def _card(tone: str, title: str, unit, value: str, detail: str) -> html.Div:
-    accent, background, ink = FUEL_COLOR[tone]
-    return html.Div([
-        html.Div(title, className="opp-trend__name"),
-        html.Div([html.Span(unit, className="opp-rec__unit") if unit else None, value], className="opp-fuel__rel"),
-        html.Div(detail, className="opp-fuel__value"),
-    ], className="opp-fuel__leader", style={"background": background, "borderColor": accent, "color": ink})
+    return cards_row(cards)
 
 
 def _use_bar(row) -> html.Div:
@@ -267,10 +251,10 @@ def summary_table(result: Optional[dict], use: Optional[pd.DataFrame] = None) ->
         rows.append(html.Tr([
             html.Th(_swatch(u["unidad"], palette), scope="row", className="oil-col-left"),
             cell(_use_bar(u), "center"),
-            cell([pct(u["parte"]), " ", html.Small(_minutes(u["improductivo"]))], style=_shade(ORANGE_RGB, 1.6 * u["parte"]) if u["suficiente"] else None),
+            cell([pct(u["parte"]), " ", html.Small(_minutes(u["improductivo"]))], style=shade(ORANGE_RGB, 1.6 * u["parte"]) if u["suficiente"] else None),
             cell(html.Span(_minutes(u["total"]) + ("" if u["suficiente"] else " ⚑"), **few)),
             cell(_minutes(r["cargado_min"])), cell(_minutes(r["vacio_min"])),
-            cell(f"{fmt(r['distancia_km'], 1)} km", style=_shade(BLUE_RGB, r["distancia_km"] / furthest)),
+            cell(f"{fmt(r['distancia_km'], 1)} km", style=shade(BLUE_RGB, r["distancia_km"] / furthest)),
             cell(f"{'—' if speed is None else fmt(speed, 0)} / {fmt(r['vel_max_kmh'], 0)} km/h"), cell(stops, "left"),
         ]))
     silent = [e["unidad"] for e in result["equipos"] if not e["resumen"]]
@@ -330,7 +314,7 @@ def payload_block(result: Optional[dict], target: Optional[float] = None) -> Opt
         r = e["resumen"]
         per_truck.append(html.Tr([
             html.Th(_swatch(e["unidad"], palette), scope="row", className="oil-col-left"), cell(str(r.get("viajes", 0))),
-            cell(f"{fmt(r.get('toneladas', 0), 0)} t", style=_shade(BLUE_RGB, (r.get("toneladas") or 0) / most)),
+            cell(f"{fmt(r.get('toneladas', 0), 0)} t", style=shade(BLUE_RGB, (r.get("toneladas") or 0) / most)),
             cell("—" if r.get("t_por_viaje") is None else f"{fmt(r['t_por_viaje'], 0)} t"),
             cell("—" if r.get("t_por_hora") is None else f"{fmt(r['t_por_hora'], 0)} t/h"),
             cell(t("opp.rec.loaded_at_close") if r.get("cargado_al_cierre") else "", "left")]))
