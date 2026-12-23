@@ -8,6 +8,7 @@ color is never the only signal (every decision chip carries its word) and metada
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import dash_bootstrap_components as dbc
@@ -653,12 +654,31 @@ def _text(value) -> str:
     return "" if text in ("", "—") else text
 
 
+_DECIMAL = re.compile(r"(?<![\w.,])(\d+)\.(\d+)(?![\w.])")
+_PERCENTILE = re.compile(r"\(p(\d+)\)")
+LOW_PERCENTILE, HIGH_PERCENTILE = 10, 90
+
+
+def plain_evidence(text: str) -> str:
+    """The pipeline's evidence in plain words: "112.5 vs 173.6 kPa (p0)" reads "112,5 vs 173,6 kPa · percentil 0, de
+    los más bajos", with the decimals of the current language."""
+    def percentile(match) -> str:
+        n = int(match.group(1))
+        side = "low" if n <= LOW_PERCENTILE else "high" if n >= HIGH_PERCENTILE else "middle"
+        return "· " + t(f"opp.causes.percentile.{side}", n=n)
+
+    text = _DECIMAL.sub(lambda m: fmt(float(m.group(0)), len(m.group(2))), text)
+    text = re.sub(r"\bp(\d+) de la flota", lambda m: t("opp.causes.percentile.oil", n=m.group(1)), text)
+    return _PERCENTILE.sub(percentile, text)
+
+
 def _evidence(value) -> html.Div:
     """The pipeline joins several signals (or oil elements) with " · ": one line each."""
     parts = [p.strip() for p in _text(value).split(" · ") if p.strip()]
     if not parts:
         return html.Span("—", className="oil-cell-empty")
-    return html.Div([html.Div(p) for p in parts], className="opp-causes__evidence")
+    help_text = t("opp.causes.percentile.help") if any(re.search(r"\bp\d+\b", p) for p in parts) else None
+    return html.Div([html.Div(plain_evidence(p)) for p in parts], className="opp-causes__evidence", title=help_text)
 
 
 def _checked_summary(checked: dict) -> str:
@@ -932,7 +952,7 @@ def cause_detail(evidence) -> html.Div:
         parts.append(html.P(note, className="opp-causes__note mb-3"))
     if evidence.no_mechanical_cause:
         if not evidence.checked.empty:
-            parts.append(_detail_section(t("opp.cause_detail.checked_title"), _text(row.get("telemetria")),
+            parts.append(_detail_section(t("opp.cause_detail.checked_title"), plain_evidence(_text(row.get("telemetria"))),
                                          _checked_table(evidence.checked)))
         return html.Div(parts, className="opp-cause-detail")
     if not evidence.published:

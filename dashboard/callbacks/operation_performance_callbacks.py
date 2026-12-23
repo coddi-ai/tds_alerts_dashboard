@@ -90,10 +90,16 @@ def update_opp_source_status(client):
     Input("client-selector", "value"),
 )
 def populate_weeks(client):
-    """Complete weeks, newest first; the newest one is selected."""
+    """Published weeks, newest first; the newest one that reaches Sunday is selected. One cut short says how many
+    days it has."""
     weeks = list(reversed(op.available_weeks(client))) if client else []
-    options = [{"label": week_label(w), "value": w.folder} for w in weeks]
-    return options, (weeks[0].folder if weeks else None)
+    options = []
+    for week in weeks:
+        coverage = op.week_coverage(client, week)
+        cut = " · " + t("opp.week_days", n=coverage.days) if coverage is not None and coverage.cut else ""
+        options.append({"label": week_label(week) + cut, "value": week.folder})
+    selected = op.default_week(client) if weeks else None
+    return options, (selected.folder if selected else None)
 
 
 @callback(
@@ -135,7 +141,14 @@ def update_week_caption(client, folder):
         models = ", ".join(sorted(pasadas["modelo"].dropna().unique()))
         load = t("opp.caption.load_measured" if "payload_t_media" in pasadas.columns else "opp.caption.load_nominal")
         parts.append(f"{models} · {load}")
-    return [html.I(className="fas fa-calendar-week me-2", **{"aria-hidden": "true"}), " · ".join(parts)]
+    line = [html.I(className="fas fa-calendar-week me-2", **{"aria-hidden": "true"}), " · ".join(parts)]
+    coverage = op.week_coverage(client, week)
+    if coverage is None or not coverage.cut:
+        return line
+    warning = html.Div([html.I(className="fas fa-triangle-exclamation me-2", **{"aria-hidden": "true"}),
+                        html.Strong(t("opp.caption.cut", n=coverage.days, last=_date(coverage.last)) + " "),
+                        t("opp.caption.cut_compare")], className="opp-week-cut", role="status")
+    return [html.Div(line), warning]
 
 
 @callback(

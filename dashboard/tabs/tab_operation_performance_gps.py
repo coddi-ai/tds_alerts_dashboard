@@ -169,8 +169,7 @@ def _fuel_card(gps: gd.GpsData, fuel: pd.DataFrame, models: Optional[list] = Non
     body = html.Div([
         dcc.Store(id="opp-fuel-models", data=models), html.Div(id="opp-fuel-leaders"), load.fuel_legend(),
         dbc.Row([
-            # Its height is set here too: a responsive graph inside a scroll shrinks to 0 when the bar appears.
-            dbc.Col(html.Div(dcc.Graph(id="opp-fuel-ranking", config={**views.GRAPH_CONFIG, "displayModeBar": False}, responsive=False,
+            dbc.Col(html.Div(dcc.Graph(id="opp-fuel-ranking", config={**views.GRAPH_CONFIG, "displayModeBar": False},
                                        style={"height": f"{load.fuel_figure_height(len(fuel))}px"}),
                              className="opp-scroll-y", style={"maxHeight": f"{load.FUEL_HEIGHT}px"}), xs=12, xl=5),
             dbc.Col(html.Div(id="opp-fuel-table"), xs=12, xl=7)], className="g-3")])

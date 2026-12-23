@@ -730,6 +730,60 @@ def test_weeks_callback_lists_newest_first(data_root):
     assert cb.populate_weeks(None) == ([], None)
 
 
+def _stretch_week(base, folder, days, km_per_day):
+    """A week whose passes cover its first `days` days, one loaded climb a day per unit."""
+    _write_week(base, folder)
+    gold, week = base / "gold" / folder, op.Week.parse(folder)
+    dates = [date.fromordinal(week.monday.toordinal() + i) for i in range(days)]
+    _camion_dia(dates, 0.94).to_parquet(gold / "camion_dia.parquet")
+    one = _pasadas(dates[0]).drop_duplicates("unidad")
+    frames = [one.assign(dia=d, t0=pd.Timestamp(d) + pd.Timedelta(hours=8), viaje=i, dist_m=1000.0 * km_per_day)
+              for i, d in enumerate(dates)]
+    pd.concat(frames, ignore_index=True).to_parquet(gold / "pasadas_eval.parquet")
+
+
+def test_a_week_cut_short_is_announced_and_compared_with_the_same_stretch(tmp_path, monkeypatch):
+    from dashboard.callbacks import operation_performance_callbacks as cb
+    from src.i18n import t
+
+    monkeypatch.setenv("DASHBOARD_DATA_ROOT", str(tmp_path))
+    base = tmp_path / "operation-performance" / "testco"
+    _stretch_week(base, "Week45Year2026", 7, 1)
+    _stretch_week(base, "Week46Year2026", 7, 1)
+    _stretch_week(base, "Week47Year2026", 3, 1)
+    cut, whole = op.Week(2026, 47), op.Week(2026, 46)
+    coverage = op.week_coverage(CLIENT, cut)
+    assert (coverage.days, coverage.last, coverage.cut) == (3, date(2026, 11, 18), True)
+    assert not op.week_coverage(CLIENT, whole).cut and op.default_week(CLIENT) == whole
+
+    options, value = cb.populate_weeks(CLIENT)
+    assert value == "Week46Year2026"                                       # opens on the last whole week
+    assert t("opp.week_days", n=3) in options[0]["label"] and t("opp.week_days", n=7) not in options[1]["label"]
+    assert t("opp.caption.cut_compare") in str(cb.update_week_caption(CLIENT, "Week47Year2026"))
+    assert t("opp.caption.cut_compare") not in str(cb.update_week_caption(CLIENT, "Week46Year2026"))
+
+    # The same work per day: no fall, although the week has 3 days against 7.
+    data = op.load_week(CLIENT, cut)
+    now, before = op.week_kpis(data.camiones, data.pasadas), op.kpi_baseline(CLIENT, cut)
+    assert before["km_loaded"] == pytest.approx(now["km_loaded"]) and now["km_loaded"] > 0
+    unit, unit_before = op.unit_figures(data.camiones, data.pasadas, "T3"), op.unit_baseline(CLIENT, cut, "T3")
+    assert unit_before["viajes"] == pytest.approx(unit["viajes"]) and unit_before["h_subida"] == pytest.approx(unit["h_subida"])
+    # A whole week is compared with whole weeks, and one cut short is not a reference.
+    whole_week = op.load_week(CLIENT, whole)
+    assert op.kpi_baseline(CLIENT, whole)["km_loaded"] == pytest.approx(op.week_kpis(whole_week.camiones, whole_week.pasadas)["km_loaded"])
+    _stretch_week(base, "Week49Year2026", 7, 1)
+    assert [w.number for w in op.kpi_baseline(CLIENT, op.Week(2026, 49))["weeks"]] == [45, 46]
+
+
+def test_evidence_text_reads_in_plain_words():
+    from dashboard.components import operation_performance_views as views
+
+    assert views.plain_evidence("Boost 112.5 vs 173.6 kPa (p0)") == "Boost 112,5 vs 173,6 kPa · percentil 0, de los más bajos"
+    assert views.plain_evidence("Aceite 97.1 vs 91.3 °C (p91)").endswith("percentil 91, de los más altos")
+    assert views.plain_evidence("Hierro p91 de la flota") == "Hierro en el percentil 91 de la flota"
+    assert views.plain_evidence("Silicio 12.0 fuera de límite (21-may)") == "Silicio 12,0 fuera de límite (21-may)"
+
+
 def test_fleet_callback(data_root):
     from dashboard.callbacks import operation_performance_callbacks as cb
 
@@ -1399,7 +1453,8 @@ def test_unit_causes_table(data_root, week47):
     shown = texts(table)
     assert "Turbo / admisión de aire" in shown and "Filtro de aire restringido" not in shown
     # Several signals of one cause: one line each.
-    assert "Boost 128.9 vs 175.6 kPa (p0)" in shown and "Salida turbo 218.5 vs 268.1 kPa (p0)" in shown
+    low = t("opp.causes.percentile.low", n=0)
+    assert f"Boost 128,9 vs 175,6 kPa · {low}" in shown and f"Salida turbo 218,5 vs 268,1 kPa · {low}" in shown
     assert any(t("opp.causes.checked", n=3) in x for x in shown)
     assert any(t("opp.causes.none", unit="T1") in x for x in texts(views.unit_causes(week47, "T1")))
     week46 = op.load_week(CLIENT, op.Week(2026, 46))

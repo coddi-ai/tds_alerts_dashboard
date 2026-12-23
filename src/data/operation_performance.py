@@ -58,7 +58,7 @@ ROLLING_RESISTANCE = 1.5    # % added to the grade for the force a climb require
 
 # pasadas_eval has 78-93 columns; the panels need these (the ones missing for a client are skipped).
 PASADAS_COLUMNS = (
-    "pasada_id", "unidad", "flota", "modelo", "sentido", "estado", "capacidad", "rampa_id", "dia", "turno",
+    "pasada_id", "unidad", "flota", "modelo", "sentido", "estado", "capacidad", "rampa_id", "dia", "t0", "turno",
     "pend_pct", "tr_pct", "dist_m", "v_kmh", "gvw_t", "fuerza_req_t", "iv", "iv_rel", "hp_pendiente",
     "v_max_retardo_kmh", "curva_retardo", "exceso_retardo", "bajo_flota", "causa", "payload_t_media",
     # Operation: trips, time, engine load and the minutes each climb lost against the fleet.
@@ -305,6 +305,34 @@ def load_week(client: str, week: Week, root=None) -> WeekData:
     data.causas_rampa = load_table(client, week, CAUSES_RAMP_TABLE, GPS_ANALYTICS, root=root)
     data.modos = load_table(client, week, MODES_TABLE, GPS_ANALYTICS, root=root)
     return data
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """How much of a week has data: distinct days, the last one, and whether it stops before Sunday (`cut`)."""
+
+    days: int
+    last: date
+    cut: bool
+
+
+def week_coverage(client: str, week: Week, root=None) -> Optional[Coverage]:
+    """The Coverage of a week by its daily table; None when it has none."""
+    table = load_table(client, week, "camion_dia", GOLD, ("dia",), root)
+    days = pd.to_datetime(table["dia"]).dropna().dt.date if table is not None and "dia" in table else pd.Series(dtype=object)
+    if days.empty:
+        return None
+    return Coverage(days=int(days.nunique()), last=days.max(), cut=days.max() < week.sunday)
+
+
+def default_week(client: str, root=None) -> Optional[Week]:
+    """The week the page opens on: the newest one that reaches Sunday, or the newest when none does."""
+    weeks = available_weeks(client, GOLD, root)
+    for week in reversed(weeks):
+        coverage = week_coverage(client, week, root)
+        if coverage is None or not coverage.cut:
+            return week
+    return weeks[-1] if weeks else None
 
 
 def filter_fleet(data: WeekData, fleet: Optional[str]) -> WeekData:
@@ -818,14 +846,47 @@ def performance_by_load(pasadas: Optional[pd.DataFrame], variable: str, metric: 
 
 
 BASELINE_WEEKS = 4          # the week's figures are compared with the mean of up to this many weeks before
+# Figures that add up with the days worked: a week cut short is compared with the same stretch of the others.
+VOLUME_KEYS = ("km_loaded", "pasadas_capacidad", "viajes", "h_subida", "km_subida")
 BASELINE_KEYS = ("lost_minutes", "lost_share", "iv_weighted", "high_load_hours", "high_load_share", "km_loaded")
+
+
+def _since_monday(pasadas: pd.DataFrame, week: Week) -> pd.Series:
+    """Time from the week's Monday 00:00 to each pass (its day when the table has no start time)."""
+    return pd.to_datetime(pasadas["t0"] if "t0" in pasadas else pasadas["dia"]) - pd.Timestamp(week.monday)
+
+
+def _cut_offset(client: str, week: Week, root=None) -> Optional[pd.Timedelta]:
+    """Where a week cut short stops, from its Monday; None for a week that reaches Sunday."""
+    coverage = week_coverage(client, week, root)
+    if coverage is None or not coverage.cut:
+        return None
+    pasadas = load_table(client, week, "pasadas_eval", GOLD, PASADAS_COLUMNS, root)
+    if pasadas is None or pasadas.empty or not {"t0", "dia"} & set(pasadas.columns):
+        return None
+    return _since_monday(pasadas, week).max()
+
+
+def _baseline_weeks(client: str, week: Week, n: int, root=None) -> List[Week]:
+    """Up to `n` weeks before `week`, leaving out the ones cut short unless there is no other."""
+    earlier = [w for w in available_weeks(client, GOLD, root) if w < week]
+    whole = [w for w in earlier if not getattr(week_coverage(client, w, root), "cut", False)]
+    return (whole or earlier)[-n:]
+
+
+def _same_stretch(pasadas: Optional[pd.DataFrame], week: Week, offset: Optional[pd.Timedelta]) -> Optional[pd.DataFrame]:
+    """The passes of `week` up to `offset` from its Monday (all of them without an offset)."""
+    if offset is None or pasadas is None or not {"t0", "dia"} & set(pasadas.columns):
+        return pasadas
+    return pasadas[_since_monday(pasadas, week) <= offset]
 
 
 def kpi_baseline(client: str, week: Week, fleet: Optional[str] = None, n: int = BASELINE_WEEKS,
                  root=None) -> Optional[Dict[str, object]]:
     """The week's figures (week_kpis) averaged over the up to `n` complete weeks before `week`, same
-    fleet: {key: mean, ..., "weeks": [Week, ...]}. None when there is no earlier week."""
-    earlier = [w for w in available_weeks(client, GOLD, root) if w < week][-n:]
+    fleet: {key: mean, ..., "weeks": [Week, ...]}. None when there is no earlier week. When `week` is cut
+    short, VOLUME_KEYS add up only the same stretch of those weeks."""
+    earlier, offset = _baseline_weeks(client, week, n, root), _cut_offset(client, week, root)
     values: Dict[str, list] = {key: [] for key in BASELINE_KEYS}
     used = []
     for previous in earlier:
@@ -833,6 +894,9 @@ def kpi_baseline(client: str, week: Week, fleet: Optional[str] = None, n: int = 
         if data.camiones is None or data.pasadas is None:
             continue
         kpis = week_kpis(data.camiones, data.pasadas)
+        if offset is not None:
+            stretch = week_kpis(data.camiones, _same_stretch(data.pasadas, previous, offset))
+            kpis.update({key: stretch[key] for key in VOLUME_KEYS if key in stretch})
         for key in BASELINE_KEYS:
             if kpis.get(key) is not None:
                 values[key].append(float(kpis[key]))
@@ -930,10 +994,11 @@ def unit_lost_shares(camiones: Optional[pd.DataFrame], pasadas: Optional[pd.Data
 def unit_baseline(client: str, week: Week, unit: Optional[str], n: int = BASELINE_WEEKS,
                   root=None) -> Optional[Dict[str, object]]:
     """The unit's figures (unit_figures) averaged over the up to `n` complete weeks before `week` in
-    which it had a row: {key: mean, ..., "weeks": [Week, ...]}. None without such a week."""
+    which it had a row: {key: mean, ..., "weeks": [Week, ...]}. None without such a week. When `week` is
+    cut short, VOLUME_KEYS add up only the same stretch of those weeks."""
     if not unit:
         return None
-    earlier = [w for w in available_weeks(client, GOLD, root) if w < week][-n:]
+    earlier, offset = _baseline_weeks(client, week, n, root), _cut_offset(client, week, root)
     values: Dict[str, list] = {key: [] for key in UNIT_FIGURES}
     used = []
     for previous in earlier:
@@ -941,6 +1006,13 @@ def unit_baseline(client: str, week: Week, unit: Optional[str], n: int = BASELIN
         figures = unit_figures(data.camiones, data.pasadas, unit)
         if figures is None:
             continue
+        if offset is not None:
+            stretch = _same_stretch(data.pasadas, previous, offset)
+            same = unit_figures(data.camiones, stretch, unit)
+            climbs = base_climbs(stretch)
+            same["pasadas_capacidad"] = float((climbs["unidad"] == unit).sum())
+            # A unit that did not climb in that stretch worked zero, it is not missing.
+            figures.update({key: same[key] or 0.0 for key in VOLUME_KEYS if key in same})
         for key, value in figures.items():
             if value is not None:
                 values[key].append(value)

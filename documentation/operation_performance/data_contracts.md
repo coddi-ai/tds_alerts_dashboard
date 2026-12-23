@@ -295,6 +295,12 @@ con la carga nominal de ficha.
   - *Índice de velocidad de la flota*: IV de la población base ponderado por `dist_m` (la mediana simple va en la leyenda).
   - *Distancia subida cargado*: suma de `dist_m` de las subidas cargadas; leyenda = horas y, con payload
     medido (CDA), kt movidas = suma por viaje de la mediana de `payload_t_media` de sus pasadas cargadas.
+- **Semana incompleta** (`week_coverage`, por los días de `camion_dia`): la que termina antes del domingo. La página abre en la
+  última que llega al domingo (`default_week`), el selector dice «n de 7 días» y un aviso indica hasta qué fecha hay datos. Lo que
+  se acumula con los días (`VOLUME_KEYS`: distancia, viajes, horas y subidas) se compara con el mismo tramo de las semanas
+  anteriores, desde el lunes hasta la hora de la última pasada (`t0`). Una semana incompleta no sirve de referencia, salvo que no haya otra.
+- **Evidencia de las causas**: `telemetria` y `aceite` vienen con punto decimal y «(p0)»; `plain_evidence` los muestra con los
+  decimales del idioma y como «percentil 0, de los más bajos» (hasta 10) o «de los más altos» (desde 90).
 - **Ficha de la unidad**: cada cifra (`unit_figures`) se compara con el promedio de la misma unidad en
   hasta 4 semanas anteriores en que tuvo datos (`unit_baseline`), con un chip en la escala de severidad.
   Con juicio: IV relativo e IV contra la curva (mayor es mejor; ±0,01 parecido, −0,03 rojo), minutos

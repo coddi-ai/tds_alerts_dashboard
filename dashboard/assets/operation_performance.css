@@ -368,3 +368,8 @@
 /* Caminos y ficha GPS */
 .opp-gps__weeks { display: inline-flex; gap: 3px; vertical-align: middle; }
 .opp-gps__weeks span { width: 16px; height: 16px; border-radius: 3px; }
+/* Semana incompleta */
+.opp-week-cut { margin-top: 4px; padding: 6px 10px; border-left: 4px solid #e09f3e; border-radius: 6px; background: #fdf0c9; color: #6b4a00; }
+/* A redrawn responsive figure gets height 100% of a parent without height (0 px) when the window changes size: its
+   first layer stays in the flow, so the figure always keeps its own height. */
+.opp-panel .js-plotly-plot .svg-container > .main-svg:first-child { position: static !important; display: block; }
