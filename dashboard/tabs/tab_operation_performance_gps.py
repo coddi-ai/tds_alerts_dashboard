@@ -1,5 +1,7 @@
 """Operación y rendimiento: the layout of what GPS Analytics publishes for the whole period.
 
+    Rutas                 the routes of the week, from a loading area to a dumping area and back: map, trips per truck and
+                          time against the other trucks on the same route (operation_performance_hauls)
     Caminos               "Zonas" (road map, portfolio of slow sectors, stop zones) or "Pendiente y velocidad"
                           (the whole network by direction of travel), chosen in a selector
     Carga, combustible    the load of each trip against an editable target (10/10/20 rule), fuel per truck, slip
@@ -9,7 +11,7 @@
     Supuestos y calidad   collapsed next to the method of the page
 
 Caminos and Carga cover every comparable week and ignore the week filter: each card says which weeks it reads.
-The three tabs are filled when they are opened (operation_performance_gps_callbacks). A table that is not
+The four tabs are filled when they are opened (operation_performance_gps_callbacks). A table that is not
 published yet shows an empty state. Data: src/data/operation_performance_gps.py.
 """
 
@@ -22,11 +24,13 @@ import pandas as pd
 from dash import dcc, html
 
 from dashboard.components import operation_performance_gps as parts
+from dashboard.components import operation_performance_hauls as hauls_view
 from dashboard.components import operation_performance_load as load
 from dashboard.components import operation_performance_routes as routes_view
 from dashboard.components import operation_performance_views as views
 from src.data import operation_performance as op
 from src.data import operation_performance_gps as gd
+from src.data import operation_performance_hauls as hauls
 from src.data import operation_performance_routes as routes
 from src.i18n import t
 
@@ -201,6 +205,32 @@ def _trend_card(gps: gd.GpsData) -> dbc.Card:
 # ------------------------------------------------------------------------------------------------
 # Recorridos
 # ------------------------------------------------------------------------------------------------
+
+HAUL_WAYS = (hauls.LOADED, hauls.EMPTY)
+
+
+def hauls_tab(client: str, folder: str, units: Optional[list]) -> list:
+    """Rutas: update_hauls fills the cards, the map and the tables for the direction, truck and route chosen."""
+    legs = hauls.week_legs(client, folder, units)
+    if legs.empty:
+        return [views.empty_state(t("opp.haul.none_title"), t("opp.haul.none_text"), icon="fa-route")]
+    controls = [
+        _radio("opp-haul-way", HAUL_WAYS, "opp.haul.way", t("opp.haul.way")),
+        _dropdown("opp-haul-unit", hauls_view.unit_options(legs), "todos", t("opp.gps.col.unit"), 180),
+        _dropdown("opp-haul-route", [{"label": t("opp.haul.all_routes"), "value": "todas"}], "todas", t("opp.haul.col.route"), 210),
+        _radio("opp-haul-base", MAP_BASES, "opp.map.base", t("opp.map.base")),
+    ]
+    route_map = views.panel_card(t("opp.panel.haul_map.title"), t("opp.panel.haul_map.question"), _graph("opp-haul-map"), controls=controls,
+                                 caption=html.Span(id="opp-haul-caption"), how_to_read=t("opp.panel.haul_map.how"), icon="fa-map-location-dot",
+                                 panel_id="opp-haul-map-card")
+    listed = views.panel_card(t("opp.panel.haul_routes.title"), t("opp.panel.haul_routes.question"), html.Div(id="opp-haul-routes"),
+                              how_to_read=t("opp.panel.haul_routes.how"), icon="fa-route")
+    trucks = views.panel_card(t("opp.panel.haul_trucks.title"), t("opp.panel.haul_trucks.question"), html.Div(id="opp-haul-trucks"),
+                              how_to_read=t("opp.panel.haul_trucks.how", n=hauls.MIN_TRIPS, peers=hauls.MIN_PEERS, compared=hauls.MIN_COMPARED), icon="fa-truck")
+    times = views.panel_card(t("opp.panel.haul_times.title"), t("opp.panel.haul_times.question"), html.Div(id="opp-haul-times"),
+                             caption=html.Strong(id="opp-haul-times-route"), how_to_read=t("opp.panel.haul_times.how"), icon="fa-stopwatch")
+    return [html.Div(id="opp-haul-top", className="mb-4"), route_map, listed, trucks, times]
+
 
 HORIZONS = (-480, -240, -120, -60, 60, 120, 240, 480, 720, 1440)     # minutes
 OPENING_HOUR, OPENING_HORIZON = "04:00", 120

@@ -1,7 +1,7 @@
 """Monitoreo > Operación y rendimiento: rimpull and performance of haul trucks (OP-PE).
 
 Each truck is compared with its manufacturer curve to decide which trucks go to the bottom of the
-pit and which ones are reviewed, and why. Five views, the last three in tab_operation_performance_gps.py:
+pit and which ones are reviewed, and why. Six views, the last four in tab_operation_performance_gps.py:
 
     Flota (the decision for the whole fleet)
         1. the week in figures that tie performance to the operation (minutes lost, engine hours at
@@ -27,6 +27,9 @@ pit and which ones are reviewed, and why. Five views, the last three in tab_oper
 
         Between its alerts and its weeks, GPS Analytics' sheet of the unit: where it is slower than its peers,
         where its time goes and its fuel.
+
+    Rutas
+        from where to where the trucks go in the week, by which road and how long each one takes.
 
     Caminos · Carga, combustible y frenos · Recorridos
         what GPS Analytics publishes for every comparable week (the first two ignore the week filter) and the
@@ -60,7 +63,7 @@ from src.data import operation_performance_gps as gd
 from src.i18n import t
 
 MAP_BASES = ("satelite", "calles")
-VIEWS = ("flota", "unidad", "caminos", "carga", "recorridos")
+VIEWS = ("flota", "unidad", "rutas", "caminos", "carga", "recorridos")
 
 
 def create_layout() -> html.Div:
@@ -102,6 +105,7 @@ def build_page(data: op.WeekData, all_fleets: bool, view: Optional[str] = None) 
     tabs = dcc.Tabs(id="opp-view-tabs", value=view if view in VIEWS else VIEWS[0], className="mb-4", children=[
         _tab(t("opp.view.fleet"), "flota", _fleet_view(data, unit, all_fleets)),
         _tab(t("opp.view.unit"), "unidad", _unit_view(data, unit)),
+        _tab(t("opp.view.hauls"), "rutas", gps_tab.lazy_tab("rutas")),
         _tab(t("opp.view.roads"), "caminos", gps_tab.lazy_tab("caminos")),
         _tab(t("opp.view.load"), "carga", gps_tab.lazy_tab("carga")),
         _tab(t("opp.view.routes"), "recorridos", gps_tab.lazy_tab("recorridos")),

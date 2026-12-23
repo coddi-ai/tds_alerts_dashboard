@@ -5,7 +5,7 @@ Pestaña **Monitoreo > Operación y rendimiento** (`/monitoring/operation-and-pe
 fabricante** (rimpull en subida, retardo en bajada) para decidir quién está **conforme** y quién se
 **revisa**, y por qué. En pantalla el IV se llama **índice de velocidad**.
 
-**Cinco pestañas**: Flota y Evidencia por unidad, que siguen la semana y la flota elegidas; y Caminos, Carga,
+**Seis pestañas**: Flota, Evidencia por unidad y Rutas, que siguen la semana y la flota elegidas; y Caminos, Carga,
 combustible y frenos y Recorridos, que salen de GPS Analytics (ver "Vistas de GPS Analytics").
 
 - **Flota** (la decisión): los **indicadores de la semana** (desempeño ligado a la operación, con su
@@ -260,6 +260,18 @@ publica `scripts/publicar_s3.py --tablas todo` de GPS-Analytics.
   camiones; carga objetivo de ficha. Así se presentan en Supuestos y calidad.
 - **Fuera de la página**: el ranking de causas, la red completa y los enlaces sin simplificar del tablero local.
 
+**Rutas** (`operation_performance_hauls.py`) tampoco pide tablas nuevas. Arma los viajes de la semana con `detenciones` (dónde y
+cuándo cargó o descargó cada camión), `periodo/areas` (qué lugar es) y `tramos` de plata (`t0`, `dist_m`, `lat`, `lon`: distancia y trazado):
+- **Viaje**: del fin de una carga al inicio de la descarga siguiente (ida, cargado), o de una descarga a la carga siguiente (regreso,
+  vacío). Varias cargas o descargas seguidas cuentan como una. Quedan fuera los de menos de 0,3 km, los de más de 120 min (la señal se
+  cortó: Capstone no trae datos después de las 09:30) y los que salen y llegan a la misma área.
+- **Ruta**: los viajes con la misma área de origen y destino, sin importar el camino. Áreas: C1, C2… (carga) y D1, D2… (descarga), por horas
+  de uso; no son nombres de la faena. Como salen de las semanas comparables, en otra semana hay más viajes a «Otro lugar» (Capstone S43: 51 %
+  de las descargas).
+- **Tiempo frente a los demás**: minutos del camión contra la mediana de los otros en la misma ruta (5 viajes propios, 3 camiones con 5);
+  el del camión se pondera por sus viajes y pide 10 comparados. Incluye las esperas del camino. Colores de consumo (5 % y 7,5 %),
+  provisorios. No separa modelos: con varias flotas, filtrar una.
+
 **Recorridos** no usa tablas del período para el movimiento: lee `senales`, `pasadas` y `detenciones` de la ventana pedida
 (hasta 8 camiones), en hora local de faena. Al abrir la pestaña consulta sola: último día de la semana en que, de 04:00 a
 06:00, hay señal de al menos la mitad de los camiones del día con más camiones; hasta 8, primero la unidad de la página y luego
@@ -413,6 +425,7 @@ IV / mediana de la flota en la misma rampa (es el que decide). **HP en pendiente
 | `dashboard/components/operation_performance_gps.py`, `_load.py`, `_routes.py` | Figuras y tablas de Caminos, ficha GPS y supuestos; de Carga; de Recorridos |
 | `dashboard/tabs/tab_operation_performance_gps.py`, `dashboard/callbacks/operation_performance_gps_callbacks.py` | Layout y callbacks de esas pestañas; se llenan al abrirlas |
 | `src/data/operation_performance_priority.py`, `dashboard/components/operation_performance_priority.py` | Qué revisar primero: reglas y tarjeta (`tests/test_operation_performance_priority.py`) |
+| `src/data/operation_performance_hauls.py`, `dashboard/components/operation_performance_hauls.py` | Rutas: viajes, resúmenes, mapa y tablas (`tests/test_operation_performance_hauls.py`) |
 | `tests/test_operation_performance_gps.py`, `tests/test_operation_performance_routes.py` | Pruebas de esas vistas |
 | `tests/test_operation_performance.py` | Reglas, figuras, layout, callbacks y registro |
 

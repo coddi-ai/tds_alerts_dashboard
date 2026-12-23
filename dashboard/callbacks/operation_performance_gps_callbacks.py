@@ -1,8 +1,8 @@
 """Callbacks of the GPS Analytics views of Operación y rendimiento (dashboard/tabs/tab_operation_performance_gps.py):
-Caminos, Carga, combustible y frenos, Recorridos and the unit's GPS sheet. Registered on import, from
+Rutas, Caminos, Carga, combustible y frenos, Recorridos and the unit's GPS sheet. Registered on import, from
 operation_performance_callbacks.
 
-The three tabs are filled the first time they are opened after the page is built (a change of week or fleet builds
+The four tabs are filled the first time they are opened after the page is built (a change of week or fleet builds
 it again), so a page nobody opens them in never pays for their maps.
 """
 
@@ -15,12 +15,14 @@ from dash import ALL, Input, Output, State, callback, clientside_callback, ctx, 
 from dash.exceptions import PreventUpdate
 
 from dashboard.components import operation_performance_gps as parts
+from dashboard.components import operation_performance_hauls as hauls_view
 from dashboard.components import operation_performance_load as load
 from dashboard.components import operation_performance_routes as routes_view
 from dashboard.components import operation_performance_views as views
 from dashboard.tabs import tab_operation_performance_gps as tab
 from src.data import operation_performance as op
 from src.data import operation_performance_gps as gd
+from src.data import operation_performance_hauls as hauls
 from src.data import operation_performance_routes as routes
 from src.i18n import t
 from src.utils.logger import get_logger
@@ -311,6 +313,94 @@ def update_trends(signal, unit, client):
 @callback(Output("opp-unit-gps", "children"), Input("opp-unit", "value"), State("client-selector", "value"), prevent_initial_call=True)
 def update_unit_gps(unit, client):
     return parts.unit_gps(gd.load_gps(client), unit)
+
+
+# ------------------------------------------------------------------------------------------------
+# Rutas
+# ------------------------------------------------------------------------------------------------
+
+def _fleet_units(client, folder, fleet) -> Optional[list]:
+    """The trucks of the selected fleet; None for the whole of it (also the ones without climbs that week)."""
+    if fleet in (None, "all"):
+        return None
+    data = _week_data(client, folder, fleet)
+    return data.camiones["unidad"].astype(str).tolist() if data is not None and data.camiones is not None else []
+
+
+@callback(Output("opp-lazy-rutas", "children"), Input("opp-view-tabs", "value"), State("opp-lazy-rutas", "children"), *PAGE_STATE)
+def open_hauls(view, filled, client, folder, fleet):
+    def build():
+        if not client or not folder:
+            raise PreventUpdate
+        return tab.hauls_tab(client, folder, _fleet_units(client, folder, fleet))
+    return _open("rutas", view, filled, build)
+
+
+@callback(
+    Output("opp-haul-route", "value"),
+    Output("opp-haul-unit", "value"),
+    Input({"type": hauls_view.ROUTE_BUTTON, "route": ALL}, "n_clicks"),
+    Input({"type": hauls_view.UNIT_BUTTON, "unit": ALL}, "n_clicks"),
+    Input("opp-haul-way", "value"),
+    State("opp-haul-route", "value"),
+    State("opp-haul-unit", "value"),
+    prevent_initial_call=True,
+)
+def choose_haul(_routes, _units, _way, route, unit):
+    """A route or a truck clicked on its table is chosen; clicked again, all of them come back. The routes of one
+    direction are not those of the other."""
+    if ctx.triggered_id == "opp-haul-way":
+        return "todas", no_update
+    clicked = _button_value(hauls_view.ROUTE_BUTTON, "route")
+    if clicked:
+        return ("todas" if clicked == route else clicked), no_update
+    clicked = _button_value(hauls_view.UNIT_BUTTON, "unit")
+    if clicked:
+        return no_update, ("todos" if clicked == unit else clicked)
+    raise PreventUpdate
+
+
+@callback(
+    Output("opp-haul-top", "children"),
+    Output("opp-haul-map", "figure"),
+    Output("opp-haul-routes", "children"),
+    Output("opp-haul-trucks", "children"),
+    Output("opp-haul-times", "children"),
+    Output("opp-haul-times-route", "children"),
+    Output("opp-haul-caption", "children"),
+    Output("opp-haul-route", "options"),
+    Input("opp-haul-way", "value"),
+    Input("opp-haul-unit", "value"),
+    Input("opp-haul-route", "value"),
+    Input("opp-haul-base", "value"),
+    *PAGE_STATE,
+)
+def update_hauls(way, unit, route, base, client, folder, fleet):
+    """The cards and the trucks' tables always read the whole fleet; the map and the routes, the truck chosen."""
+    if not client or not folder:
+        raise PreventUpdate
+    legs = hauls.week_legs(client, folder, _fleet_units(client, folder, fleet))
+    legs = legs[legs["sentido"] == way]
+    everyone, trucks = hauls.summary(legs), hauls.by_truck(legs)
+    overview = hauls.truck_overview(trucks)
+    unit = unit if unit in set(legs["unidad"]) else None
+    mine = legs[legs["unidad"] == unit] if unit else legs
+    listed = hauls.summary(mine)
+    selected = route if route in set(listed["ruta"]) else None
+    # A route of a few trips clutters the map: it stays in the table, and is drawn when it is chosen.
+    often = listed[listed["viajes"] >= hauls.MIN_TRIPS]
+    drawn = [selected] if selected else (often if len(often) else listed)["ruta"].tolist()
+    lines = hauls.usual_paths(client, folder, mine[mine["ruta"].isin(drawn)])
+    sample = hauls.paths(client, folder, mine[mine["ruta"] == selected].head(hauls_view.DRAWN_TRIPS)) if selected else []
+    timed = selected or (listed["ruta"].iloc[0] if len(listed) else None)
+    figure = hauls_view.route_map(listed, lines, sample, selected, gd.load_gps(client), base,
+                                  revision=f"haul-{client}-{folder}-{fleet}-{way}-{unit}-{selected}")
+    who = t("opp.trend.reading.unit", unit=unit) if unit else t("opp.haul.all_units").lower()
+    caption = t("opp.haul.caption_one", n=views.fmt(int((mine["ruta"] == selected).sum()), 0), route=hauls_view.route_label(selected),
+                who=who) if selected else t("opp.haul.caption", n=views.fmt(len(mine), 0), routes=len(listed), who=who)
+    return (hauls_view.cards(everyone, trucks, overview), figure, hauls_view.routes_table(listed, selected),
+            hauls_view.matrix_table(everyone, trucks, overview, unit, selected), hauls_view.times_table(trucks, timed, unit),
+            hauls_view.route_label(timed) if timed else "", caption, hauls_view.route_options(listed))
 
 
 # ------------------------------------------------------------------------------------------------

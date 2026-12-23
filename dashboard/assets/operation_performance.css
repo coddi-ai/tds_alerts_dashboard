@@ -387,3 +387,5 @@
 #opp-priority-card .oil-table tbody th { vertical-align: top; }
 #opp-priority-card .oil-table td { vertical-align: top; white-space: normal; min-width: 130px; }
 #opp-priority-card .oil-table td:first-child { min-width: 0; }
+/* Rutas */
+#opp-haul-trucks .oil-table th:not(:last-child) { white-space: nowrap; }
