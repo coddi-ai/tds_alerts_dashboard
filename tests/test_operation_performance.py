@@ -1998,11 +1998,32 @@ def test_fleet_alert_counts_covers_the_two_weeks(monkeypatch):
 
     monkeypatch.setattr(loaders, "load_alerts_for_scope", scope)
     monkeypatch.setattr(loaders, "client_has_alert_partitions", lambda client: True)
+    monkeypatch.setattr(loaders, "latest_alert_timestamp", lambda client: pd.Timestamp("2026-11-23 03:00"))
     week = op.Week(2026, 47)
     assert fleet_alert_counts("cda", week.sunday, ["09", "10", "11"]) == {"09": 2, "10": 1, "11": 0}
     assert asked == {"start": date(2026, 11, 9), "end": week.sunday}
     monkeypatch.setattr(loaders, "client_has_alert_partitions", lambda client: False)
     assert fleet_alert_counts("cda", week.sunday, ["09"]) is None
+
+
+def test_the_fleet_says_when_the_alerts_end_before_the_week(fuel_root, alerts_scope, monkeypatch):
+    import src.data.loaders as loaders
+    from dashboard.callbacks import operation_performance_callbacks as cb
+    from src.data.operation_performance_alerts import alerts_until, fleet_alert_counts
+
+    monkeypatch.setattr(loaders, "client_has_alert_partitions", lambda client: True)
+
+    def note(newest):
+        monkeypatch.setattr(loaders, "latest_alert_timestamp", lambda client: newest)
+        return cb.update_fleet("dispersion", None, CLIENT, "Week47Year2026", "all")[1]
+
+    assert cb.t("opp.scatter.alerts_ended", until="25-10-2026") in note(pd.Timestamp("2026-10-21 10:00"))
+    assert alerts_until(CLIENT) == date(2026, 10, 25)
+    assert fleet_alert_counts(CLIENT, date(2026, 11, 22), ["T1"]) is None       # not known, never 0
+    assert cb.t("opp.scatter.alerts_partial", until="15-11-2026") in note(pd.Timestamp("2026-11-09 10:00"))
+    whole = note(pd.Timestamp("2026-11-17 10:00"))                               # its week is the selected one
+    assert "09-11-2026" in whole and "15-11-2026" not in whole
+    assert cb.t("opp.scatter.alerts_unknown") not in note(None)
 
 
 def test_fleet_alert_counts_leaves_out_the_units_the_viewer_may_not_see(monkeypatch, tmp_path):

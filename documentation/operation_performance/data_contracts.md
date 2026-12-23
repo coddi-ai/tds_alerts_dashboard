@@ -371,7 +371,8 @@ con la carga nominal de ficha.
   domingo de la semana elegida (hora de Chile). `alert_state`: 0–1 normal, 2–5 algunas, más de 5 anormal;
   radio 1×, 1,5× y 2×. El color sigue siendo el IV. Una unidad cuyas alertas el usuario no puede ver
   (`config/unit_filter.yaml`) va sin relleno, nunca como 0 alertas; un cliente sin alertas, todas del mismo
-  tamaño y con aviso.
+  tamaño y con aviso. Lee `alerts/golden/<cliente>/<lunes>/file.parquet`. Si las alertas terminan antes de los 14 días, mismo
+  tamaño y aviso; si terminan dentro de ellos, se cuentan las que hay y la nota dice hasta cuándo (`alerts_until`).
 - **Semanas anteriores**: `camion_dia` de cada semana completa hasta la elegida. Línea de la unidad =
   media móvil de 3 días calendario de su `iv_rel_p50` diario, cada día ponderado por sus `pasadas`;
   línea de la flota = media móvil de 3 días de la mediana diaria de su flota. Los ejes marcan cada

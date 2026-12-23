@@ -105,10 +105,27 @@ def alert_window(sunday: date, days: int = ALERT_WINDOW_DAYS) -> Tuple[date, dat
     return sunday - timedelta(days=days - 1), sunday
 
 
+def alerts_until(client: Optional[str]) -> Optional[date]:
+    """Sunday (UTC week, like the partitions) of the last week with alerts, or None when it is not known. After it
+    a truck without alerts is not known to be quiet: the client's alerts may simply not have arrived."""
+    if not client:
+        return None
+    from src.data.loaders import latest_alert_timestamp     # see unit_week_alerts
+
+    try:
+        newest = latest_alert_timestamp(client)
+    except Exception:
+        logger.exception("Operación y rendimiento: could not read the newest alert of %s", client)
+        return None
+    if newest is None or pd.isna(newest):
+        return None
+    return (newest + pd.Timedelta(days=6 - newest.weekday())).date()
+
+
 def fleet_alert_counts(client: Optional[str], sunday: date, units: Iterable[str],
                        days: int = ALERT_WINDOW_DAYS) -> Optional[Dict[str, int]]:
     """Alerts each unit raised in the `days` days up to `sunday` (0 when it raised none). None when the client
-    has no alerts at all or they cannot be read: "no alerts" and "not known" must not look the same. For the
+    has no alerts at all, they end before those days or they cannot be read: "no alerts" and "not known" must not look the same. For the
     same reason a unit whose alerts this viewer may not see (src/data/unit_filter.py) is left out, not 0."""
     if not client:
         return None
@@ -119,6 +136,9 @@ def fleet_alert_counts(client: Optional[str], sunday: date, units: Iterable[str]
     first, last = alert_window(sunday, days)
     try:
         if not client_has_alert_partitions(client):
+            return None
+        until = alerts_until(client)
+        if until is not None and until < first:
             return None
         alerts = load_alerts_for_scope(client, start_date=first, end_date=last)
     except Exception:

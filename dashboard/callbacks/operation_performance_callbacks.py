@@ -530,11 +530,15 @@ def update_fleet(view, x, client, folder, fleet):
         counts = op_alerts.fleet_alert_counts(client, data.week.sunday, stress["unidad"])
         figure = charts.stress_scatter_figure(stress, x, tab.SCATTER_Y, measured, alerts=counts)
         how = [t("opp.panel.scatter.how")]
+        first, last = op_alerts.alert_window(data.week.sunday)
+        until = op_alerts.alerts_until(client)
         if counts is None:
-            how.append(t("opp.scatter.alerts_unknown"))
+            how.append(t("opp.scatter.alerts_ended", until=_date(until)) if until is not None and until < first
+                       else t("opp.scatter.alerts_unknown"))
         else:
-            first, last = op_alerts.alert_window(data.week.sunday)
             how.append(t("opp.scatter.alerts_window", start=_date(first), end=_date(last)))
+            if until is not None and until < last:
+                how.append(t("opp.scatter.alerts_partial", until=_date(until)))
             if not set(stress["unidad"]) <= set(counts):
                 how.append(t("opp.scatter.alerts_hidden"))
         missing = op.sort_units(stress.loc[stress[x].isna() & stress["iv_p50"].notna(), "unidad"])
