@@ -2880,6 +2880,7 @@
  "opp.focus.trend_hint": "Cada cifra se compara con el promedio de sus semanas anteriores.",
  "opp.focus.trips": "Viajes cargados",
  "opp.focus.trips_caption": "{km} km subidos cargado",
+ "opp.forbidden": "No tiene permisos para ver esta página.",
  "opp.heatmap.colorbar_iv": "Índice de velocidad",
  "opp.heatmap.decision": "Decisión",
  "opp.hover.anomalous_signal": "Señal anómala: revisar el sensor antes que el motor",

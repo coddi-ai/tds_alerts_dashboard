@@ -27,6 +27,7 @@ from dashboard.services_registry import (
     SERVICE_SECTIONS,
     nav_icon,
     nav_path as _nav_path,
+    requires_admin,
     section_label,
     service_label,
 )
@@ -475,6 +476,10 @@ def build_navigation_items(selected_client: str, user_data: dict) -> list:
         # Troubleshooting links out to another deployment: without a usable
         # agent URL (TROUBLESHOOTING_AGENT_URL set empty) the tab is pulled.
         if service_id == "agents-troubleshooting" and not troubleshooting_agent_configured():
+            return False
+        # Admin-only services (the switch: services_registry.ADMIN_ONLY_SERVICES): the client must have them AND an
+        # admin be looking. Out of the switch, a service is shown to every user of the clients that have it.
+        if requires_admin(service_id) and not is_admin(user_data):
             return False
         return is_service_enabled(selected_client, service_id)
 

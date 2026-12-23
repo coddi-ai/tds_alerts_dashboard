@@ -205,6 +205,15 @@ def week47(data_root):
     return op.load_week(CLIENT, op.Week(2026, 47))
 
 
+@pytest.fixture(autouse=True)
+def callbacks_as_admin(monkeypatch):
+    """While the page is admin-only every callback re-checks the role on the server. These tests call the
+    callbacks directly, with no request, as an admin would; the check itself is tested in "Admin only"."""
+    from dashboard.callbacks import operation_performance_callbacks as cb
+
+    monkeypatch.setattr(cb, "verified_is_admin", lambda: True)
+
+
 # ------------------------------------------------------------------------------------------------
 # Weeks
 # ------------------------------------------------------------------------------------------------
@@ -1246,6 +1255,213 @@ def test_data_sources_are_probed(data_root):
 
 
 # ------------------------------------------------------------------------------------------------
+# Admin only: on top of being enabled for the client, the page is shown to admins and nobody else,
+# while it is in the switch (services_registry.ADMIN_ONLY_SERVICES). Each test sets the switch
+# itself (admin_only / open_to_every_user), so they hold whichever way it is set today.
+# ------------------------------------------------------------------------------------------------
+
+SERVICE = "monitoring-operation-performance"
+PAGE_PATH = "/monitoring/operation-and-performance"
+CLIENT_USER = "capstone_user"     # role "client" (config/users.py), a client that has the service
+OTHER_CLIENT_USER = "emin_user"   # role "client", a client without the service (config/client_services.json)
+ADMIN_USER = "admin"
+
+
+@pytest.fixture
+def admin_only(monkeypatch):
+    """The switch ON for this page, whatever services_registry.ADMIN_ONLY_SERVICES holds today."""
+    from dashboard import services_registry as reg
+
+    monkeypatch.setattr(reg, "ADMIN_ONLY_SERVICES", frozenset({SERVICE}))
+
+
+@pytest.fixture
+def open_to_every_user(monkeypatch):
+    """The switch OFF: the page taken out of services_registry.ADMIN_ONLY_SERVICES."""
+    from dashboard import services_registry as reg
+
+    monkeypatch.setattr(reg, "ADMIN_ONLY_SERVICES", frozenset())
+
+
+@pytest.fixture
+def signed_in():
+    """`signed_in(username)`: a request whose Flask session belongs to that user (as after a login)."""
+    import dash
+    import flask
+
+    app = dash.Dash(__name__).server       # a Dash app: the route guard builds its redirects with it
+    app.secret_key = "test"
+    contexts = []
+
+    def sign_in(username):
+        context = app.test_request_context("/")
+        context.push()
+        flask.session["dashboard_user"] = username
+        contexts.append(context)
+
+    yield sign_in
+    while contexts:
+        contexts.pop().pop()
+
+
+def _browser_user(username, role):
+    return {"username": username, "role": role, "clients": ["CDA", "CAPSTONE"]}
+
+
+def _sidebar_links(role, client="CAPSTONE", username=None):
+    from dashboard import layout
+
+    user = _browser_user(username or (ADMIN_USER if role == "admin" else CLIENT_USER), role)
+    return [sub["id"] for section in layout.build_navigation_items(client, user) for sub in section["subsections"]]
+
+
+def _route_guard():
+    """The route guard's callback (access_control_callbacks), registered on a stand-in app."""
+    from dashboard.callbacks import access_control_callbacks as access_control
+
+    class Recorder:
+        def callback(self, *args, **kwargs):
+            def decorate(function):
+                self.guard = function
+                return function
+            return decorate
+
+    recorder = Recorder()
+    access_control.register_access_control_callbacks(recorder)
+    return recorder.guard
+
+
+def test_the_sidebar_shows_the_page_only_to_an_admin(admin_only, monkeypatch):
+    from dashboard import services_registry as reg
+
+    assert SERVICE in _sidebar_links("admin")
+    assert SERVICE not in _sidebar_links("client")
+    assert "monitoring-alerts" in _sidebar_links("client")   # the rest of Monitoreo stays as it was
+    # Never a landing page, not even for a client whose only service it were.
+    monkeypatch.setattr(reg, "is_service_enabled", lambda client, service: service == SERVICE)
+    assert reg.first_enabled_service_path("CAPSTONE") is None
+
+
+def test_the_route_guard_sends_a_non_admin_away_even_if_the_browser_says_admin(admin_only, signed_in):
+    from dash.exceptions import PreventUpdate
+
+    guard = _route_guard()
+    signed_in(CLIENT_USER)
+    redirected = guard(PAGE_PATH, _browser_user(CLIENT_USER, "admin"), "CAPSTONE")   # the browser CLAIMS admin
+    assert redirected and "operation-and-performance" not in redirected
+    signed_in(ADMIN_USER)
+    with pytest.raises(PreventUpdate):                       # an admin stays on the page
+        guard(PAGE_PATH, _browser_user(ADMIN_USER, "admin"), "CAPSTONE")
+
+
+def test_the_page_layout_denies_a_non_admin_and_an_anonymous_visitor(admin_only, signed_in):
+    import flask
+    from dashboard.pages import monitoring_operation_performance as page
+    from src.i18n import t
+
+    with flask.Flask(__name__).test_request_context("/"):
+        assert page.layout().children == t("opp.forbidden")
+    signed_in(CLIENT_USER)
+    assert page.layout().children == t("opp.forbidden")
+    signed_in(ADMIN_USER)
+    assert "opp-week" in str(page.layout())
+
+
+def test_every_callback_refuses_a_non_admin_on_the_server(admin_only, data_root, signed_in, monkeypatch):
+    import ast
+    import inspect
+
+    from dash.exceptions import PreventUpdate
+    from dashboard import auth
+    from dashboard.callbacks import operation_performance_callbacks as cb
+
+    wrapped = []
+    for node in ast.parse(inspect.getsource(cb)).body:
+        if isinstance(node, ast.FunctionDef):
+            names = [getattr(d.func if isinstance(d, ast.Call) else d, "id", None) for d in node.decorator_list]
+            if "callback" in names:
+                assert names[-1] == "_admin_gate", f"{node.name} does not re-check the role"
+                wrapped.append(node.name)
+    assert len(wrapped) >= 20
+
+    monkeypatch.setattr(cb, "verified_is_admin", auth.verified_is_admin)    # the real check, not the fixture's admin
+    with pytest.raises(PreventUpdate):                                     # no session at all
+        cb.populate_weeks(CLIENT)
+    signed_in(CLIENT_USER)
+    with pytest.raises(PreventUpdate):
+        cb.populate_weeks(CLIENT)
+    with pytest.raises(PreventUpdate):
+        cb.render_opp_page(CLIENT, "Week47Year2026", "all")
+    signed_in(ADMIN_USER)
+    assert cb.populate_weeks(CLIENT)[1] == "Week47Year2026"
+
+
+def test_out_of_the_switch_every_user_of_a_client_with_the_service_gets_the_page(
+        open_to_every_user, data_root, signed_in, monkeypatch):
+    """Taking the page out of services_registry.ADMIN_ONLY_SERVICES is all it takes to open it: sidebar, route
+    guard, page and callbacks follow. Which clients have it is still config/client_services.json's call."""
+    from dash.exceptions import PreventUpdate
+    from dashboard import auth
+    from dashboard import services_registry as reg
+    from dashboard.callbacks import operation_performance_callbacks as cb
+    from dashboard.pages import monitoring_operation_performance as page
+
+    assert SERVICE in _sidebar_links("client")
+    assert SERVICE not in _sidebar_links("client", client="EMIN", username=OTHER_CLIENT_USER)   # EMIN has no OP-PE
+    guard = _route_guard()
+    signed_in(CLIENT_USER)
+    with pytest.raises(PreventUpdate):                       # the client user stays on the page
+        guard(PAGE_PATH, _browser_user(CLIENT_USER, "client"), "CAPSTONE")
+    assert "opp-week" in str(page.layout())
+    monkeypatch.setattr(cb, "verified_is_admin", auth.verified_is_admin)    # the real check, not the fixture's admin
+    assert cb.populate_weeks(CLIENT)[1] == "Week47Year2026"
+    signed_in(OTHER_CLIENT_USER)
+    redirected = guard(PAGE_PATH, {"username": OTHER_CLIENT_USER, "role": "client", "clients": ["EMIN"]}, "EMIN")
+    assert redirected and "operation-and-performance" not in redirected
+    # It may now be a landing page, like any other service.
+    monkeypatch.setattr(reg, "is_service_enabled", lambda client, service: service == SERVICE)
+    assert reg.first_enabled_service_path("CAPSTONE") == reg.NAV_PATHS[SERVICE]
+
+
+def test_the_campbell_guide_follows_the_switch():
+    """Campbell AI tells users where to look: its guide must say the page is for admins exactly while it is in
+    services_registry.ADMIN_ONLY_SERVICES. Flipping the switch means editing the guide too."""
+    from dashboard import services_registry as reg
+    from src.campbell_ai.prompts import load_prompt
+
+    entry = load_prompt("dashboard_guide.md").split("**Operación y rendimiento**", 1)[1].split("\n  - **", 1)[0]
+    admin_only = reg.requires_admin(SERVICE)
+    assert ("administradores" in entry) == admin_only, (
+        "src/campbell_ai/prompts/dashboard_guide.md, Operación y rendimiento: "
+        + ("say it is shown only to Coddi admin users" if admin_only else
+           "the page is open to every user now: drop 'solo visible para usuarios administradores...', e.g. back to "
+           "'(solo empresas con este módulo, hoy CDA y Capstone)'"))
+
+
+def test_tables_hold_only_the_units_the_viewer_may_see(data_root, unit_filter_config, signed_in):
+    unit_filter_config("enabled: true\nclients:\n  testco:\n    units: [T1, T3]\nexcluded_units:\n  testco: [T4]\n")
+    week = op.Week(2026, 47)
+    assert sorted(op.load_week(CLIENT, week).camiones["unidad"]) == ["T1", "T2", "T3", "T4", "T5"]   # no viewer
+    signed_in(ADMIN_USER)
+    assert sorted(op.load_week(CLIENT, week).camiones["unidad"]) == ["T1", "T2", "T3", "T5"]          # the exclusion only
+    signed_in(CLIENT_USER)
+    data = op.load_week(CLIENT, week)
+    assert sorted(data.camiones["unidad"]) == ["T1", "T3"]
+    assert set(data.pasadas["unidad"]) <= {"T1", "T3"} and set(data.camion_dia["unidad"]) <= {"T1", "T3"}
+    assert not data.curvas.empty                             # per truck model, no units: untouched
+
+
+def test_a_hidden_unit_has_no_evidence(evidence_root, unit_filter_config, signed_in):
+    from src.data import operation_performance_evidence as evidence_data
+
+    assert evidence_data.read_unit("cda", EV_WEEK, evidence_data.SIGNALS_TABLE, "11") is not None
+    unit_filter_config("enabled: true\nclients: {}\nexcluded_units:\n  cda: ['11']\n")
+    signed_in(ADMIN_USER)                                    # an exclusion hides the unit from admins too
+    assert evidence_data.read_unit("cda", EV_WEEK, evidence_data.SIGNALS_TABLE, "11") is None
+    assert evidence_data.read_unit("cda", EV_WEEK, evidence_data.SIGNALS_TABLE, "12") is not None
+
+
+# ------------------------------------------------------------------------------------------------
 # The downloaded data, when present (skipped otherwise)
 # ------------------------------------------------------------------------------------------------
 
@@ -1884,6 +2100,16 @@ def test_fuel_per_km_adds_the_window_before_dividing(fuel_root):
     assert two["T1"] == pytest.approx(8.0)                       # 1600 l / 200 km, not the mean of 10 and 6
     assert two["T2"] == pytest.approx(12.0)
     assert pd.isna(two["T3"])
+
+
+def test_fuel_holds_only_the_units_the_viewer_may_see(fuel_root, unit_filter_config, signed_in):
+    """fuel_per_km reads GPS Analytics on its own, not through load_table: it narrows the same way."""
+    unit_filter_config("enabled: true\nclients:\n  testco:\n    units: [T3]\nexcluded_units:\n  testco: [T2]\n")
+    signed_in(ADMIN_USER)
+    data = op.load_week(CLIENT, op.Week(2026, 47))
+    assert sorted(op.fuel_per_km(op.fleet_window(data, 2)).index) == ["T1", "T3"]      # the exclusion only
+    signed_in(CLIENT_USER)
+    assert list(op.fuel_per_km(op.fleet_window(data, 2)).index) == ["T3"]
 
 
 def test_fuel_is_the_default_axis_only_when_published(week47):

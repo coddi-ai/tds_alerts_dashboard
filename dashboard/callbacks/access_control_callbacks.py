@@ -13,6 +13,9 @@ navigation, whether the requested page can be shown:
   the verified session, independent of client services. Without this branch an unknown route is let through (see below).
 - any other known service route requires the currently selected client to
   have that service enabled (config/client_services.py::is_service_enabled).
+  An admin-only service (services_registry.requires_admin: the switch is
+  ADMIN_ONLY_SERVICES, today Operación y rendimiento) also requires the admin
+  role, checked on the server from the verified session.
 - a service enabled but marked "dummy" for the client redirects to the
   shared placeholder page (/sin-servicios) instead of its real content
   (config/client_services.py::is_service_dummy).
@@ -25,9 +28,10 @@ import dash
 from dash import Input, Output, State
 from dash.exceptions import PreventUpdate
 
-from dashboard.auth import allowed_clients, is_admin
+from dashboard.auth import allowed_clients, is_admin, verified_is_admin
 from dashboard.services_registry import (
-    EVALUATION_ROUTE_PREFIX, LEGACY_USER_ACTIVITY_PATH, NAV_PATHS, first_enabled_service_path, resolve_service_id_for_pathname,
+    EVALUATION_ROUTE_PREFIX, LEGACY_USER_ACTIVITY_PATH, NAV_PATHS, first_enabled_service_path, requires_admin,
+    resolve_service_id_for_pathname,
 )
 from src.data.ai_evaluation_access import can_evaluate
 from config.client_services import is_service_dummy, is_service_enabled
@@ -87,6 +91,11 @@ def register_access_control_callbacks(app: dash.Dash) -> None:
         if service_id is None:
             # Not a client-service-gated route (e.g. /sin-servicios, unknown path) - leave as-is.
             raise PreventUpdate
+
+        # Admin-only service (the switch: services_registry.ADMIN_ONLY_SERVICES); out of it, the checks below decide.
+        if requires_admin(service_id) and not verified_is_admin(user_data):
+            logger.warning(f"Blocked non-admin access to '{rel_path}' for user {user_data.get('username')}")
+            return _fallback()
 
         if not is_service_enabled(effective_client, service_id):
             logger.warning(

@@ -2880,6 +2880,7 @@
  "opp.focus.trend_hint": "Each figure is compared with the mean of its earlier weeks.",
  "opp.focus.trips": "Loaded trips",
  "opp.focus.trips_caption": "{km} km climbed loaded",
+ "opp.forbidden": "You do not have permission to view this page.",
  "opp.heatmap.colorbar_iv": "Speed index",
  "opp.heatmap.decision": "Decision",
  "opp.hover.anomalous_signal": "Anomalous signal: check the sensor before the engine",

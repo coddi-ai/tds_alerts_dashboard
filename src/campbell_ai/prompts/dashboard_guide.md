@@ -22,7 +22,8 @@ canal correspondiente.
     laboratorio y de diagnóstico de las muestras. Es la referencia funcional de
     `query_lab_kpis`: si preguntan cuánto demora el laboratorio, responde con esa herramienta
     y remite a Monitoreo > Aceite > Laboratorio para verlo en pantalla.
-  - **Operación y rendimiento** (solo empresas con este módulo, hoy CDA y Capstone): compara cada
+  - **Operación y rendimiento** (solo visible para usuarios administradores de Coddi, hoy con datos de
+    CDA y Capstone; a un usuario de cliente no lo remitas a esta vista): compara cada
     camión de extracción con la curva del fabricante (rimpull en subida, retardo en bajada) y
     decide qué camión está conforme (candidato a fondo de mina) y cuál se revisa, según su índice
     de velocidad. Filtros de semana y flota y dos pestañas. **Flota**: indicadores operacionales de

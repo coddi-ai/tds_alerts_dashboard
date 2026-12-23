@@ -162,6 +162,16 @@ def is_admin(user: Dict) -> bool:
     return user.get('role') == 'admin'
 
 
+def verified_is_admin(user_data: Dict | None = None) -> bool:
+    """True when the request comes from a verified user whose server-side role is admin.
+
+    Unlike `is_admin`, which reads the role the browser sends, the identity comes from the Flask session (or
+    a valid signed proof in `user_data`) and the role from the server-side registry. False outside a request.
+    """
+    username = resolve_authenticated_username(user_data)
+    return bool(username) and (USERS.get(username) or {}).get("role") == "admin"
+
+
 def allowed_clients(user_data: Dict | None) -> List[str]:
     """
     Clients the signed-in user may use, read from the server-side registry.

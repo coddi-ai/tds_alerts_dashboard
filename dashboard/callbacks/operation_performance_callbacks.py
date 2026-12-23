@@ -16,19 +16,26 @@ Both views are built with the page (dcc.Tabs keeps the hidden one in the layout)
 run when it is rendered and read the page filters as State. The open view is kept in `opp-view`, so
 a change of week or fleet rebuilds the page on the same view. Every read goes through
 src/data/operation_performance.py, which caches each parquet (and the map paths) by (mtime, size).
+
+The page is admin-only while it is in the switch (services_registry.ADMIN_ONLY_SERVICES): every callback below
+is wrapped in `_admin_gate`, which then re-checks the role on the server, so a request sent without the page gets
+nothing. Out of the switch the gate lets every request through.
 """
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import pandas as pd
 from dash import ALL, Input, Output, State, callback, ctx, html, no_update
 from dash.exceptions import PreventUpdate
 
+from dashboard.auth import verified_is_admin
 from dashboard.components import operation_performance_charts as charts
 from dashboard.components import operation_performance_views as views
 from dashboard.components.source_status import render_service_data_sources
+from dashboard.services_registry import requires_admin
 from dashboard.tabs import tab_operation_performance as tab
 from src.data import operation_performance as op
 from src.data import operation_performance_alerts as op_alerts
@@ -40,6 +47,18 @@ logger = get_logger(__name__)
 
 SERVICE_ID = "monitoring-operation-performance"
 PAGE_STATE = (State("client-selector", "value"), State("opp-week", "value"), State("opp-fleet", "value"))
+
+
+def _admin_gate(function):
+    """While the page is admin-only (the switch: services_registry.ADMIN_ONLY_SERVICES), run the callback only for a
+    verified admin (from the server-side session, never the role the browser sends). Out of the switch it lets every
+    request through: nothing to change here to open the page to every user."""
+    @functools.wraps(function)
+    def guarded(*args, **kwargs):
+        if requires_admin(SERVICE_ID) and not verified_is_admin():
+            raise PreventUpdate
+        return function(*args, **kwargs)
+    return guarded
 
 
 def _week(folder: Optional[str]) -> Optional[op.Week]:
@@ -73,6 +92,7 @@ def week_label(week: op.Week) -> str:
 # ------------------------------------------------------------------------------------------------
 
 @callback(Output("opp-source-status", "children"), Input("client-selector", "value"))
+@_admin_gate
 def update_opp_source_status(client):
     if not client:
         return None
@@ -88,6 +108,7 @@ def update_opp_source_status(client):
     Output("opp-week", "value"),
     Input("client-selector", "value"),
 )
+@_admin_gate
 def populate_weeks(client):
     """Complete weeks, newest first; the newest one is selected."""
     weeks = list(reversed(op.available_weeks(client))) if client else []
@@ -103,6 +124,7 @@ def populate_weeks(client):
     Input("opp-week", "value"),
     State("opp-fleet", "value"),
 )
+@_admin_gate
 def populate_fleets(client, folder, current):
     """"Todas las flotas" plus each fleet of the week; a client with one fleet shows just it."""
     week = _week(folder)
@@ -120,6 +142,7 @@ def populate_fleets(client, folder, current):
     Input("client-selector", "value"),
     Input("opp-week", "value"),
 )
+@_admin_gate
 def update_week_caption(client, folder):
     week = _week(folder)
     if not client or week is None:
@@ -144,6 +167,7 @@ def update_week_caption(client, folder):
     Input("opp-fleet", "value"),
     State("opp-view", "data"),
 )
+@_admin_gate
 def render_opp_page(client, folder, fleet, view=None):
     if not client:
         raise PreventUpdate
@@ -163,6 +187,7 @@ def render_opp_page(client, folder, fleet, view=None):
 
 
 @callback(Output("opp-view", "data"), Input("opp-view-tabs", "value"), prevent_initial_call=True)
+@_admin_gate
 def remember_view(view):
     if view not in tab.VIEWS:
         raise PreventUpdate
@@ -191,6 +216,7 @@ def _clicked_unit(click, index: int = 0) -> Optional[str]:
     State("opp-unit", "options"),
     prevent_initial_call=True,
 )
+@_admin_gate
 def select_unit(click, _unit_clicks, options):
     """A unit clicked on the fleet card (a bubble of the scatter: customdata[0]; a unit of the table: the
     unit in its button's id) becomes the unit under analysis and its evidence opens."""
@@ -212,6 +238,7 @@ def select_unit(click, _unit_clicks, options):
     *PAGE_STATE,
     prevent_initial_call=True,
 )
+@_admin_gate
 def update_unit_focus(unit, client, folder, fleet):
     """The page is rendered with the default unit's card; this redraws it when the unit changes."""
     data = week_data(client, folder, fleet)
@@ -226,6 +253,7 @@ def update_unit_focus(unit, client, folder, fleet):
     *PAGE_STATE,
     prevent_initial_call=True,
 )
+@_admin_gate
 def update_unit_causes(unit, client, folder, fleet):
     """The unit's possible causes (gold `verificacion`), redrawn when the unit changes."""
     data = week_data(client, folder, fleet)
@@ -240,6 +268,7 @@ def update_unit_causes(unit, client, folder, fleet):
     *PAGE_STATE,
     prevent_initial_call=True,
 )
+@_admin_gate
 def update_unit_alerts(unit, client, folder, fleet):
     """The unit's alerts of the week (Monitoreo > Alertas), redrawn when the unit changes; each row's
     "Ir" opens the alert in Alertas > Vista Detallada."""
@@ -256,6 +285,7 @@ def update_unit_alerts(unit, client, folder, fleet):
     Input("opp-unit", "value"),
     prevent_initial_call=True,
 )
+@_admin_gate
 def select_cause(_row_clicks, _back, _unit):
     """A row of the causes table turns the card to its evidence; "Volver" or another unit, back."""
     trigger = ctx.triggered_id
@@ -274,6 +304,7 @@ def select_cause(_row_clicks, _back, _unit):
     *PAGE_STATE,
     prevent_initial_call=True,
 )
+@_admin_gate
 def show_cause(hypothesis, unit, client, folder, fleet):
     """The back of the card: the evidence of the chosen cause. Cleared when the table comes back, so
     the hidden face holds no charts."""
@@ -296,6 +327,7 @@ def show_cause(hypothesis, unit, client, folder, fleet):
     Input("opp-unit", "value"),
     *PAGE_STATE,
 )
+@_admin_gate
 def update_curve(unit, client, folder, fleet):
     """The unit's loaded full-throttle climbs over its model's curve, the rest of the fleet in gray."""
     data = week_data(client, folder, fleet)
@@ -318,6 +350,7 @@ def update_curve(unit, client, folder, fleet):
     Input("opp-unit", "value"),
     *PAGE_STATE,
 )
+@_admin_gate
 def update_history(unit, client, folder, fleet):
     """The unit's days up to the selected week: 3-day moving mean of its relative IV against its fleet's."""
     week = _week(folder)
@@ -357,6 +390,7 @@ def _clicked_ramp(click) -> Optional[str]:
     *PAGE_STATE,
     prevent_initial_call=True,
 )
+@_admin_gate
 def select_ramp(unit, map_click, options, client, folder, fleet):
     """Fleet view: a click on the fleet map -> that ramp; a new unit -> the ramp where it loses most.
     Only ramps offered in the dropdown (climb ramps with full-throttle climbs) are taken."""
@@ -394,6 +428,7 @@ def _unit_map_data(unit, client, folder, fleet):
     Input("opp-unit", "value"),
     prevent_initial_call=True,
 )
+@_admin_gate
 def select_unit_ramp(_clicks, map_click, _unit):
     """Unit view: a ramp of its list or a click on its map -> only that ramp; "Todas las rampas" or a
     new unit -> every ramp."""
@@ -415,6 +450,7 @@ def select_unit_ramp(_clicks, map_click, _unit):
     Input("opp-unit-ramp", "data"),
     *PAGE_STATE,
 )
+@_admin_gate
 def update_unit_ramps(unit, selected, client, folder, fleet):
     found = _unit_map_data(unit, client, folder, fleet)
     if found is None:
@@ -435,6 +471,7 @@ BOX_PX_PER_UNIT = 30        # below this a box is unreadable: the boxes figure t
     Input("opp-unit", "value"),
     *PAGE_STATE,
 )
+@_admin_gate
 def update_ramp(rampa_id, metric, unit, client, folder, fleet):
     """One box per truck on the selected ramp: power on the grade, speed or IV (the metric dropdown)."""
     data = week_data(client, folder, fleet)
@@ -453,6 +490,7 @@ MAP_COLOR_OF_METRIC = {"v_kmh": "velocidad", "iv": "iv"}
 
 
 @callback(Output("opp-map-color", "value"), Input("opp-ramp-metric", "value"), prevent_initial_call=True)
+@_admin_gate
 def follow_ramp_metric(metric):
     """Speed (or IV) chosen in the ramp boxes: the map shows it too, so the slow ramp is found on it."""
     color = MAP_COLOR_OF_METRIC.get(metric)
@@ -481,6 +519,7 @@ FLEET_PARTS = {"dispersion": (True, False, True, False), "tabla": (False, True, 
     Input("opp-scatter-x", "value"),
     *PAGE_STATE,
 )
+@_admin_gate
 def update_fleet(view, x, client, folder, fleet):
     """The scatter is drawn here; the table comes with the page (and is redrawn by sort_fleet_table)."""
     data = fleet_card_data(client, folder, fleet)
@@ -523,6 +562,7 @@ def update_fleet(view, x, client, folder, fleet):
     *PAGE_STATE,
     prevent_initial_call=True,
 )
+@_admin_gate
 def sort_fleet_table(_clicks, sort, client, folder, fleet):
     """A header of the fleet table: sort by it (again: the other way round)."""
     trigger = ctx.triggered_id
@@ -546,6 +586,7 @@ def sort_fleet_table(_clicks, sort, client, folder, fleet):
     Output("opp-fleet-more", "aria-expanded"),
     Input("opp-fleet-more", "n_clicks"),
 )
+@_admin_gate
 def toggle_fleet_columns(clicks):
     """"Más variables": the table's other figures appear behind the pinned ones (and hide again)."""
     expanded = bool(clicks) and clicks % 2 == 1
@@ -579,6 +620,7 @@ def _map_caption(segments, color_by: str = "iv") -> str:
     Input("opp-map-color", "value"),
     *PAGE_STATE,
 )
+@_admin_gate
 def update_map(base, rampa_id, color_by, client, folder, fleet):
     """Fleet view: demand (band) and the fleet's performance (path color: IV per ramp or speed per
     100 m) on one map."""
@@ -599,6 +641,7 @@ def update_map(base, rampa_id, color_by, client, folder, fleet):
     Input("opp-unit-ramp", "data"),
     *PAGE_STATE,
 )
+@_admin_gate
 def update_unit_map(color_by, unit, rampa_id, client, folder, fleet):
     """Unit view: the unit on its ramps, each ramp colored by how demanding it is and each 100 m by
     the unit's IV against the curve (or its engine effort); one ramp alone when one is selected."""

@@ -18,6 +18,13 @@ one week (FLEET_WINDOW_WEEKS, Capstone) takes the medians and the decision over 
 climbs of the window (fleet_window), with the pipeline's own thresholds. The rules (decision thresholds, base population, main ramp) are the
 ones of the OP-PE specification, summarized in documentation/operation_performance/data_contracts.md.
 
+Unit scope (src/data/unit_filter.py): every table with a `unidad` column is narrowed in load_table to the
+units the viewer may see, and so is GPS Analytics' fuel, which fuel_per_km reads on its own. While the page
+is admin-only (the switch: dashboard/services_registry.ADMIN_ONLY_SERVICES) that in practice drops only the
+units a client asked to remove (`excluded_units`, hidden from admins too); opened to every user, a client
+user sees only the units approved for them. The per-ramp aggregates the pipeline precomputes (`rampas`)
+have no unit rows and still count every truck.
+
 No Dash import: the rules are tested on their own (tests/test_operation_performance.py).
 """
 
@@ -34,6 +41,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from src.data import unit_filter
 from src.data.catalog import dashboard_data_root
 from src.utils.logger import get_logger
 
@@ -233,17 +241,19 @@ def _normalize(frame: pd.DataFrame) -> pd.DataFrame:
 def load_table(client: str, week: Week, name: str, layer: str = GOLD,
                columns: Optional[Tuple[str, ...]] = None, root=None) -> Optional[pd.DataFrame]:
     """One table of a week, or None when the client does not have it (e.g. `frenos` for Capstone).
-    The frame is a copy: callers may filter or add columns freely."""
+    The frame is a copy: callers may filter or add columns freely. A table with a `unidad` column holds
+    only the units the viewer may see (see "Unit scope" in the module docstring)."""
     path = client_root(client, root) / layer / week.folder / f"{name}.parquet"
     try:
         stat = path.stat()
     except OSError:
         return None
     try:
-        return _read_parquet_cached(str(path), stat.st_mtime_ns, stat.st_size, columns).copy()
+        frame = _read_parquet_cached(str(path), stat.st_mtime_ns, stat.st_size, columns).copy()
     except Exception:
         logger.exception("Operación y rendimiento: could not read %s", path)
         return None
+    return unit_filter.restrict_frame(frame, client, "unidad") if "unidad" in frame.columns else frame
 
 
 @dataclass
@@ -420,7 +430,9 @@ def fuel_per_km(data: Optional[WeekData], root=None) -> pd.Series:
             logger.exception("Operación y rendimiento: could not read %s", path)
     if not frames:
         return pd.Series(dtype=float, name=FUEL_METRIC)
-    total = pd.concat(frames, ignore_index=True).groupby("unidad")[["litros", "km_con_dato", "dias_operativos"]].sum()
+    # Read here, not through load_table: narrowed by hand, as load_table does (see "Unit scope" above).
+    rows = unit_filter.restrict_frame(pd.concat(frames, ignore_index=True), data.client, "unidad")
+    total = rows.groupby("unidad")[["litros", "km_con_dato", "dias_operativos"]].sum()
     ok = total["litros"].gt(0) & total["km_con_dato"].gt(0) & total["dias_operativos"].ge(MIN_FUEL_DAYS)
     return (total["litros"] / total["km_con_dato"].where(ok)).rename(FUEL_METRIC)
 
@@ -1380,7 +1392,8 @@ def unit_ramp_table(pasadas: Optional[pd.DataFrame], rampas: Optional[pd.DataFra
 
 @lru_cache(maxsize=16)
 def _ramp_map_cached(client: str, folder: str, fleet: Optional[str], signature: tuple,
-                     root: Optional[str]) -> Tuple[pd.DataFrame, pd.DataFrame]:
+                     root: Optional[str], scope: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """`scope` (unit_filter.scope_token) only keys the cache: the reads below narrow by the viewer."""
     week = Week.parse(folder)
     data = filter_fleet(load_week(client, week, root), fleet)
     points = climb_points(data.pasadas, load_tramos(client, week, root))
@@ -1400,4 +1413,5 @@ def ramp_map_data(client: str, week: Week, fleet: Optional[str] = None,
         except OSError:
             signature.append(None)
     fleet = None if fleet in (None, "", "all") else fleet
-    return _ramp_map_cached(str(client), week.folder, fleet, tuple(signature), None if root is None else str(root))
+    return _ramp_map_cached(str(client), week.folder, fleet, tuple(signature), None if root is None else str(root),
+                            unit_filter.scope_token(client))

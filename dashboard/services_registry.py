@@ -136,6 +136,34 @@ EVALUATION_SECTION_ICON = "fas fa-clipboard-list"
 EVALUATION_ROUTE_PREFIX = "evaluation"
 EVALUATION_NAV_IDS = ("evaluation-oil",)
 
+# --- Admin-only services: THE switch ----------------------------------------------------------------------------------
+# A service listed here is shown only to admins (role "admin" in config/users.py), on top of being enabled for the
+# client (config/client_services.json). Every check reads this set through `requires_admin` below, so this is the one
+# line to edit; nothing else in the code changes:
+#   - sidebar: the entry is hidden from anyone else (dashboard/layout.py::build_navigation_items)
+#   - route guard: anyone else who types the URL is sent away (dashboard/callbacks/access_control_callbacks.py)
+#   - page and callbacks: re-check the role on the server, from the verified session, never the role the browser
+#     sends (dashboard.auth.verified_is_admin). Only Operación y rendimiento has these two checks so far
+#     (dashboard/pages/monitoring_operation_performance.py, dashboard/callbacks/operation_performance_callbacks.py)
+#   - landing: never the first page shown after login (first_enabled_service_path), who is landing is not known there
+#
+# To open a service to EVERY user of the clients that have it: delete its line (none left: `frozenset()`).
+#   1. Which clients have it is still decided by config/client_services.json, as for any other service.
+#   2. Update its text in the Campbell AI guide, src/campbell_ai/prompts/dashboard_guide.md. Operación y rendimiento
+#      read "(solo empresas con este módulo, hoy CDA y Capstone)" before it was made admin-only.
+#      tests/test_operation_performance.py::test_the_campbell_guide_follows_the_switch fails until the guide matches.
+#   3. A client user then sees only the units approved for them (src/data/unit_filter.py); that is already applied.
+# To make another service admin-only: add its id. Sidebar, route guard and landing follow at once; give its page and
+# callbacks the server-side re-check too (see the two Operación y rendimiento files above).
+ADMIN_ONLY_SERVICES = frozenset({
+    "monitoring-operation-performance",     # Operación y rendimiento
+})
+
+
+def requires_admin(service_id: Optional[str]) -> bool:
+    """True while the service is shown only to admins (ADMIN_ONLY_SERVICES, the switch above)."""
+    return service_id in ADMIN_ONLY_SERVICES
+
 # Route guard resolution: stripped pathname ('dash.strip_relative_path' form,
 # no leading/trailing slash) -> service id.
 SERVICE_EXACT_ROUTES = {
@@ -296,9 +324,12 @@ def first_enabled_service_path(client_id: str) -> Optional[str]:
     First enabled, non-dummy service's path for a client, in canonical
     order, or None if none qualify. Dummy services are skipped here since
     landing on one would just bounce straight to /sin-servicios anyway (see
-    access_control_callbacks.py).
+    access_control_callbacks.py). Admin-only services (requires_admin) are
+    skipped too: who is landing is not known here.
     """
     for service_id in KNOWN_SERVICE_IDS:
+        if requires_admin(service_id):
+            continue
         if is_service_enabled(client_id, service_id) and not is_service_dummy(client_id, service_id):
             return NAV_PATHS[service_id]
     return None

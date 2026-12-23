@@ -32,6 +32,7 @@ from typing import List, Optional, Tuple
 import pandas as pd
 
 from src.data import operation_performance as op
+from src.data import unit_filter
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -95,7 +96,10 @@ def _path(client: str, week: op.Week, name: str, root=None):
 
 def read_unit(client: str, week: op.Week, table: str, unit: str, root=None, **equals) -> Optional[pd.DataFrame]:
     """One unit's rows of an evidence table (a filtered read: one row group per unit); None when the week
-    has no such table (processed before the evidence existed)."""
+    has no such table (processed before the evidence existed) or the viewer may not see the unit
+    (src/data/unit_filter.py)."""
+    if not unit_filter.is_unit_visible(client, unit):
+        return None
     path = _path(client, week, f"{table}.parquet", root)
     if not path.is_file():
         return None
