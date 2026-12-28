@@ -1523,19 +1523,17 @@ summary:focus-visible {
 .fu-unit-alerts__title .fu-h3 { margin: 0; }
 .fu-btn--bulk { display: inline-flex; align-items: center; gap: 6px; }
 
-.fu-unit-detections { margin-bottom: 20px; }
-.fu-unit-detections .fu-unit-alerts__title { margin-bottom: 8px; }
-.fu-table-wrap--detections { max-height: 340px; overflow-y: auto; }
-.fu-table--detections td { vertical-align: top; }
-.fu-table--detections th { position: sticky; top: 0; z-index: 1; }
-
+.fu-table-wrap--alerts { max-height: 560px; overflow-y: auto; }
+.fu-table--alerts th { position: sticky; top: 0; z-index: 1; white-space: normal; }
+.fu-table--alerts th, .fu-table--alerts td { padding-left: 10px; padding-right: 10px; }
 .fu-table--alerts td { vertical-align: top; }
 .fu-table--alerts .fu-cell__main { display: block; }
 .fu-table--alerts .fu-cell__sub { margin-top: 4px; font-size: 0.82rem; }
 .fu-cell--last { min-width: 220px; }
 .fu-cell--last .fu-cell__action { margin-bottom: 4px; white-space: pre-line; }
 .fu-cell--detail { min-width: 280px; }
-.fu-table--detections .fu-cell--detail { min-width: 180px; }
+.fu-table--alerts .fu-cell--detail { min-width: 130px; }
+.fu-table--alerts .fu-cell--last { min-width: 80px; }
 
 .fu-quick { display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; }
 

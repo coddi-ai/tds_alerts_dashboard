@@ -4,8 +4,9 @@ Nothing here is stored. ``fold`` replays the immutable events of ``alert_followu
 pure functions over those items (unit roll-up, KPIs, "as of" views, quality figures), so the screen, the Resumen tab
 and the Excel always agree, and any of it can be rebuilt at any time.
 
-Vocabulary (spec §1.4): an *item* is one (client, unit, source, system) and may group several alerts; a *response* is
-a ``response_saved`` event; the *unit status* is the roll-up of §4.3; a unit is *informed* when it is visible to the
+Vocabulary (spec §1.4): an *item* is one (client, unit, source, system) and may group several alerts. That is what the
+events and the pipeline work with (``fold``). The screens answer each detection on its own, so a ``Review`` holds the items
+split by ``split_detections``: one ``Item`` per piece of evidence. A *response* is a ``response_saved`` event; the *unit status* is the roll-up of §4.3; a unit is *informed* when it is visible to the
 client on the platform or was e-mailed (§3.3).
 
 No Dash import here: the job, the screen and the Excel all use it.
@@ -15,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as day_time, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -122,6 +123,10 @@ class Item:
     evidence: List[dict] = field(default_factory=list)
     evidence_at: Optional[str] = None
     responses: List[dict] = field(default_factory=list)   # oldest first
+    seen_counts: List[int] = field(default_factory=list)  # per response: how many pieces of evidence existed when it was saved
+    retired: frozenset = frozenset()                      # evidence keys closed by a resolution and not flagged again on reopening
+    parent_id: str = ""                                   # set on a split item: the ``item_id`` its events are written to
+    detection_id: str = ""                                # set on a split item: which piece of evidence it is
 
     @property
     def latest_response(self) -> Optional[dict]:
@@ -228,6 +233,8 @@ def fold(events: Sequence[dict], cutoff: Optional[datetime] = None) -> Dict[str,
             item.is_open = False
             item.resolved_at = event.get("occurred_at")
         elif kind == EVENT_REOPENED:
+            flagged = {evidence_key(item.source, ref) for ref in event.get("evidence") or []}
+            item.retired = frozenset(evidence_key(item.source, ref) for ref in item.evidence) - flagged
             item.is_open = True
             item.resolved_at = None
             item.classification = event.get("classification") or item.classification
@@ -236,8 +243,43 @@ def fold(events: Sequence[dict], cutoff: Optional[datetime] = None) -> Dict[str,
             _touch_evidence_at(item, event.get("evidence_at"))
         elif kind == EVENT_RESPONSE:
             item.responses.append(event)
+            item.seen_counts.append(len(item.evidence))
         # any other event type is ignored: a newer writer may know types this reader does not (spec §2.4.7)
     return items
+
+
+# --------------------------------------------------------------------------- one item per detection
+
+
+def detection_id_for(source: str, ref: dict) -> str:
+    return hashlib.sha1(evidence_key(source, ref).encode("utf-8")).hexdigest()[:12]
+
+
+def split_detections(items: Dict[str, Item]) -> Dict[str, Item]:
+    """The items as the screens answer them: one per detection, each with its own responses.
+
+    A response names the detections it answers (``detection_ids``). One saved before that field existed answered the whole
+    system, so it counts for every detection the system had at that moment and for none that arrived later. Detections closed
+    by a resolution stay closed when the system is flagged again. An item without evidence is left whole."""
+    out: Dict[str, Item] = {}
+    for item in items.values():
+        if not item.evidence:
+            out[item.item_id] = item
+            continue
+        summary = item_summary(item)
+        for position, ref in enumerate(item.evidence):
+            if evidence_key(item.source, ref) in item.retired:
+                continue
+            detection_id = detection_id_for(item.source, ref)
+            responses = [
+                response for response, seen in zip(item.responses, item.seen_counts)
+                if (detection_id in response["detection_ids"] if response.get("detection_ids") else position < seen)
+            ]
+            split = replace(item, item_id=f"{item.item_id}-{detection_id}", parent_id=item.item_id, detection_id=detection_id,
+                            summary=summary, evidence=[ref], evidence_at=ref.get("ts") or item.evidence_at,
+                            responses=responses, seen_counts=[1] * len(responses), retired=frozenset())
+            out[split.item_id] = split
+    return out
 
 
 # --------------------------------------------------------------------------- state cache
@@ -614,7 +656,8 @@ def unit_history(row: UnitRow) -> List[Tuple[Item, dict]]:
     """Every response of the unit's items, newest first, each with the item it answered."""
     pairs = [(item, response) for item in row.items for response in item.responses]
     pairs.sort(key=lambda pair: (str(pair[1].get("occurred_at")), str(pair[1].get("event_id"))), reverse=True)
-    return pairs
+    unique = {str(response.get("event_id")): (item, response) for item, response in reversed(pairs)}   # one event may answer several
+    return list(reversed(list(unique.values())))
 
 
 # --------------------------------------------------------------------------- text of one unit (table and Excel)
@@ -636,16 +679,23 @@ def item_summary(item: Item) -> str:
     return f"{item.system_label}: {item.title or 'hallazgo del histórico de flota'}"
 
 
+def one_system(row: UnitRow) -> bool:
+    return len({item.system_label for item in row.items}) <= 1
+
+
 def unit_texts(row: UnitRow) -> Dict[str, str]:
-    """The text cells of a unit: a single item's text as it is, several as ``"<System>: <text>"`` lines (spec §4.10.6)."""
+    """The text cells of a unit: with one system its text as it is, with several ``"<System>: <text>"`` lines (spec §4.10.6).
+    The same text on several detections of a system is written once."""
+    single = one_system(row)
+
     def joined(field_name: str) -> str:
         parts = []
         for item in row.items:
             latest = item.latest_response
             text = str((latest or {}).get(field_name) or "").strip()
             if text:
-                parts.append(text if len(row.items) == 1 else f"{item.system_label}: {text}")
-        return "\n".join(parts)
+                parts.append(text if single else f"{item.system_label}: {text}")
+        return "\n".join(dict.fromkeys(parts))
 
     latest = row.latest_response or {}
     return {
@@ -654,7 +704,7 @@ def unit_texts(row: UnitRow) -> Dict[str, str]:
         "improvement": joined("improvement"),
         "followup": str(latest.get("followup_status") or ""),
         "responsible": str(latest.get("responsible") or ""),
-        "this_week": "\n".join(item_summary(item) for item in row.items),
+        "this_week": "\n".join(dict.fromkeys(item_summary(item) for item in row.items)),
     }
 
 
@@ -702,7 +752,7 @@ def get_review(client: str, cutoff: Optional[datetime] = None, ctx: Optional[Con
         if cached is not None:
             return cached
     ctx = ctx or default_context(client, deliveries)
-    items = items_as_of(client, cutoff)
+    items = split_detections(items_as_of(client, cutoff))
     rows = build_units(items, ctx, cutoff, statuses)
     review = Review(client, cutoff, items, rows, summarize(rows), delivery_index(ctx.deliveries, cutoff), ctx, statuses)
     if ctx is not None and key not in _REVIEWS:

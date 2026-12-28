@@ -13,7 +13,7 @@ import logging
 import time
 import uuid
 from datetime import date, datetime
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from dash import ALL, Input, Output, State, callback, ctx, no_update
 from dash.exceptions import PreventUpdate
@@ -500,28 +500,44 @@ def _toast(message: str, kind: str = "success") -> tuple:
     return True, message, f"fu-toast fu-toast--{kind}", 4000 if kind == "success" else 9000
 
 
-def _response_event(client: str, item: model.Item, fields: dict, actor: Any, operator: Any, *, event_id: Optional[str] = None,
+def _response_event(client: str, items: List[model.Item], fields: dict, actor: Any, operator: Any, *, event_id: Optional[str] = None,
                     seen: Optional[str] = None, occurred_at: Optional[datetime] = None, batch_id: Optional[str] = None) -> dict:
-    extra = {"batch_id": batch_id} if batch_id else {}
+    """One response to one or several detections of the SAME stored item (unit, source, system): ``detection_ids`` names them."""
+    first = items[0]
+    extra: dict = {"batch_id": batch_id} if batch_id else {}
+    detection_ids = [item.detection_id for item in items if item.detection_id]
+    if detection_ids:
+        extra["detection_ids"] = detection_ids
     return store.new_event(
-        client, model.EVENT_RESPONSE, item.item_id, event_id=event_id, occurred_at=occurred_at,
-        unit=item.unit, source=item.source, system=item.system, **fields,
+        client, model.EVENT_RESPONSE, first.parent_id or first.item_id, event_id=event_id, occurred_at=occurred_at,
+        unit=first.unit, source=first.source, system=first.system, **fields,
         actor_role=actor.role, actor_user_id=actor.username, operator_name=_clean_text(operator)[:120] or None,
-        evidence_seen_at=seen if seen is not None else (view.last_detection(item) or None), **extra,
+        evidence_seen_at=seen if seen is not None else (max(view.last_detection(item) for item in items) or None), **extra,
     )
 
 
+def _batch_events(client: str, items: List[model.Item], fields: dict, actor: Any, operator: Any, batch_id: str, occurred_at: datetime) -> List[dict]:
+    """One event per stored item, naming its detections: answering 60 alertas of a unit writes a handful of files, not 60."""
+    groups: Dict[str, List[model.Item]] = {}
+    for item in items:
+        groups.setdefault(item.parent_id or item.item_id, []).append(item)
+    return [_response_event(client, group, fields, actor, operator, event_id=str(uuid.uuid5(uuid.UUID(batch_id), parent)),
+                            occurred_at=occurred_at, batch_id=batch_id) for parent, group in groups.items()]
+
+
 def _save_all(events: List[dict], client: str) -> tuple:
-    """Writes the events one by one; returns ``(saved, failed, synced)``. A failed put never counts as saved (spec §4.5.2)."""
+    """Writes the events one by one; returns ``(saved, failed, synced)``, counted in alertas. A failed put never counts as
+    saved (spec §4.5.2)."""
     saved = failed = 0
     synced = True
     for event in events:
+        answered = len(event.get("detection_ids") or [None])
         result = store.save_event(event)
         if result.ok:
-            saved += 1
+            saved += answered
             synced = synced and (result.synced or result.duplicate)
         else:
-            failed += 1
+            failed += answered
             logger.error("alert follow-up: response not saved client=%s item=%s: %s", client, event.get("item_id"), result.error)
     return saved, failed, synced
 
@@ -595,8 +611,7 @@ def _save_response(_save_clicks, _next_clicks, selected_client, user_data, nav, 
                 return failure(t("alert_followup.error.item_gone"))
             events = []
         else:
-            events = [_response_event(client, it, fields, actor, operator, event_id=str(uuid.uuid5(uuid.UUID(batch_id), it.item_id)),
-                                      occurred_at=occurred, batch_id=batch_id) for it in pending]
+            events = _batch_events(client, pending, fields, actor, operator, batch_id, occurred)
     else:
         _, item = _selected(review, nav)
         if item is None or event_state.get("item_id") != item.item_id:
@@ -611,16 +626,15 @@ def _save_response(_save_clicks, _next_clicks, selected_client, user_data, nav, 
                 wanted = set(event_state.get("others") or [])
                 extra = [it for it in view.pending_items(row, reference) if it.item_id in wanted and it.item_id != item.item_id] if row else []
             shared = batch_id if extra else None
-            events = [_response_event(client, item, fields, actor, operator, event_id=batch_id, seen=event_state.get("seen"),
+            events = [_response_event(client, [item], fields, actor, operator, event_id=batch_id, seen=event_state.get("seen"),
                                       occurred_at=occurred, batch_id=shared)]
-            events += [_response_event(client, it, fields, actor, operator, event_id=str(uuid.uuid5(uuid.UUID(batch_id), it.item_id)),
-                                       occurred_at=occurred, batch_id=shared) for it in extra]
+            events += _batch_events(client, extra, fields, actor, operator, batch_id, occurred)
 
     saved, failed, synced = _save_all(events, client)
     if failed:
         message = t("alert_followup.error.save_failed") if not saved else t("alert_followup.error.save_partial", saved=saved, total=saved + failed)
         return (*_toast(message, "danger"), message, int(refresh or 0) + 1 if saved else no_update, time.time() if saved else no_update, no_update)
-    if len(events) > 1:
+    if saved > 1:
         message = t("alert_followup.saved_many", count=saved) if synced else t("alert_followup.saved_many_local", count=saved)
     else:
         message = t("alert_followup.saved") if synced or not events else t("alert_followup.saved_local")
@@ -671,7 +685,7 @@ def _quick_answer(_clicks, selected_client, user_data, filters, operator, refres
         return (*_toast(t("alert_followup.error.item_gone"), "danger"), no_update, no_update)
     if item.answer:                                  # answered meanwhile (another tab, another person): show it, write nothing
         return (*_toast(t("alert_followup.already_answered")), int(refresh or 0) + 1, no_update)
-    saved = store.save_event(_response_event(client, item, fields, actor, operator))
+    saved = store.save_event(_response_event(client, [item], fields, actor, operator))
     if not saved.ok:
         logger.error("alert follow-up: quick response not saved client=%s item=%s: %s", client, item.item_id, saved.error)
         return (*_toast(t("alert_followup.error.save_failed"), "danger"), no_update, no_update)

@@ -31,8 +31,9 @@ An hourly job creates and closes the alertas from the client's data. The sidebar
 
 | Term | Meaning |
 |---|---|
-| **Alerta** (UI) / **item** (code) | One system of one unit from one source. It can group many raw alerts. |
-| **Detección** | One raw alert or evidence row inside an alerta. |
+| **Alerta** (UI) | One detección. It is answered on its own (`split_detections`). |
+| **Stored item** (events, pipeline) | One system of one unit from one source. It can group many raw alerts. |
+| **Detección** | One raw alert or evidence row inside a stored item. |
 | **Novedad** | An alerta with evidence dated after the reference day: the last day before today on which any response was saved for that client. With no earlier responses, everything is new. |
 | **Unit status** | Anormal / Alerta / Normal / Sin estado. Says how the machine is. |
 | **Follow-up status** | Con acción / En evaluación / Sin acción / Sin respuesta. Says what was answered. |
@@ -66,7 +67,7 @@ In S3 the events and deliveries sit under `MultiTechnique Alerts/alert_followup/
 | `item_reclassified` | Job | The classification changed with no new evidence |
 | `item_resolved` | Job | The source was read correctly and no longer flags it |
 | `item_reopened` | Job | A resolved item is flagged again |
-| `response_saved` | Screen | Someone answers. One event per alerta, also for bulk answers |
+| `response_saved` | Screen | Someone answers. One event per stored item, naming the answered detecciones in `detection_ids` |
 
 ### Rules to keep
 

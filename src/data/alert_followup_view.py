@@ -3,8 +3,8 @@ filters, the KPI-tile filters, previous / next, "next pending", the evidence row
 
 Pure functions (no Dash): the screens, the Excel and the tests share them, so they cannot disagree.
 
-Sources are read through ``ADAPTERS`` (UI v2 spec §2.C.2): one adapter per source says what its evidence rows look like, how
-an alerta's evidence is summarised in one line and which chip names it, so a new source is one adapter and the screens do not
+Sources are read through ``ADAPTERS`` (UI v2 spec §2.C.2): one adapter per source says what its evidence rows look like
+and which chip names it, so a new source is one adapter and the screens do not
 change.
 """
 
@@ -42,7 +42,7 @@ DEFAULT_SCOPE = SCOPE_NEWS
 
 STATUS_FILTERS = (ANORMAL, ALERTA, unit_status.NORMAL)      # what the "Estado" control offers besides "Todos"
 EVIDENCE_SHOWN = 3                                           # screen 3 lists the most recent detections
-CARD_DETECTIONS_SHOWN = 5                                    # a unit card lists this many detections, then "+N más"
+CARD_ALERTS_SHOWN = 5                                        # a unit card lists this many alertas, then "+N más"
 
 
 # --------------------------------------------------------------------------- filters
@@ -263,34 +263,19 @@ def newest_evidence_day(item: model.Item) -> Optional[date]:
 
 
 @dataclass(frozen=True)
-class UnitDetection:
-    """One detection of a unit, whatever its system or source: a row of the unit's chronological list."""
-    item: model.Item          # the alerta it belongs to (its answer is the detection's answer)
-    when: str                 # ISO instant (UTC) or ""
-    label: str                # what raised it in a few words: the signal, or the finding
-    trigger: str
+class Headline:
+    """An alerta (one detection) in words."""
+    label: str                # what raised it, short: the signal, or the finding
+    trigger: str              # "Qué disparó la alerta"
     detail: str
-    is_new: bool
     alert_id: Optional[str]   # alerts only: links to /monitoring/alerts?alert=<id>
 
 
-def unit_detections(row: model.UnitRow, reference: Optional[model.Reference] = None, pending_only: bool = False) -> List[UnitDetection]:
-    """Every detection of a unit in ONE list, newest first, not grouped by system. ``pending_only`` leaves out those of the
-    alertas somebody already answered."""
-    out: List[UnitDetection] = []
-    for item in ordered_items(row):
-        if pending_only and item.answer:
-            continue
-        source = adapter(item.source)
-        for ref in item.evidence:
-            trigger, detail = source.evidence_row(item, ref)
-            label = (_signal(ref.get("variable")) or item.system_label) if source.links_to_alert else (detail or trigger)
-            out.append(UnitDetection(
-                item, str(ref.get("ts") or ""), label, trigger, detail,
-                bool(reference is not None and model.evidence_is_new(ref, reference)),
-                str(ref.get("alert_id") or "") or None if source.links_to_alert else None))
-    out.sort(key=lambda d: d.when, reverse=True)              # stable: ties keep the order of the alertas
-    return out
+def headline(item: model.Item) -> Headline:
+    source, ref = adapter(item.source), _newest_ref(item)
+    trigger, detail = source.evidence_row(item, ref)
+    label = (_signal(ref.get("variable")) or item.system_label) if source.links_to_alert else (detail or trigger)
+    return Headline(label, trigger, detail, str(ref.get("alert_id") or "") or None if source.links_to_alert else None)
 
 
 # --------------------------------------------------------------------------- sources: evidence through adapters
@@ -307,9 +292,6 @@ class EvidenceRow:
     alert_id: Optional[str]   # alerts only: the trigger links to /monitoring/alerts?alert=<id>
 
 
-Formatter = Callable[[str, str], str]       # (ISO instant, strftime pattern) -> text in the platform's display time
-
-
 @dataclass(frozen=True)
 class SourceAdapter:
     key: str
@@ -317,7 +299,6 @@ class SourceAdapter:
     icon: str                                                # Font Awesome classes of the chip
     count_key: str                                           # i18n key of "N detecciones" style counts (singular / plural suffix _one/_many)
     evidence_row: Callable[[model.Item, dict], Tuple[str, str]]     # ref -> (trigger text, detail text)
-    evidence_line: Callable[[model.Item, Formatter], str]           # the alerta's evidence in one line (screen 2)
     links_to_alert: bool = False
 
 
@@ -366,16 +347,6 @@ def _alerts_trigger(item: model.Item, ref: dict) -> Tuple[str, str]:
     return text, _unmarked(ref.get("detail"))
 
 
-def _plural_text(n: int, key: str) -> str:
-    return t(f"{key}_one") if n == 1 else t(f"{key}_many", count=n)
-
-
-def _alerts_line(item: model.Item, fmt: Formatter) -> str:
-    last = last_detection(item)
-    text = _plural_text(len(item.evidence), "alert_followup.detections")
-    return f"{text} · {t('alert_followup.last_detection', when=fmt(last, '%d/%m %H:%M'))}" if last else text
-
-
 def _week_number(week: Any) -> str:
     text = _plain(week)
     return text.rsplit("W", 1)[-1].lstrip("0") if "W" in text else text
@@ -396,12 +367,6 @@ def _newest_ref(item: model.Item) -> dict:
     return max(item.evidence, key=lambda r: str(r.get("ts") or ""), default={})
 
 
-def _fleet_line(item: model.Item, fmt: Formatter) -> str:
-    ref = _newest_ref(item)
-    week = _week_number(ref.get("week"))
-    return t("alert_followup.evidence.fleet_week", week=week, level=_level_text(ref.get("level"))) if week else _plain(item.title)
-
-
 def _ranking_text(ref: dict) -> str:
     ranking, delta = ref.get("ranking"), ref.get("delta_ranking")
     if not isinstance(ranking, (int, float)):
@@ -418,17 +383,13 @@ def _predictive_trigger(item: model.Item, ref: dict) -> Tuple[str, str]:
     return head, _ranking_text(ref)
 
 
-def _predictive_line(item: model.Item, fmt: Formatter) -> str:
-    return _ranking_text(_newest_ref(item)) or _plain(item.title) or item.system_label
-
-
 ADAPTERS: Dict[str, SourceAdapter] = {
     SOURCE_ALERTS: SourceAdapter(SOURCE_ALERTS, "alert_followup.source.alerts", "far fa-bell", "alert_followup.detections",
-                                 _alerts_trigger, _alerts_line, links_to_alert=True),
+                                 _alerts_trigger, links_to_alert=True),
     SOURCE_FLEET_HISTORY: SourceAdapter(SOURCE_FLEET_HISTORY, "alert_followup.source.fleet_history", "fas fa-clock-rotate-left",
-                                        "alert_followup.records", _fleet_trigger, _fleet_line),
+                                        "alert_followup.records", _fleet_trigger),
     SOURCE_PREDICTIVE: SourceAdapter(SOURCE_PREDICTIVE, "alert_followup.source.predictive", "fas fa-chart-line",
-                                     "alert_followup.records", _predictive_trigger, _predictive_line),
+                                     "alert_followup.records", _predictive_trigger),
 }
 
 
@@ -438,10 +399,6 @@ def adapter(source: str) -> SourceAdapter:
 
 def source_tag_key(source: str) -> str:
     return adapter(source).name_key
-
-
-def evidence_line(item: model.Item, fmt: Formatter) -> str:
-    return adapter(item.source).evidence_line(item, fmt)
 
 
 def evidence_rows(item: model.Item, index: model.DeliveryIndex, platform: bool,

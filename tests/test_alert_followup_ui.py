@@ -258,7 +258,7 @@ def test_restricting_to_one_source_keeps_the_unit_status_and_rebuilds_the_units(
     assert [r.unit for r in only_fleet.rows] == ["BULL-27"] and only_fleet.rows[0].classification == "alerta"
     only_alerts = view.restrict_source(review, "alerts")
     ct = only_alerts.row("CT-184")
-    assert ct.total == 2 and ct.status == "con_accion" and ct.classification == "anormal"
+    assert ct.total == 3 and ct.status == "con_accion" and ct.classification == "anormal"
     assert view.restrict(review, None, "anormal").summary["units"] == 2
 
 
@@ -266,7 +266,7 @@ def test_the_system_filter_limits_the_units_and_the_alertas_inside_them(admin, s
     review = model.get_review("emin")
     assert view.systems_in(review) == ["Eléctrico", "Frenos", "Hidráulico", "Motor"]
     motor = view.restrict_system(review, "Motor")
-    assert [r.unit for r in motor.rows] == ["CT-184", "MOT-12"] and motor.row("CT-184").total == 1
+    assert [r.unit for r in motor.rows] == ["CT-184", "MOT-12"] and motor.row("CT-184").total == 2
     assert view.restrict_system(review, "all") is review
 
 
@@ -327,7 +327,7 @@ def test_evidence_rows_say_what_fired_and_mark_what_is_new(admin, seeded):
     review, ref = model.get_review("emin"), _ref()
     motor = _item(review.row("CT-184"), "Motor")
     rows = view.evidence_rows(motor, review.index, True, ref)
-    assert [r.alert_id for r in rows] == ["A1", "A2"] or [r.alert_id for r in rows] == ["A2", "A1"]
+    assert len(rows) == 1 and rows[0].alert_id in ("A1", "A2")              # one alerta = one detection
     assert rows[0].trigger.startswith("Telemetría · ") and rows[0].detail == "Temperatura sobre el rango durante 12 min"
     assert all(r.is_new for r in rows)
     marked = _item(review.row("CT-184"), "Motor")
@@ -389,7 +389,7 @@ def test_screen_one_tiles_add_up_and_the_cards_follow_the_review_order(admin, se
     review, ref = model.get_review("emin"), _ref()
     out = tab.render_screen1(review, dict(tab.DEFAULT_FILTERS), ["SIN-1", "SIN-2"], ref)
     text = _text(html.Div(out["kpis"]))
-    assert "2 de 5" in text and "Anormal 2" in text and "Alerta 1" in text and "Normal 1" in text
+    assert "3 de 6" in text and "Anormal 2" in text and "Alerta 1" in text and "Normal 1" in text
     assert "Con novedades" in text and "alertas nuevas desde el" in text
     assert [n.id["target"] for n in out["cards"]] == [id_text(u) for u in ("CT-184", "EXC-3", "BULL-27", "MOT-12")]
     assert "Sin alertas" in _text(out["empty"]) and "2 unidades" in _text(out["empty"])
@@ -427,7 +427,7 @@ def test_an_empty_scope_says_why_and_how_to_see_the_rest(admin, world):
 def test_cards_show_progress_novedades_and_the_follow_up_chip_only_when_there_are_responses(admin, seeded):
     review, ref = model.get_review("emin"), _ref()
     ct = _text(tab.unit_card(review.row("CT-184"), ref))
-    assert "2 alertas · 1 respondida" in ct and "2 nuevas" in ct and "Detecciones sin respuesta · 1" in ct and "Con acción" in ct and "Anormal" in ct
+    assert "3 alertas · 2 respondidas" in ct and "3 nuevas" in ct and "Alertas sin respuesta · 1" in ct and "Con acción" in ct and "Anormal" in ct
     bull = _text(tab.unit_card(review.row("BULL-27"), ref))
     assert "Sin respuesta" not in bull and "nformada" not in bull and "1 nueva" in bull and "Alerta" in bull
     card = tab.unit_card(review.row("EXC-3"), ref)
@@ -444,31 +444,69 @@ def _pending_lines(card):
     return [_text(n) for n in _walk(card) if getattr(n, "className", "") == "fu-card__pending-row"]
 
 
-def test_a_unit_lists_its_detections_by_date_and_not_by_system(admin, world):
-    def refs(prefix, *days, variable):
-        return [ref for d in sorted(days, reverse=True) for ref in _alert_refs(f"{prefix}{d}", days_ago=d, variable=f"['{variable}']")]
+def _refs_on(prefix, *days, variable="Presión de aceite"):
+    return [ref for d in sorted(days, reverse=True) for ref in _alert_refs(f"{prefix}{d}", days_ago=d, variable=f"['{variable}']")]
 
-    motor = _detect("CARD-1", "alerts", "Motor", "alerta", refs("M", 1, 3, 5, variable="Presión de aceite"), when=_at(5))
-    _detect("CARD-1", "alerts", "Frenos", "alerta", refs("F", 2, 4, 6, variable="Temp. freno"), when=_at(6))
-    ref = _ref()
-    row = model.get_review("emin").row("CARD-1")
-    assert [d.alert_id for d in view.unit_detections(row, ref)] == ["M1", "F2", "M3", "F4", "M5", "F6"]      # systems interleaved
+
+def _ids_in(items):
+    return [view.headline(i).alert_id for i in items]
+
+
+def _answer_event(item_id, when, answer="si", **fields):
+    return _event(model.EVENT_RESPONSE, item_id, when, answer=answer, unit="CARD-1", actor_role="coddi", actor_user_id="admin", **fields)
+
+
+def test_a_unit_lists_its_alertas_by_date_and_not_by_system(admin, world):
+    motor = _detect("CARD-1", "alerts", "Motor", "alerta", _refs_on("M", 1, 3, 5), when=_at(5))
+    _detect("CARD-1", "alerts", "Frenos", "alerta", _refs_on("F", 2, 4, 6), when=_at(6))
+    ref, row = _ref(), model.get_review("emin").row("CARD-1")
+    assert _ids_in(view.ordered_items(row, ref)) == ["M1", "F2", "M3", "F4", "M5", "F6"]                     # systems interleaved
     card = tab.unit_card(row, ref)
-    assert len(_pending_lines(card)) == view.CARD_DETECTIONS_SHOWN
-    assert "Detecciones sin respuesta · 6" in _text(card) and "+1 más" in _text(card)
+    assert len(_pending_lines(card)) == view.CARD_ALERTS_SHOWN
+    assert "Alertas sin respuesta · 6" in _text(card) and "+1 más" in _text(card) and "6 alertas · 0 respondidas" in _text(card)
 
-    _event(model.EVENT_RESPONSE, motor, _at(0), answer="no", unit="CARD-1", actor_role="coddi", actor_user_id="admin")
+    m3 = next(i for i in row.items if view.headline(i).alert_id == "M3")
+    _answer_event(motor, _at(0), "no", detection_ids=[m3.detection_id])
     row = model.get_review("emin").row("CARD-1")
-    assert [d.alert_id for d in view.unit_detections(row, ref, pending_only=True)] == ["F2", "F4", "F6"]     # any answer takes them off
-    assert len(_pending_lines(tab.unit_card(row, ref))) == 3
-    table = next(n for n in _walk(tab.render_unit_body(row, ref)) if getattr(n, "className", "") == "fu-table fu-table--detections")
-    assert len([n for n in _walk(table) if isinstance(n, html.Tr)]) == 1 + 6                    # the unit screen keeps them all
-    assert "Sin acción" in _text(table) and "Sin respuesta" in _text(table)
-
-    _event(model.EVENT_RESPONSE, model.item_id_for("emin", "CARD-1", "alerts", "Frenos"), _at(0), answer="si", unit="CARD-1",
-           actor_role="coddi", actor_user_id="admin")
+    assert _ids_in(view.pending_items(row)) == ["M1", "F2", "F4", "M5", "F6"]              # only that detection, not its system
+    assert (row.answered, row.pending) == (1, 5)
+    for item in list(row.items):
+        _answer_event(item.parent_id, _at(0), detection_ids=[item.detection_id])
     card = tab.unit_card(model.get_review("emin").row("CARD-1"), ref)
     assert not _pending_lines(card) and "Todas las alertas tienen respuesta" in _text(card)
+
+
+def test_a_response_saved_by_system_counts_for_the_detections_it_had_seen(admin, world):
+    motor = _detect("CARD-1", "alerts", "Motor", "alerta", _refs_on("M", 6, 8), when=_at(6, hour=13))
+    _answer_event(motor, _at(5), "si", action_taken="Cambio de filtro")                    # no detection_ids: the format of before
+    later = _refs_on("N", 2)
+    _event(model.EVENT_EVIDENCE, motor, _at(2, hour=13), evidence=later, evidence_at=later[-1]["ts"])
+    row = model.get_review("emin").row("CARD-1")
+    assert _ids_in(view.pending_items(row)) == ["N2"] and row.answered == 2
+    assert model.unit_texts(row)["action"] == "Cambio de filtro"                           # one text, not one per detection
+    assert len(model.unit_history(row)) == 1
+
+
+def test_detections_closed_by_a_resolution_do_not_come_back_as_pending(admin, world):
+    motor = _detect("CARD-1", "alerts", "Motor", "alerta", _refs_on("M", 8, 9), when=_at(8, hour=13))
+    _event(model.EVENT_RESOLVED, motor, _at(5))
+    assert model.get_review("emin").row("CARD-1") is None
+    again = _refs_on("N", 1)
+    _event(model.EVENT_REOPENED, motor, _at(1, hour=13), evidence=again, evidence_at=again[-1]["ts"])
+    assert _ids_in(model.get_review("emin").row("CARD-1").items) == ["N1"]
+
+
+def test_answering_all_writes_one_event_per_system_that_names_every_detection(admin, world):
+    _detect("CARD-1", "alerts", "Motor", "alerta", _refs_on("M", 1, 3, 5), when=_at(5))
+    _detect("CARD-1", "alerts", "Frenos", "alerta", _refs_on("F", 2, 4), when=_at(4))
+    row = model.get_review("emin").row("CARD-1")
+    event = {"event_id": "77777777-aaaa-bbbb-cccc-000000000007", "batch": True, "unit": "CARD-1",
+             "item_ids": [i.item_id for i in row.items], "client": "emin"}
+    result = _save(admin, {**tab.DEFAULT_NAV, "unit": "CARD-1", "bulk": True}, event, answer="no", action="")
+    assert result[2].endswith("success") and "5 alertas" in result[1]
+    written = [e for e in store.load_events("emin") if e["event_type"] == model.EVENT_RESPONSE]
+    assert sorted(len(e["detection_ids"]) for e in written) == [2, 3]
+    assert model.get_review("emin").row("CARD-1").pending == 0
 
 
 def test_no_informada_is_only_an_exception_for_clients_that_show_it(admin, seeded):
@@ -486,11 +524,11 @@ def test_the_unit_screen_lists_each_alerta_once_with_quick_answers_only_while_pe
     body = tab.render_unit_body(row, ref)
     table = next(n for n in _walk(body) if getattr(n, "className", "") == "fu-table fu-table--alerts")
     table_rows = [n for n in _walk(table) if isinstance(n, html.Tr)][1:]                    # without the header
-    assert len(table_rows) == row.total == 2
+    assert len(table_rows) == row.total == 3
     quick = [n.id for n in _walk(body) if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == tab.QUICK_TYPE]
     assert len(quick) == 3 and {q["answer"] for q in quick} == {"si", "en_evaluacion", "no"}         # only Frenos is pending
     text = _text(body)
-    assert "2 alertas · 1 pendiente" in text and "Con acción" in text and "Abrir" in text and "Resumen de la unidad" in text
+    assert "3 alertas · 1 pendiente" in text and "Con acción" in text and "Abrir" in text and "Resumen de la unidad" in text
     assert "Responder los" not in text                                                       # one pending: nothing to answer "at once"
 
 
@@ -515,31 +553,26 @@ def test_the_unit_header_says_where_the_status_comes_from_and_how_many_have_nove
     row = review.row("CT-184")
     text = _text(tab.render_unit_head(row, view.neighbours(review.rows, "CT-184"), ref, "emin"))
     assert "Anterior" in text and "Siguiente" in text and "Cerrar" in text and "1 / 4" in text
-    assert "2 alertas" in text and "1 respondida" in text and "2 con novedades desde el" in text
+    assert "3 alertas" in text and "2 respondidas" in text and "3 con novedades desde el" in text
     assert "Estado según" in text and "Histórico de flota" in text
 
 
-def test_the_alerta_screen_shows_three_detections_with_a_link_to_the_rest(admin, seeded):
-    _detect("CT-184", "alerts", "Dirección", "alerta", _alert_refs("D1", "D2", "D3", "D4", "D5"))
+def test_the_alerta_screen_shows_its_own_detection_and_links_to_it(admin, seeded):
     review, ref = model.get_review("emin"), _ref()
     row = review.row("CT-184")
-    direccion = _item(row, "Dirección")
-    short = tab.render_item_detail(review, row, direccion, ref)
-    text = _text(short)
-    assert "Evidencia (3 de 5 detecciones)" in text and "Ver todas (5)" in text and "Nueva" in text
+    screens = [tab.render_item_detail(review, row, i, ref) for i in row.items if i.system == "Motor"]
+    text = _text(screens[0])
+    assert "Evidencia" in text and "Ver todas" not in text and "Nueva" in text and " de 3" in text
     assert "Qué disparó la alerta" in text and "Detalle" in text and "Temperatura sobre el rango" in text
-    assert len([n for n in _walk(short) if isinstance(n, html.Tr)]) == 1 + 3
-    assert "Evidencia (5 de 5 detecciones)" in _text(tab.render_item_detail(review, row, direccion, ref, show_all=True))
-    motor = _item(row, "Motor")
-    links = [n.href for n in _walk(tab.render_item_detail(review, row, motor, ref)) if isinstance(n, dcc.Link)]
+    links = [n.href for screen in screens for n in _walk(screen) if isinstance(n, dcc.Link)]
     assert sorted(h.split("alert=")[1] for h in links) == ["A1", "A2"]                        # each detection opens in Alertas
 
 
 def test_the_left_column_of_the_alerta_screen_lists_the_units_alertas(admin, seeded):
     row, ref = model.get_review("emin").row("CT-184"), _ref()
     left = tab.render_left_items(row, _item(row, "Frenos").item_id, ref)
-    assert "Alertas de CT-184" in _text(html.Div(left["caption"])) and "1 de 2 respondidas" in _text(html.Div(left["caption"]))
-    assert len(left["list"]) == 2 and "Volver a la unidad" in _text(left["foot"]) and "Nueva" in _text(html.Div(left["list"]))
+    assert "Alertas de CT-184" in _text(html.Div(left["caption"])) and "2 de 3 respondidas" in _text(html.Div(left["caption"]))
+    assert len(left["list"]) == 3 and "Volver a la unidad" in _text(left["foot"]) and "Nueva" in _text(html.Div(left["list"]))
 
 
 def test_the_freshness_strip_has_one_chip_per_source_and_says_which_one_is_late_or_failed(admin, seeded):
@@ -697,7 +730,10 @@ def _frenos(admin):
 
 
 def _responses(world, item_id):
-    return [e for e in store.load_events("emin") if e["event_type"] == model.EVENT_RESPONSE and e["item_id"] == item_id]
+    """The saved responses of one alerta: events are written to its stored item and name the detections they answer."""
+    parent, _, detection = item_id.partition("-")
+    return [e for e in store.load_events("emin") if e["event_type"] == model.EVENT_RESPONSE and e["item_id"] == parent
+            and (not detection or detection in e.get("detection_ids", []))]
 
 
 def test_saving_writes_one_event_with_the_server_side_actor_and_updates_the_review(admin, seeded, world):
@@ -714,7 +750,7 @@ def test_saving_writes_one_event_with_the_server_side_actor_and_updates_the_revi
     assert got["quality_real_condition"] == "parcial" and got["followup_status"] == ""
     after = model.get_review("emin")
     assert _item(after.row("CT-184"), "Frenos").answer == "si"
-    assert after.row("CT-184").status == "con_accion" and after.summary["items_answered"] == 3
+    assert after.row("CT-184").status == "con_accion" and after.summary["items_answered"] == 4 and got["detection_ids"] == [item.detection_id]
 
 
 def test_a_client_user_saves_as_client_and_cannot_choose_the_role(app, seeded, world):
@@ -823,7 +859,8 @@ def test_save_and_next_goes_to_the_next_pending_alerta_then_ends_the_review(admi
     next_nav = result[7]
     assert next_nav["unit"] == "BULL-27" and next_nav["item"] and next_nav["bulk"] is False          # CT-184 is done, EXC-3 answered
     # the review of a one-unit list ends with "Revisión completa" and back to screen 1
-    other = _detect("CT-190", "alerts", "Motor", "alerta", _alert_refs("E1"))
+    _detect("CT-190", "alerts", "Motor", "alerta", _alert_refs("E1"))
+    other = model.get_review("emin").row("CT-190").items[0].item_id
     nav2 = {**tab.DEFAULT_NAV, "unit": "CT-190", "item": other}
     only_this = {**tab.DEFAULT_FILTERS, "q": "190"}
     done = _save(admin, nav2, {"event_id": "55555555-aaaa-bbbb-cccc-000000000005", "item_id": other, "seen": None, "others": []},

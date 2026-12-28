@@ -11,6 +11,16 @@
 
 ---
 
+> **Variant "por equipo", 2026-12-28.** In this version an **alerta is one detección**: each raw event is listed and answered on its own, not grouped by system. Where this document says "one alerta per system" or "N detecciones", the rules below win:
+>
+> * Lists, counts, KPIs, novedades, "siguiente pendiente" and Excel count detecciones. The unit's alertas are ordered by date, newest first.
+> * **Saving.** A `response_saved` event still goes to the stored item (unit, system, source) and names the detecciones it answers in `detection_ids`. Bulk answers write one event per stored item, listing all its detecciones.
+> * **Earlier responses** (without `detection_ids`) count for the detecciones the system had when they were saved. Later ones are pending.
+> * A new detección in a system that was already answered is **pending**.
+> * Detecciones closed by a resolution do not come back when the system is flagged again.
+> * The data pipeline and its events do not change.
+> * **Going back:** code without this change reads an event with `detection_ids` as an answer for the whole system.
+
 ## 1. Context
 
 ### 1.1 What was reviewed
@@ -93,11 +103,11 @@ The team built the Revisión tab from the v1.0 spec. Three screenshots of the bu
 4. The sidebar badge and the Revisión tab badge show the number of **units with novedades**.
 5. Below the grid, two collapsed blocks (button "Mostrar"): "Sin novedades desde dd/mm (pendientes de reuniones anteriores) · N unidades" and "Sin alertas · N unidades".
 
-**B.2 Cards without noise (marker 2).** Each card: unit ID, status pill, "N alertas · M respondidas", progress bar, "Detecciones sin respuesta · N" and a badge "N nuevas" when there are novedades. A card shows the unit follow-up status chip (Con acción / En evaluación / Sin acción) **only when the unit has responses**. "Sin respuesta" is not repeated on cards. "Informada" is not shown on cards; "No informada" is shown only as an exception when the client has units that were not shown to it (§2.C.3).
+**B.2 Cards without noise (marker 2).** Each card: unit ID, status pill, "N alertas · M respondidas", progress bar, "Alertas sin respuesta · N" and a badge "N nuevas" when there are novedades. A card shows the unit follow-up status chip (Con acción / En evaluación / Sin acción) **only when the unit has responses**. "Sin respuesta" is not repeated on cards. "Informada" is not shown on cards; "No informada" is shown only as an exception when the client has units that were not shown to it (§2.C.3).
 
-*Changed on 2026-12-28 (replaces "Última alerta dd/mm"; mockups 01 and 05 still show the old line).* **"Detecciones sin respuesta · N"** lists the unit's detecciones one by one, newest first, **not grouped by system**: date and what raised it ("26/12  Temp. aceite freno trasero").
+*Changed on 2026-12-28 (replaces "Última alerta dd/mm"; mockups 01 and 05 still show the old line).* **"Alertas sin respuesta · N"** lists the unit's pending alertas one by one, newest first, **not grouped by system**: date and what raised it ("26/12  Temp. aceite freno trasero").
 
-* Only detecciones of alertas without a response count. Any answer (Sí, En evaluación or No) takes them off the card.
+* Any answer (Sí, En evaluación or No) takes the alerta off the card.
 * At most 5 are shown, then "+N más". The complete list is on screen 2 (B.5).
 * When every alerta is answered the card says "Todas las alertas tienen respuesta".
 
@@ -114,7 +124,7 @@ The team built the Revisión tab from the v1.0 spec. Three screenshots of the bu
 3. **A single table "Alertas de la unidad · N alertas · M pendientes"**, columns **Alerta** (system name + source chip), **Evidencia** ("N detecciones · última dd/mm hh:mm" + "Nueva" tag when it has novedades), **Respuesta** (quick answer buttons, or the response chip with date and role), **Última acción** (text of the last action + "Abrir" link to screen 3). Order: alertas with novedades first, then by last detection date, newest first.
 4. **Remove** the system buttons, the "Alertas de la unidad" buttons and "Últimas acciones por alerta" blocks.
 5. The system "Operación (sin sistema físico)" is kept as an ordinary alerta.
-6. *Added on 2026-12-28.* Above that table, **"Todas las detecciones del equipo · N detecciones"**: every detección of the unit in one list, newest first, not grouped by system. Columns **Fecha y hora**, **Qué disparó la alerta** (linked to Alertas, system below), **Detalle**, **Respuesta** (status of its alerta). Answers are still saved per alerta (unit, system and source), in the table below.
+6. *Changed on 2026-12-28.* The table has one row per detección, newest first. Columns **Fecha y hora**, **Qué disparó la alerta** (linked to Alertas, system and source below), **Detalle**, **Respuesta** (quick answers or status), **Última acción**.
 
 **B.6 Quick answer and bulk answer (marker 6).**
 

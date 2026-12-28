@@ -561,23 +561,25 @@ def _kpi_tiles_review(summary: dict, selected: Optional[str], reference: model.R
 
 
 def _card_pending(row: model.UnitRow) -> html.Div:
-    """"Detecciones sin respuesta · 9": the unit's newest detections one by one, not grouped by system."""
-    detections = view.unit_detections(row, pending_only=True)
-    if not detections:
+    """"Alertas sin respuesta · 9": the unit's newest pending alertas one by one, not grouped by system."""
+    pending = view.pending_items(row)
+    if not pending:
         return html.Div(t("alert_followup.card_all_answered"), className="fu-card__last")
-    lines = [html.Div(
-        [html.Span(local_text(d.when, "%d/%m"), className="fu-card__when"), html.Span(d.label, className="fu-card__what")],
-        className="fu-card__pending-row", title=f"{local_text(d.when)} · {d.item.system_label} · {d.trigger}")
-        for d in detections[:view.CARD_DETECTIONS_SHOWN]]
-    hidden = len(detections) - view.CARD_DETECTIONS_SHOWN
+    lines = []
+    for item in pending[:view.CARD_ALERTS_SHOWN]:
+        head, when = view.headline(item), view.last_detection(item)
+        lines.append(html.Div(
+            [html.Span(local_text(when, "%d/%m"), className="fu-card__when"), html.Span(head.label, className="fu-card__what")],
+            className="fu-card__pending-row", title=f"{local_text(when)} · {item.system_label} · {head.trigger}"))
+    hidden = len(pending) - view.CARD_ALERTS_SHOWN
     if hidden > 0:
         lines.append(html.Div(t("alert_followup.card_more", count=hidden), className="fu-card__last"))
-    return html.Div([html.Div(t("alert_followup.card_pending_title", count=len(detections)), className="fu-card__last"), *lines],
+    return html.Div([html.Div(t("alert_followup.card_pending_title", count=len(pending)), className="fu-card__last"), *lines],
                     className="fu-card__pending")
 
 
 def unit_card(row: model.UnitRow, reference: model.Reference, show_informed: bool = False) -> html.Button:
-    """A card without noise (spec §2.B.2): unit, status, "N alertas · M respondidas", progress, the latest detections without
+    """A card without noise (spec §2.B.2): unit, status, "N alertas · M respondidas", progress, the latest alertas without
     a response, "N nuevas"; the follow-up chip only once the unit has a response."""
     news = new_badge(model.row_news(row, reference))
     extra = []
@@ -689,12 +691,12 @@ def render_left_units(rows: Sequence[model.UnitRow], selected: Optional[str], re
 
 
 def _item_row_button(item: model.Item, selected: bool, reference: model.Reference) -> html.Button:
-    day = view.newest_evidence_day(item)
+    when = local_text(view.last_detection(item), "%d/%m %H:%M")
     return nav_button(
         "item", item.item_id,
         [answer_icon(item.answer),
-         html.Div([html.Strong(item.system_label, className="fu-itemchip__system"),
-                   html.Span(f"{source_name(item.source)} · {fmt_day(day)}", className="fu-itemchip__meta"),
+         html.Div([html.Strong(view.headline(item).label, className="fu-itemchip__system"),
+                   html.Span(f"{item.system_label} · {when}", className="fu-itemchip__meta"),
                    new_tag() if model.item_news(item, reference) else None], className="fu-itemchip__text")],
         class_name="fu-itemchip" + (" fu-itemchip--selected" if selected else ""), selected=selected,
     )
@@ -781,42 +783,23 @@ def _response_cell(item: model.Item) -> Any:
 def _unit_table(row: model.UnitRow, reference: model.Reference) -> html.Div:
     body = []
     for item in view.ordered_items(row, reference):
-        latest = item.latest_response
-        action = str((latest or {}).get("action_taken") or "").strip()
-        new = model.item_news(item, reference)
+        head = view.headline(item)
+        action = str((item.latest_response or {}).get("action_taken") or "").strip()
+        trigger: Any = head.trigger
+        if head.alert_id:
+            trigger = dcc.Link(head.trigger, href=alerts_link(head.alert_id), className="fu-link", target="_blank")
         body.append(html.Tr([
-            html.Td([html.Strong(item.system_label, className="fu-cell__main"), html.Div(source_chip(item.source), className="fu-cell__sub")]),
-            html.Td([html.Div(view.evidence_line(item, local_text)), new_tag() if new else None]),
+            html.Td([html.Div(local_text(view.last_detection(item), "%d/%m/%Y %H:%M")), new_tag() if model.item_news(item, reference) else None]),
+            html.Td([trigger, html.Div([item.system_label, " ", source_chip(item.source)], className="fu-muted fu-cell__sub")]),
+            html.Td(head.detail or "—", className="fu-cell--detail"),
             html.Td(_response_cell(item)),
             html.Td([html.Div(action or "—", className="fu-cell__action" + ("" if action else " fu-muted")),
                      nav_button("open", item.item_id, [t("alert_followup.open"), " ", html.I(className="fas fa-angle-right", **{"aria-hidden": "true"})],
                                 class_name="fu-link fu-link--button")], className="fu-cell--last"),
         ]))
-    head = html.Tr([html.Th(t("alert_followup.col.alert"), scope="col"), html.Th(t("alert_followup.col.evidence"), scope="col"),
-                    html.Th(t("alert_followup.col.response"), scope="col"), html.Th(t("alert_followup.col.last_action"), scope="col")])
-    return html.Div(html.Table([html.Thead(head), html.Tbody(body)], className="fu-table fu-table--alerts"), className="fu-table-wrap",
+    head_row = html.Tr([html.Th(t(f"alert_followup.col.{key}"), scope="col") for key in ("when", "trigger", "detail", "response", "last_action")])
+    return html.Div(html.Table([html.Thead(head_row), html.Tbody(body)], className="fu-table fu-table--alerts"), className="fu-table-wrap fu-table-wrap--alerts",
                     tabIndex=0, role="region", **{"aria-label": t("alert_followup.unit_alerts_title")})
-
-
-def _unit_detections(row: model.UnitRow, reference: model.Reference) -> html.Section:
-    """"Todas las detecciones del equipo": one chronological list of the unit, answered or not, not grouped by system."""
-    detections = view.unit_detections(row, reference)
-    body = []
-    for d in detections:
-        trigger: Any = dcc.Link(d.trigger, href=alerts_link(d.alert_id), className="fu-link", target="_blank") if d.alert_id else d.trigger
-        body.append(html.Tr([
-            html.Td([html.Div(local_text(d.when, "%d/%m/%Y %H:%M")), new_tag() if d.is_new else None]),
-            html.Td([trigger, html.Div(d.item.system_label, className="fu-muted fu-cell__sub")]),
-            html.Td(d.detail or "—", className="fu-cell--detail"),
-            html.Td(status_chip(model.item_status(d.item), small=True))]))
-    head = html.Tr([html.Th(t(f"alert_followup.col.{key}"), scope="col") for key in ("when", "trigger", "detail", "response")])
-    title = t("alert_followup.unit_detections_title")
-    count = _plural(len(detections), "alert_followup.detections_one", "alert_followup.detections_many")
-    return html.Section(
-        [html.Div([html.H3(title, className="fu-h3"), html.Span(count, className="fu-muted")], className="fu-unit-alerts__title"),
-         html.Div(html.Table([html.Thead(head), html.Tbody(body)], className="fu-table fu-table--detections"),
-                  className="fu-table-wrap fu-table-wrap--detections", tabIndex=0, role="region", **{"aria-label": title})],
-        className="fu-unit-detections")
 
 
 def render_unit_summary(row: model.UnitRow) -> Optional[html.Section]:
@@ -848,7 +831,7 @@ def render_unit_summary(row: model.UnitRow) -> Optional[html.Section]:
 
 
 def render_unit_body(row: model.UnitRow, reference: model.Reference) -> html.Div:
-    """Screen 2 body: every detection of the unit by date, the table where its alertas are answered and the unit summary."""
+    """Screen 2 body: ONE table with every alerta of the unit by date, each answered on its own, and the unit summary."""
     pending = row.pending
     head = [html.H3(t("alert_followup.unit_alerts_title"), className="fu-h3"),
             html.Span(f"{alerts_phrase(row.total)} · {pending_phrase(pending) if pending else t('alert_followup.all_answered')}", className="fu-muted")]
@@ -857,7 +840,6 @@ def render_unit_body(row: model.UnitRow, reference: model.Reference) -> html.Div
         bulk = nav_button("bulk", row.unit, [html.I(className="fas fa-check-double", **{"aria-hidden": "true"}), " ",
                                              t("alert_followup.bulk_button", count=pending)], class_name="fu-btn fu-btn--bulk")
     return html.Div([
-        _unit_detections(row, reference),
         html.Div([html.Div(head, className="fu-unit-alerts__title"), bulk], className="fu-unit-alerts__head"),
         _unit_table(row, reference),
         render_unit_summary(row),
@@ -889,7 +871,8 @@ def _evidence_table(item: model.Item, rows: Sequence[view.EvidenceRow], show_all
     head = html.Tr([html.Th(t("alert_followup.col.when"), scope="col"), html.Th(t("alert_followup.col.trigger"), scope="col"),
                     html.Th(t("alert_followup.col.detail"), scope="col")])
     adapter = view.adapter(item.source)
-    title = t("alert_followup.evidence_title", shown=len(shown), total=len(rows), noun=t(f"{adapter.count_key}_noun"))
+    title = t("alert_followup.col.evidence") if len(rows) <= 1 else t(
+        "alert_followup.evidence_title", shown=len(shown), total=len(rows), noun=t(f"{adapter.count_key}_noun"))
     more = None
     if len(rows) > view.EVIDENCE_SHOWN:
         more = nav_button("evidence-all", "", t("alert_followup.evidence_less") if show_all else t("alert_followup.evidence_all", count=len(rows)),
@@ -903,16 +886,13 @@ def render_item_detail(review: model.Review, row: model.UnitRow, item: model.Ite
     """Screen 3 top: the alerta's title row and its evidence (the form is below, spec §2.B.8)."""
     nb = view.item_neighbours(row, item.item_id, reference)
     evidence = view.evidence_rows(item, review.index, review.ctx.platform_visible(item), reference)
-    adapter = view.adapter(item.source)
-    last = view.newest_evidence_day(item)
-    count_text = _plural(len(evidence), f"{adapter.count_key}_one", f"{adapter.count_key}_many")
     response = status_chip(model.item_status(item), small=True) if item.answer else html.Span(
         [html.I(className="far fa-circle fu-chip__icon", **{"aria-hidden": "true"}), t("alert_followup.status.sin_respuesta")], className="fu-chip fu-chip--sin_respuesta fu-chip--small")
     return html.Div(
         [
             html.Div(
                 [source_chip(item.source), html.H3(item.system_label, className="fu-item__system"), response,
-                 html.Span(f"{count_text} · {t('alert_followup.last_detection', when=fmt_day(last))}", className="fu-muted")],
+                 html.Span(local_text(view.last_detection(item), "%d/%m/%Y %H:%M"), className="fu-muted")],
                 className="fu-item__head"),
             html.Div(
                 [html.Span(t("alert_followup.item_position", n=nb["position"], total=nb["total"]), className="fu-muted fu-item__pos"),

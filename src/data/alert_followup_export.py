@@ -75,6 +75,7 @@ def _quality_suffix(response: Optional[dict]) -> str:
 def improvement_text(row: model.UnitRow) -> str:
     """"¿Qué debemos mejorar?": each item's improvement text with its quality answers appended (spec §4.11)."""
     lines: List[str] = []
+    single = model.one_system(row)
     for item in row.items:
         latest = item.latest_response
         text = str((latest or {}).get("improvement") or "").strip()
@@ -82,8 +83,8 @@ def improvement_text(row: model.UnitRow) -> str:
         body = "\n".join(part for part in (text, quality) if part)
         if not body:
             continue
-        lines.append(body if len(row.items) == 1 else f"{item.system_label}: {body}")
-    return "\n".join(lines)
+        lines.append(body if single else f"{item.system_label}: {body}")
+    return "\n".join(dict.fromkeys(lines))
 
 
 def _day_text(day: Optional[date]) -> str:
