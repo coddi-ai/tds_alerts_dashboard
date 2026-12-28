@@ -1352,8 +1352,8 @@ summary:focus-visible {
 
 .fu-card__last { color: var(--fu-muted); font-size: 0.85rem; }
 .fu-card__pending { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.fu-card__pending-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 0.85rem; }
-.fu-card__system { min-width: 0; overflow: hidden; color: #334155; text-overflow: ellipsis; white-space: nowrap; }
+.fu-card__pending-row { display: flex; align-items: baseline; gap: 8px; font-size: 0.85rem; }
+.fu-card__what { min-width: 0; overflow: hidden; color: #334155; text-overflow: ellipsis; white-space: nowrap; }
 .fu-card__when { flex: none; color: var(--fu-muted); font-variant-numeric: tabular-nums; }
 .fu-card__extra { display: flex; flex-wrap: wrap; gap: 6px; }
 .fu-unitcard .fu-progress { margin-top: 0; }
@@ -1523,12 +1523,19 @@ summary:focus-visible {
 .fu-unit-alerts__title .fu-h3 { margin: 0; }
 .fu-btn--bulk { display: inline-flex; align-items: center; gap: 6px; }
 
+.fu-unit-detections { margin-bottom: 20px; }
+.fu-unit-detections .fu-unit-alerts__title { margin-bottom: 8px; }
+.fu-table-wrap--detections { max-height: 340px; overflow-y: auto; }
+.fu-table--detections td { vertical-align: top; }
+.fu-table--detections th { position: sticky; top: 0; z-index: 1; }
+
 .fu-table--alerts td { vertical-align: top; }
 .fu-table--alerts .fu-cell__main { display: block; }
 .fu-table--alerts .fu-cell__sub { margin-top: 4px; font-size: 0.82rem; }
 .fu-cell--last { min-width: 220px; }
 .fu-cell--last .fu-cell__action { margin-bottom: 4px; white-space: pre-line; }
 .fu-cell--detail { min-width: 280px; }
+.fu-table--detections .fu-cell--detail { min-width: 180px; }
 
 .fu-quick { display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; }
 

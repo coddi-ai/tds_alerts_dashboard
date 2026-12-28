@@ -427,7 +427,7 @@ def test_an_empty_scope_says_why_and_how_to_see_the_rest(admin, world):
 def test_cards_show_progress_novedades_and_the_follow_up_chip_only_when_there_are_responses(admin, seeded):
     review, ref = model.get_review("emin"), _ref()
     ct = _text(tab.unit_card(review.row("CT-184"), ref))
-    assert "2 alertas · 1 respondida" in ct and "2 nuevas" in ct and "Últimas alertas sin respuesta" in ct and "Con acción" in ct and "Anormal" in ct
+    assert "2 alertas · 1 respondida" in ct and "2 nuevas" in ct and "Detecciones sin respuesta · 1" in ct and "Con acción" in ct and "Anormal" in ct
     bull = _text(tab.unit_card(review.row("BULL-27"), ref))
     assert "Sin respuesta" not in bull and "nformada" not in bull and "1 nueva" in bull and "Alerta" in bull
     card = tab.unit_card(review.row("EXC-3"), ref)
@@ -444,34 +444,29 @@ def _pending_lines(card):
     return [_text(n) for n in _walk(card) if getattr(n, "className", "") == "fu-card__pending-row"]
 
 
-def test_a_card_lists_the_latest_unanswered_alertas_by_system(admin, world):
-    def add(system, days_ago, refs=1, source="alerts"):
-        evidence = [ref for n in reversed(range(refs)) for ref in _alert_refs(f"{system}-{source}-{n}", days_ago=days_ago + n)]
-        _detect("CARD-1", source, system, "alerta", evidence, when=_at(days_ago))
+def test_a_unit_lists_its_detections_by_date_and_not_by_system(admin, world):
+    def refs(prefix, *days, variable):
+        return [ref for d in sorted(days, reverse=True) for ref in _alert_refs(f"{prefix}{d}", days_ago=d, variable=f"['{variable}']")]
 
-    add("Motor", 5, refs=3)
-    add("Motor", 2, source="fleet_history")             # same system, another source: one line
-    add("Frenos", 1)
+    motor = _detect("CARD-1", "alerts", "Motor", "alerta", refs("M", 1, 3, 5, variable="Presión de aceite"), when=_at(5))
+    _detect("CARD-1", "alerts", "Frenos", "alerta", refs("F", 2, 4, 6, variable="Temp. freno"), when=_at(6))
     ref = _ref()
     row = model.get_review("emin").row("CARD-1")
-    systems = view.pending_by_system(row)
-    assert [s.detections for s in systems] == [1, 4]    # newest system first
-    assert systems[0].last > systems[1].last
-    assert len(_pending_lines(tab.unit_card(row, ref))) == 2
+    assert [d.alert_id for d in view.unit_detections(row, ref)] == ["M1", "F2", "M3", "F4", "M5", "F6"]      # systems interleaved
+    card = tab.unit_card(row, ref)
+    assert len(_pending_lines(card)) == view.CARD_DETECTIONS_SHOWN
+    assert "Detecciones sin respuesta · 6" in _text(card) and "+1 más" in _text(card)
 
-    for system, days_ago in (("Transmision", 6), ("Direccion", 7)):
-        add(system, days_ago)
-    card = tab.unit_card(model.get_review("emin").row("CARD-1"), ref)
-    assert len(_pending_lines(card)) == view.CARD_SYSTEMS_SHOWN and "+1 más" in _text(card)
+    _event(model.EVENT_RESPONSE, motor, _at(0), answer="no", unit="CARD-1", actor_role="coddi", actor_user_id="admin")
+    row = model.get_review("emin").row("CARD-1")
+    assert [d.alert_id for d in view.unit_detections(row, ref, pending_only=True)] == ["F2", "F4", "F6"]     # any answer takes them off
+    assert len(_pending_lines(tab.unit_card(row, ref))) == 3
+    table = next(n for n in _walk(tab.render_unit_body(row, ref)) if getattr(n, "className", "") == "fu-table fu-table--detections")
+    assert len([n for n in _walk(table) if isinstance(n, html.Tr)]) == 1 + 6                    # the unit screen keeps them all
+    assert "Sin acción" in _text(table) and "Sin respuesta" in _text(table)
 
-    answered = {"si": "Frenos", "en_evaluacion": "Transmision", "no": "Direccion"}      # any answer takes the alerta off
-    for answer, system in answered.items():
-        _event(model.EVENT_RESPONSE, model.item_id_for("emin", "CARD-1", "alerts", system), _at(0), answer=answer, unit="CARD-1",
-               actor_role="coddi", actor_user_id="admin")
-    assert len(_pending_lines(tab.unit_card(model.get_review("emin").row("CARD-1"), ref))) == 1
-    for source in ("alerts", "fleet_history"):
-        _event(model.EVENT_RESPONSE, model.item_id_for("emin", "CARD-1", source, "Motor"), _at(0), answer="si", unit="CARD-1",
-               actor_role="coddi", actor_user_id="admin")
+    _event(model.EVENT_RESPONSE, model.item_id_for("emin", "CARD-1", "alerts", "Frenos"), _at(0), answer="si", unit="CARD-1",
+           actor_role="coddi", actor_user_id="admin")
     card = tab.unit_card(model.get_review("emin").row("CARD-1"), ref)
     assert not _pending_lines(card) and "Todas las alertas tienen respuesta" in _text(card)
 
@@ -489,7 +484,8 @@ def test_no_informada_is_only_an_exception_for_clients_that_show_it(admin, seede
 def test_the_unit_screen_lists_each_alerta_once_with_quick_answers_only_while_pending(admin, seeded):
     row, ref = model.get_review("emin").row("CT-184"), _ref()
     body = tab.render_unit_body(row, ref)
-    table_rows = [n for n in _walk(body) if isinstance(n, html.Tr)][1:]                     # without the header
+    table = next(n for n in _walk(body) if getattr(n, "className", "") == "fu-table fu-table--alerts")
+    table_rows = [n for n in _walk(table) if isinstance(n, html.Tr)][1:]                    # without the header
     assert len(table_rows) == row.total == 2
     quick = [n.id for n in _walk(body) if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == tab.QUICK_TYPE]
     assert len(quick) == 3 and {q["answer"] for q in quick} == {"si", "en_evaluacion", "no"}         # only Frenos is pending

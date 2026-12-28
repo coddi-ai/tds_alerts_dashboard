@@ -42,7 +42,7 @@ DEFAULT_SCOPE = SCOPE_NEWS
 
 STATUS_FILTERS = (ANORMAL, ALERTA, unit_status.NORMAL)      # what the "Estado" control offers besides "Todos"
 EVIDENCE_SHOWN = 3                                           # screen 3 lists the most recent detections
-CARD_SYSTEMS_SHOWN = 3                                       # a unit card lists this many systems, then "+N más"
+CARD_DETECTIONS_SHOWN = 5                                    # a unit card lists this many detections, then "+N más"
 
 
 # --------------------------------------------------------------------------- filters
@@ -263,20 +263,34 @@ def newest_evidence_day(item: model.Item) -> Optional[date]:
 
 
 @dataclass(frozen=True)
-class PendingSystem:
-    label: str                # canonical system name
-    detections: int           # evidence rows of its alertas without a response, all sources together
-    last: Optional[date]      # day of the newest of them
+class UnitDetection:
+    """One detection of a unit, whatever its system or source: a row of the unit's chronological list."""
+    item: model.Item          # the alerta it belongs to (its answer is the detection's answer)
+    when: str                 # ISO instant (UTC) or ""
+    label: str                # what raised it in a few words: the signal, or the finding
+    trigger: str
+    detail: str
+    is_new: bool
+    alert_id: Optional[str]   # alerts only: links to /monitoring/alerts?alert=<id>
 
 
-def pending_by_system(row: model.UnitRow) -> List[PendingSystem]:
-    """The alertas of a unit nobody has answered, one entry per system (two sources of a system are one entry), the system
-    with the newest detection first."""
-    groups: Dict[str, List[model.Item]] = {}
-    for item in pending_items(row):                               # newest detection first, so the groups keep that order
-        groups.setdefault(item.system_label, []).append(item)
-    return [PendingSystem(label, sum(len(item.evidence) for item in items), newest_evidence_day(items[0]))
-            for label, items in groups.items()]
+def unit_detections(row: model.UnitRow, reference: Optional[model.Reference] = None, pending_only: bool = False) -> List[UnitDetection]:
+    """Every detection of a unit in ONE list, newest first, not grouped by system. ``pending_only`` leaves out those of the
+    alertas somebody already answered."""
+    out: List[UnitDetection] = []
+    for item in ordered_items(row):
+        if pending_only and item.answer:
+            continue
+        source = adapter(item.source)
+        for ref in item.evidence:
+            trigger, detail = source.evidence_row(item, ref)
+            label = (_signal(ref.get("variable")) or item.system_label) if source.links_to_alert else (detail or trigger)
+            out.append(UnitDetection(
+                item, str(ref.get("ts") or ""), label, trigger, detail,
+                bool(reference is not None and model.evidence_is_new(ref, reference)),
+                str(ref.get("alert_id") or "") or None if source.links_to_alert else None))
+    out.sort(key=lambda d: d.when, reverse=True)              # stable: ties keep the order of the alertas
+    return out
 
 
 # --------------------------------------------------------------------------- sources: evidence through adapters

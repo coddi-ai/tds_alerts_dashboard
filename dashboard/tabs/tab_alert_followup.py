@@ -561,27 +561,24 @@ def _kpi_tiles_review(summary: dict, selected: Optional[str], reference: model.R
 
 
 def _card_pending(row: model.UnitRow) -> html.Div:
-    """"Últimas alertas sin respuesta": one line per system with its detections and the day of the newest one."""
-    systems = view.pending_by_system(row)
-    if not systems:
+    """"Detecciones sin respuesta · 9": the unit's newest detections one by one, not grouped by system."""
+    detections = view.unit_detections(row, pending_only=True)
+    if not detections:
         return html.Div(t("alert_followup.card_all_answered"), className="fu-card__last")
-    lines = []
-    for entry in systems[:view.CARD_SYSTEMS_SHOWN]:
-        count = _plural(entry.detections, "alert_followup.detections_one", "alert_followup.detections_many")
-        when = t("alert_followup.last_detection", when=fmt_day(entry.last))
-        lines.append(html.Div(
-            [html.Span(entry.label, className="fu-card__system"),
-             html.Span(f"{entry.detections} · {fmt_day(entry.last)}", className="fu-card__when")],
-            className="fu-card__pending-row", title=f"{entry.label}: {count} · {when}"))
-    hidden = len(systems) - view.CARD_SYSTEMS_SHOWN
+    lines = [html.Div(
+        [html.Span(local_text(d.when, "%d/%m"), className="fu-card__when"), html.Span(d.label, className="fu-card__what")],
+        className="fu-card__pending-row", title=f"{local_text(d.when)} · {d.item.system_label} · {d.trigger}")
+        for d in detections[:view.CARD_DETECTIONS_SHOWN]]
+    hidden = len(detections) - view.CARD_DETECTIONS_SHOWN
     if hidden > 0:
-        lines.append(html.Div(t("alert_followup.card_more_systems", count=hidden), className="fu-card__last"))
-    return html.Div([html.Div(t("alert_followup.card_pending_title"), className="fu-card__last"), *lines], className="fu-card__pending")
+        lines.append(html.Div(t("alert_followup.card_more", count=hidden), className="fu-card__last"))
+    return html.Div([html.Div(t("alert_followup.card_pending_title", count=len(detections)), className="fu-card__last"), *lines],
+                    className="fu-card__pending")
 
 
 def unit_card(row: model.UnitRow, reference: model.Reference, show_informed: bool = False) -> html.Button:
-    """A card without noise (spec §2.B.2): unit, status, "N alertas · M respondidas", progress, the latest alertas without a
-    response by system, "N nuevas"; the follow-up chip only once the unit has a response."""
+    """A card without noise (spec §2.B.2): unit, status, "N alertas · M respondidas", progress, the latest detections without
+    a response, "N nuevas"; the follow-up chip only once the unit has a response."""
     news = new_badge(model.row_news(row, reference))
     extra = []
     if row.answered:
@@ -801,6 +798,27 @@ def _unit_table(row: model.UnitRow, reference: model.Reference) -> html.Div:
                     tabIndex=0, role="region", **{"aria-label": t("alert_followup.unit_alerts_title")})
 
 
+def _unit_detections(row: model.UnitRow, reference: model.Reference) -> html.Section:
+    """"Todas las detecciones del equipo": one chronological list of the unit, answered or not, not grouped by system."""
+    detections = view.unit_detections(row, reference)
+    body = []
+    for d in detections:
+        trigger: Any = dcc.Link(d.trigger, href=alerts_link(d.alert_id), className="fu-link", target="_blank") if d.alert_id else d.trigger
+        body.append(html.Tr([
+            html.Td([html.Div(local_text(d.when, "%d/%m/%Y %H:%M")), new_tag() if d.is_new else None]),
+            html.Td([trigger, html.Div(d.item.system_label, className="fu-muted fu-cell__sub")]),
+            html.Td(d.detail or "—", className="fu-cell--detail"),
+            html.Td(status_chip(model.item_status(d.item), small=True))]))
+    head = html.Tr([html.Th(t(f"alert_followup.col.{key}"), scope="col") for key in ("when", "trigger", "detail", "response")])
+    title = t("alert_followup.unit_detections_title")
+    count = _plural(len(detections), "alert_followup.detections_one", "alert_followup.detections_many")
+    return html.Section(
+        [html.Div([html.H3(title, className="fu-h3"), html.Span(count, className="fu-muted")], className="fu-unit-alerts__title"),
+         html.Div(html.Table([html.Thead(head), html.Tbody(body)], className="fu-table fu-table--detections"),
+                  className="fu-table-wrap fu-table-wrap--detections", tabIndex=0, role="region", **{"aria-label": title})],
+        className="fu-unit-detections")
+
+
 def render_unit_summary(row: model.UnitRow) -> Optional[html.Section]:
     """"Resumen de la unidad" (spec §2.B.7): compact, only once the unit has a response, no empty rows."""
     if not row.answered:
@@ -830,7 +848,7 @@ def render_unit_summary(row: model.UnitRow) -> Optional[html.Section]:
 
 
 def render_unit_body(row: model.UnitRow, reference: model.Reference) -> html.Div:
-    """Screen 2 body: ONE table of the unit's alertas (each listed once) and the compact unit summary."""
+    """Screen 2 body: every detection of the unit by date, the table where its alertas are answered and the unit summary."""
     pending = row.pending
     head = [html.H3(t("alert_followup.unit_alerts_title"), className="fu-h3"),
             html.Span(f"{alerts_phrase(row.total)} · {pending_phrase(pending) if pending else t('alert_followup.all_answered')}", className="fu-muted")]
@@ -839,6 +857,7 @@ def render_unit_body(row: model.UnitRow, reference: model.Reference) -> html.Div
         bulk = nav_button("bulk", row.unit, [html.I(className="fas fa-check-double", **{"aria-hidden": "true"}), " ",
                                              t("alert_followup.bulk_button", count=pending)], class_name="fu-btn fu-btn--bulk")
     return html.Div([
+        _unit_detections(row, reference),
         html.Div([html.Div(head, className="fu-unit-alerts__title"), bulk], className="fu-unit-alerts__head"),
         _unit_table(row, reference),
         render_unit_summary(row),
