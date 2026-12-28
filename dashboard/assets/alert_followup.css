@@ -1351,6 +1351,10 @@ summary:focus-visible {
 .fu-unitcard--none { border-left-color: #94a3b8; }
 
 .fu-card__last { color: var(--fu-muted); font-size: 0.85rem; }
+.fu-card__pending { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fu-card__pending-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 0.85rem; }
+.fu-card__system { min-width: 0; overflow: hidden; color: #334155; text-overflow: ellipsis; white-space: nowrap; }
+.fu-card__when { flex: none; color: var(--fu-muted); font-variant-numeric: tabular-nums; }
 .fu-card__extra { display: flex; flex-wrap: wrap; gap: 6px; }
 .fu-unitcard .fu-progress { margin-top: 0; }
 

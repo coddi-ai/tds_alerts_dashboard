@@ -560,12 +560,29 @@ def _kpi_tiles_review(summary: dict, selected: Optional[str], reference: model.R
     return tiles
 
 
+def _card_pending(row: model.UnitRow) -> html.Div:
+    """"Últimas alertas sin respuesta": one line per system with its detections and the day of the newest one."""
+    systems = view.pending_by_system(row)
+    if not systems:
+        return html.Div(t("alert_followup.card_all_answered"), className="fu-card__last")
+    lines = []
+    for entry in systems[:view.CARD_SYSTEMS_SHOWN]:
+        count = _plural(entry.detections, "alert_followup.detections_one", "alert_followup.detections_many")
+        when = t("alert_followup.last_detection", when=fmt_day(entry.last))
+        lines.append(html.Div(
+            [html.Span(entry.label, className="fu-card__system"),
+             html.Span(f"{entry.detections} · {fmt_day(entry.last)}", className="fu-card__when")],
+            className="fu-card__pending-row", title=f"{entry.label}: {count} · {when}"))
+    hidden = len(systems) - view.CARD_SYSTEMS_SHOWN
+    if hidden > 0:
+        lines.append(html.Div(t("alert_followup.card_more_systems", count=hidden), className="fu-card__last"))
+    return html.Div([html.Div(t("alert_followup.card_pending_title"), className="fu-card__last"), *lines], className="fu-card__pending")
+
+
 def unit_card(row: model.UnitRow, reference: model.Reference, show_informed: bool = False) -> html.Button:
-    """A card without noise (spec §2.B.2): unit, status, "N alertas · M respondidas", progress, last alerta, "N nuevas";
-    the follow-up chip only once the unit has a response."""
-    last = view.last_alert_day(row)
-    foot = [html.Span(t("alert_followup.last_alert", date=fmt_day(last)) if last else "", className="fu-card__last"),
-            new_badge(model.row_news(row, reference))]
+    """A card without noise (spec §2.B.2): unit, status, "N alertas · M respondidas", progress, the latest alertas without a
+    response by system, "N nuevas"; the follow-up chip only once the unit has a response."""
+    news = new_badge(model.row_news(row, reference))
     extra = []
     if row.answered:
         extra.append(status_chip(row.status, small=True))
@@ -577,7 +594,8 @@ def unit_card(row: model.UnitRow, reference: model.Reference, show_informed: boo
             html.Div([html.Span(row.unit, className="fu-card__unit"), class_pill(row.classification)], className="fu-card__head"),
             html.Div(row_counts_text(row), className="fu-card__counts"),
             progress_bar(row.answered, row.total),
-            html.Div([f for f in foot if f is not None], className="fu-card__foot"),
+            _card_pending(row),
+            html.Div(news, className="fu-card__foot") if news is not None else None,
             html.Div(extra, className="fu-card__extra") if extra else None,
         ],
         class_name=f"fu-unitcard fu-unitcard--{row.classification}",

@@ -427,11 +427,53 @@ def test_an_empty_scope_says_why_and_how_to_see_the_rest(admin, world):
 def test_cards_show_progress_novedades_and_the_follow_up_chip_only_when_there_are_responses(admin, seeded):
     review, ref = model.get_review("emin"), _ref()
     ct = _text(tab.unit_card(review.row("CT-184"), ref))
-    assert "2 alertas · 1 respondida" in ct and "2 nuevas" in ct and "Última alerta" in ct and "Con acción" in ct and "Anormal" in ct
+    assert "2 alertas · 1 respondida" in ct and "2 nuevas" in ct and "Últimas alertas sin respuesta" in ct and "Con acción" in ct and "Anormal" in ct
     bull = _text(tab.unit_card(review.row("BULL-27"), ref))
     assert "Sin respuesta" not in bull and "nformada" not in bull and "1 nueva" in bull and "Alerta" in bull
     card = tab.unit_card(review.row("EXC-3"), ref)
     assert "fu-unitcard--anormal" in card.className
+
+
+def test_the_answer_no_reads_sin_accion_as_a_status_and_no_as_an_answer(admin, seeded):
+    assert tab.status_label("no") == "Sin acción" and tab.answer_label("no") == "No"
+    tiles = _text(html.Div(tab.render_screen1(model.get_review("emin"), dict(tab.DEFAULT_FILTERS), [], _ref())["kpis"]))
+    assert "Sin acción" in tiles
+
+
+def _pending_lines(card):
+    return [_text(n) for n in _walk(card) if getattr(n, "className", "") == "fu-card__pending-row"]
+
+
+def test_a_card_lists_the_latest_unanswered_alertas_by_system(admin, world):
+    def add(system, days_ago, refs=1, source="alerts"):
+        evidence = [ref for n in reversed(range(refs)) for ref in _alert_refs(f"{system}-{source}-{n}", days_ago=days_ago + n)]
+        _detect("CARD-1", source, system, "alerta", evidence, when=_at(days_ago))
+
+    add("Motor", 5, refs=3)
+    add("Motor", 2, source="fleet_history")             # same system, another source: one line
+    add("Frenos", 1)
+    ref = _ref()
+    row = model.get_review("emin").row("CARD-1")
+    systems = view.pending_by_system(row)
+    assert [s.detections for s in systems] == [1, 4]    # newest system first
+    assert systems[0].last > systems[1].last
+    assert len(_pending_lines(tab.unit_card(row, ref))) == 2
+
+    for system, days_ago in (("Transmision", 6), ("Direccion", 7)):
+        add(system, days_ago)
+    card = tab.unit_card(model.get_review("emin").row("CARD-1"), ref)
+    assert len(_pending_lines(card)) == view.CARD_SYSTEMS_SHOWN and "+1 más" in _text(card)
+
+    answered = {"si": "Frenos", "en_evaluacion": "Transmision", "no": "Direccion"}      # any answer takes the alerta off
+    for answer, system in answered.items():
+        _event(model.EVENT_RESPONSE, model.item_id_for("emin", "CARD-1", "alerts", system), _at(0), answer=answer, unit="CARD-1",
+               actor_role="coddi", actor_user_id="admin")
+    assert len(_pending_lines(tab.unit_card(model.get_review("emin").row("CARD-1"), ref))) == 1
+    for source in ("alerts", "fleet_history"):
+        _event(model.EVENT_RESPONSE, model.item_id_for("emin", "CARD-1", source, "Motor"), _at(0), answer="si", unit="CARD-1",
+               actor_role="coddi", actor_user_id="admin")
+    card = tab.unit_card(model.get_review("emin").row("CARD-1"), ref)
+    assert not _pending_lines(card) and "Todas las alertas tienen respuesta" in _text(card)
 
 
 def test_no_informada_is_only_an_exception_for_clients_that_show_it(admin, seeded):

@@ -93,7 +93,16 @@ The team built the Revisión tab from the v1.0 spec. Three screenshots of the bu
 4. The sidebar badge and the Revisión tab badge show the number of **units with novedades**.
 5. Below the grid, two collapsed blocks (button "Mostrar"): "Sin novedades desde dd/mm (pendientes de reuniones anteriores) · N unidades" and "Sin alertas · N unidades".
 
-**B.2 Cards without noise (marker 2).** Each card: unit ID, status pill, "N alertas · M respondidas", progress bar, "Última alerta dd/mm", and a badge "N nuevas" when there are novedades. A card shows the unit follow-up status chip (Con acción / En evaluación / No) **only when the unit has responses**. "Sin respuesta" is not repeated on cards. "Informada" is not shown on cards; "No informada" is shown only as an exception when the client has units that were not shown to it (§2.C.3).
+**B.2 Cards without noise (marker 2).** Each card: unit ID, status pill, "N alertas · M respondidas", progress bar, "Últimas alertas sin respuesta" and a badge "N nuevas" when there are novedades. A card shows the unit follow-up status chip (Con acción / En evaluación / Sin acción) **only when the unit has responses**. "Sin respuesta" is not repeated on cards. "Informada" is not shown on cards; "No informada" is shown only as an exception when the client has units that were not shown to it (§2.C.3).
+
+*Changed on 2026-12-28 (replaces "Última alerta dd/mm"; mockups 01 and 05 still show the old line).* **"Últimas alertas sin respuesta"** has one line per system: system name, number of detecciones and date of the newest one ("Sistema de Frenado  4 · 19/12").
+
+* Only alertas without a response count. Any answer (Sí, En evaluación or No) takes the alerta off the card.
+* Alertas of the same system from different sources share one line.
+* The system with the newest detección goes first. At most 3 systems are shown, then "+N más".
+* When every alerta is answered the card says "Todas las alertas tienen respuesta".
+
+*Changed on 2026-12-28.* The follow-up status for the answer "No" is shown as **"Sin acción"** (chips, KPI tiles, charts). The answer buttons, the form, the response history and the Excel keep "No".
 
 **B.3 Fleet-level system filter (marker 10).** Add a **"Sistema"** select to the filter bar (options = canonical system names present in the client's alertas, plus "Todos"). Selecting a system limits cards to units that have an open alerta in it and limits the alertas listed inside the unit. Remove the per-unit system buttons.
 

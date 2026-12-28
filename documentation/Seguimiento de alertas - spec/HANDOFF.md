@@ -35,7 +35,7 @@ An hourly job creates and closes the alertas from the client's data. The sidebar
 | **Detección** | One raw alert or evidence row inside an alerta. |
 | **Novedad** | An alerta with evidence dated after the reference day: the last day before today on which any response was saved for that client. With no earlier responses, everything is new. |
 | **Unit status** | Anormal / Alerta / Normal / Sin estado. Says how the machine is. |
-| **Follow-up status** | Con acción / En evaluación / No / Sin respuesta. Says what was answered. |
+| **Follow-up status** | Con acción / En evaluación / Sin acción / Sin respuesta. Says what was answered. |
 
 ## How it works
 

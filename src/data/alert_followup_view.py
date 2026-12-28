@@ -42,6 +42,7 @@ DEFAULT_SCOPE = SCOPE_NEWS
 
 STATUS_FILTERS = (ANORMAL, ALERTA, unit_status.NORMAL)      # what the "Estado" control offers besides "Todos"
 EVIDENCE_SHOWN = 3                                           # screen 3 lists the most recent detections
+CARD_SYSTEMS_SHOWN = 3                                       # a unit card lists this many systems, then "+N más"
 
 
 # --------------------------------------------------------------------------- filters
@@ -261,8 +262,21 @@ def newest_evidence_day(item: model.Item) -> Optional[date]:
     return model.local_date(stamp) if stamp else None
 
 
-def last_alert_day(row: model.UnitRow) -> Optional[date]:
-    return max((day for day in (newest_evidence_day(item) for item in row.items) if day), default=None)
+@dataclass(frozen=True)
+class PendingSystem:
+    label: str                # canonical system name
+    detections: int           # evidence rows of its alertas without a response, all sources together
+    last: Optional[date]      # day of the newest of them
+
+
+def pending_by_system(row: model.UnitRow) -> List[PendingSystem]:
+    """The alertas of a unit nobody has answered, one entry per system (two sources of a system are one entry), the system
+    with the newest detection first."""
+    groups: Dict[str, List[model.Item]] = {}
+    for item in pending_items(row):                               # newest detection first, so the groups keep that order
+        groups.setdefault(item.system_label, []).append(item)
+    return [PendingSystem(label, sum(len(item.evidence) for item in items), newest_evidence_day(items[0]))
+            for label, items in groups.items()]
 
 
 # --------------------------------------------------------------------------- sources: evidence through adapters
