@@ -130,3 +130,4 @@ outputs/
 # Local-only docs (kept out of the repo)
 documentation/manual_de_usuario/*
 documentation/conference/*
+documentation/followups_meetings/*
